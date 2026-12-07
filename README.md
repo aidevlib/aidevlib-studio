@@ -60,3 +60,23 @@ pnpm run pack:win
 # macOS 上执行（输出 studio/release/AiDevLib-*-arm64.dmg）
 pnpm run pack:mac
 ```
+
+---
+
+## 三、版本管理与自动更新
+
+- **升级版本号并生成日志模板**：
+  ```bash
+  pnpm run bump -- 0.2.0
+  ```
+  会自动同步更新根 `package.json`、`studio/package.json` 并在 `CHANGELOG.md` 顶部插入新版本段落。
+- **自动更新与更新日志**：打 `v*` 标签发版后，GitHub Actions 会自动生成 `latest.yml` / `latest-mac.yml` 并提取对应版本的 `CHANGELOG.md` 作为 Release Notes，应用内「设置 → 关于与更新」可自动检测新版本、查看完整更新日志并一键更新。
+
+---
+
+## 四、开源协议（License）
+
+本仓库开源核心代码采用 **[Apache License 2.0](./LICENSE)** 协议发布。
+
+> 说明：可选商业扩展包（例如私有仓库中的 `@aidevlib/prototype-agent` 产品原型设计 Agent）采用独立商业许可，不在本仓库 Apache-2.0 授权范围内。
+

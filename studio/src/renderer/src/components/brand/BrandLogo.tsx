@@ -78,4 +78,4 @@ export function BrandLogo({
 export const BRAND_LOGO_SOURCE_PATH = 'src/renderer/src/components/brand/BrandLogo.tsx'
 export const WORKBENCH_BRAND_NAME = 'AiDevLib'
 export const WORKBENCH_BRAND_SUBTITLE = 'AI Multi-Agent Workbench'
-export const WORKBENCH_VERSION = 'v0.1.0'
+export const WORKBENCH_VERSION = `v${typeof __AIDEVLIB_APP_VERSION__ !== 'undefined' ? __AIDEVLIB_APP_VERSION__ : '0.1.0'}`

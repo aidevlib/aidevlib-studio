@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { AgentChatEngine } from '@aidevlib/agent-chat-engine'
 import type {
+  AppUpdateState,
   BotStreamEvent,
   PmSyncEvent,
   TeamStreamEvent,
@@ -12,6 +13,7 @@ import type {
 import type { PrototypeSharePort } from '../shared/studio-extension-contract'
 import { createPrototypeShareExtension } from '@studio-prototype-main-extension'
 import { registerWorkbenchIpc } from './ipc/register-ipc'
+import { AppUpdateService } from './services/app-update-service'
 import { BotManagerService } from './services/bot-manager-service'
 import {
   commitProjectChanges,
@@ -39,6 +41,7 @@ let pmWorkflowService: PmWorkflowService | null = null
 let botManagerService: BotManagerService | null = null
 let prototypeShareService: PrototypeSharePort | null = null
 let teamOrchestratorService: TeamOrchestratorService | null = null
+let appUpdateService: AppUpdateService | null = null
 let unregisterIpc: (() => void) | null = null
 
 function createEnginePlanSyncRepo(chatEngine: AgentChatEngine): PlanSyncRepository {
@@ -235,6 +238,22 @@ void app.whenReady().then(() => {
     }
   }
 
+  const emitUpdateState = (state: AppUpdateState): void => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send('updater:state', state)
+      }
+    }
+  }
+
+  appUpdateService = new AppUpdateService({
+    dataDir,
+    currentVersion: app.getVersion() || __AIDEVLIB_APP_VERSION__,
+    isPackaged: app.isPackaged,
+    platform: process.platform,
+    onStateChanged: emitUpdateState
+  })
+
   terminalService = new WorkbenchTerminalService(dataDir, (event) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('terminal:event', event)
@@ -318,12 +337,14 @@ void app.whenReady().then(() => {
     botManagerService,
     prototypeShareService,
     teamOrchestratorService,
+    appUpdateService,
     emitWorkEvent,
     emitPmEvent,
     dataDir,
     getWindow: () => mainWindow
   })
   mainWindow = createMainWindow(settings.theme)
+  appUpdateService.startBackgroundCheck()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0 && engine) {
@@ -341,6 +362,10 @@ app.on('window-all-closed', () => {
 app.on('before-quit', () => {
   unregisterIpc?.()
   unregisterIpc = null
+  if (appUpdateService) {
+    appUpdateService.dispose()
+    appUpdateService = null
+  }
   if (prototypeShareService) {
     const activeShare = prototypeShareService
     prototypeShareService = null

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import react from '@vitejs/plugin-react'
@@ -5,11 +6,16 @@ import tailwindcss from '@tailwindcss/vite'
 import { resolvePrototypeAgentDir } from './scripts/resolve-prototype-agent.mjs'
 
 const studioRoot = resolve('.')
+const studioPkg = JSON.parse(readFileSync(join(studioRoot, 'package.json'), 'utf8')) as {
+  version?: string
+}
+const appVersion = studioPkg.version ?? '0.1.0'
 const prototypeAgentDir = resolvePrototypeAgentDir(studioRoot)
 const enablePrototypeExtension = prototypeAgentDir !== null
 
 const sharedDefine = {
-  __AIDEVLIB_ENABLE_PROTOTYPE_EXTENSION__: JSON.stringify(enablePrototypeExtension)
+  __AIDEVLIB_ENABLE_PROTOTYPE_EXTENSION__: JSON.stringify(enablePrototypeExtension),
+  __AIDEVLIB_APP_VERSION__: JSON.stringify(appVersion)
 }
 
 const prototypeMainAliases: Record<string, string> = enablePrototypeExtension

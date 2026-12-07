@@ -45,6 +45,7 @@ import type {
 } from '@aidevlib/agent-chat-engine'
 import type {
   AcceptWorkItemInput,
+  AppUpdatePreferencesPatch,
   CompleteTeamManualStepInput,
   ExportPrototypeHtmlInput,
   LaunchWorkItemExecutionInput,
@@ -90,6 +91,7 @@ import {
   resolveInRepo
 } from '../services/plan-importer'
 import type { PrototypeSharePort } from '../../shared/studio-extension-contract'
+import type { AppUpdateService } from '../services/app-update-service'
 import type { BotManagerService } from '../services/bot-manager-service'
 import type { PlanFileSyncService } from '../services/plan-file-sync'
 import type { PmWorkflowService } from '../services/pm-workflow-service'
@@ -106,6 +108,7 @@ export interface RegisterWorkbenchIpcOptions {
   botManagerService: BotManagerService
   prototypeShareService: PrototypeSharePort | null
   teamOrchestratorService: TeamOrchestratorService
+  appUpdateService: AppUpdateService
   emitWorkEvent: (event: WorkSyncEvent) => void
   emitPmEvent: (event: PmSyncEvent) => void
   dataDir: string
@@ -175,6 +178,7 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
     botManagerService,
     prototypeShareService,
     teamOrchestratorService,
+    appUpdateService,
     emitWorkEvent,
     emitPmEvent,
     dataDir,
@@ -1054,6 +1058,18 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
         error: '当前系统请复制安装命令并在终端中执行'
       }
     }
+  )
+
+  // App Version Management, Auto-Update & Release Changelog
+  ipcMain.handle('updater:getState', () => appUpdateService.getState())
+  ipcMain.handle('updater:check', () => appUpdateService.checkForUpdates({ silent: false }))
+  ipcMain.handle('updater:download', () => appUpdateService.downloadUpdate())
+  ipcMain.handle('updater:quitAndInstall', () => appUpdateService.quitAndInstall())
+  ipcMain.handle('updater:listReleaseNotes', (_e, forceRefresh?: boolean) =>
+    appUpdateService.listReleaseNotes({ forceRefresh: Boolean(forceRefresh) })
+  )
+  ipcMain.handle('updater:updatePrefs', (_e, patch: AppUpdatePreferencesPatch) =>
+    appUpdateService.updatePreferences(patch)
   )
 
   return () => {

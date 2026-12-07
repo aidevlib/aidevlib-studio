@@ -35,3 +35,12 @@ if (found) {
     '  To include the integrated terminal, build Rust host first: pnpm --dir ../agent-runtime run build:rust'
   )
 }
+
+// Stage root CHANGELOG.md into resources/ so packaged apps can display bundled release notes offline
+const rootChangelogPath = resolve(workbenchRoot, '../CHANGELOG.md')
+const destChangelogPath = resolve(workbenchRoot, 'resources/CHANGELOG.md')
+if (existsSync(rootChangelogPath)) {
+  mkdirSync(dirname(destChangelogPath), { recursive: true })
+  copyFileSync(rootChangelogPath, destChangelogPath)
+  console.log(`✓ Staged bundled CHANGELOG.md -> ${destChangelogPath}`)
+}

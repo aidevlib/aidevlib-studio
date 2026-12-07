@@ -60,6 +60,21 @@ import type {
   WorkItemStatus,
   WorkItemStepRecord
 } from '@aidevlib/agent-chat-engine'
+import type {
+  AppUpdatePreferencesPatch,
+  AppUpdateProgress,
+  AppUpdateState,
+  AppUpdateStatus,
+  ReleaseNoteEntry
+} from './update-contract'
+
+export type {
+  AppUpdatePreferencesPatch,
+  AppUpdateProgress,
+  AppUpdateState,
+  AppUpdateStatus,
+  ReleaseNoteEntry
+}
 
 export const CORE_PROVIDER_IDS = [
   'antigravity',
@@ -990,4 +1005,13 @@ export interface WorkbenchApi {
     command: string | null
     error?: string
   }>
+
+  // App Version Management, Auto-Update & Release Changelog
+  getUpdateState(): Promise<AppUpdateState>
+  checkForUpdates(): Promise<AppUpdateState>
+  downloadUpdate(): Promise<AppUpdateState>
+  quitAndInstallUpdate(): Promise<{ ok: boolean; error?: string }>
+  listReleaseNotes(forceRefresh?: boolean): Promise<ReleaseNoteEntry[]>
+  updateUpdaterPreferences(patch: AppUpdatePreferencesPatch): Promise<AppUpdateState>
+  onUpdateState(listener: (state: AppUpdateState) => void): () => void
 }

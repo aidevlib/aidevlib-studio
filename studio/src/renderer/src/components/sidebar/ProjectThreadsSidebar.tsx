@@ -23,6 +23,8 @@ import {
 } from 'lucide-react'
 import type { ProjectRecord, PrototypeRecord, ThreadRecord } from '@aidevlib/agent-chat-engine'
 import { useWorkbenchStore } from '@/store/workbench-store'
+import { useUpdateStore } from '@/store/update-store'
+import { compareSemver } from '@shared/changelog-utils'
 import {
   hasPrototypeExtension,
   usePrototypeSidebarSnapshot
@@ -248,6 +250,15 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
     () => providers.filter((provider) => provider.installed).length,
     [providers]
   )
+  const updateState = useUpdateStore((s) => s.state)
+  const hasAppUpdate =
+    updateState.status === 'downloaded' ||
+    (updateState.status === 'available' &&
+      Boolean(
+        updateState.latestVersion &&
+          compareSemver(updateState.latestVersion, updateState.currentVersion) > 0 &&
+          updateState.ignoredVersion !== updateState.latestVersion
+      ))
 
   const teamStatusByThread = useMemo(() => {
     const runningSet = new Set<string>()
@@ -919,7 +930,9 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
         <button
           type="button"
           onClick={() => {
-            if (installedCliCount === 0) {
+            if (hasAppUpdate) {
+              openSettings('about')
+            } else if (installedCliCount === 0) {
               openSettings('providers')
             } else {
               setSettingsOpen(true)
@@ -943,16 +956,26 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
               {WORKBENCH_BRAND_NAME}
             </span>
             <span className="mt-0.5 block truncate text-[11px] leading-3.5 text-[var(--text-tertiary)]">
-              {installedCliCount > 0
-                ? `${installedCliCount} 个本机 CLI 已就绪`
-                : '点击安装本机 Agent CLI'}
+              {updateState.status === 'downloaded'
+                ? `v${updateState.latestVersion} 已就绪 · 点击重启更新`
+                : hasAppUpdate
+                  ? `发现新版本 v${updateState.latestVersion}`
+                  : installedCliCount > 0
+                    ? `${installedCliCount} 个本机 CLI 已就绪`
+                    : '点击安装本机 Agent CLI'}
             </span>
           </span>
 
-          <Settings
-            className="size-4 shrink-0 text-[var(--text-tertiary)] transition-colors duration-120 group-hover:text-[var(--text-primary)]"
-            strokeWidth={1.75}
-          />
+          {hasAppUpdate ? (
+            <span className="shrink-0 rounded-md bg-violet-500/14 px-1.5 py-0.5 text-[10.5px] font-medium text-violet-700 dark:bg-violet-500/22 dark:text-violet-300">
+              {updateState.status === 'downloaded' ? '更新' : '新版本'}
+            </span>
+          ) : (
+            <Settings
+              className="size-4 shrink-0 text-[var(--text-tertiary)] transition-colors duration-120 group-hover:text-[var(--text-primary)]"
+              strokeWidth={1.75}
+            />
+          )}
         </button>
       </div>
     </aside>

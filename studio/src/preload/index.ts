@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { EngineStreamEvent } from '@aidevlib/agent-chat-engine'
 import type {
+  AppUpdateState,
   BotStreamEvent,
   PmSyncEvent,
   TeamStreamEvent,
@@ -254,7 +255,25 @@ const workbenchApi: WorkbenchApi = {
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   openLocalPath: (absolutePath) => ipcRenderer.invoke('shell:openLocalPath', absolutePath),
   launchCliInstallInTerminal: (providerId) =>
-    ipcRenderer.invoke('shell:launchCliInstallInTerminal', providerId)
+    ipcRenderer.invoke('shell:launchCliInstallInTerminal', providerId),
+
+  // App Version Management, Auto-Update & Release Changelog
+  getUpdateState: () => ipcRenderer.invoke('updater:getState'),
+  checkForUpdates: () => ipcRenderer.invoke('updater:check'),
+  downloadUpdate: () => ipcRenderer.invoke('updater:download'),
+  quitAndInstallUpdate: () => ipcRenderer.invoke('updater:quitAndInstall'),
+  listReleaseNotes: (forceRefresh) =>
+    ipcRenderer.invoke('updater:listReleaseNotes', Boolean(forceRefresh)),
+  updateUpdaterPreferences: (patch) => ipcRenderer.invoke('updater:updatePrefs', patch),
+  onUpdateState: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, payload: AppUpdateState): void => {
+      listener(payload)
+    }
+    ipcRenderer.on('updater:state', wrapped)
+    return () => {
+      ipcRenderer.off('updater:state', wrapped)
+    }
+  }
 }
 
 contextBridge.exposeInMainWorld('workbenchApi', workbenchApi)

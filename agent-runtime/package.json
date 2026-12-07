@@ -1,6 +1,7 @@
 {
   "name": "@aidevlib/agent-runtime",
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "private": true,
   "description": "Cross-platform local Agent runtime extracted from Orca (Rust PTY host, process host, hooks/OSC 7501, multi-subscription accounts, git worktrees, and WebGL-pooled terminal UI)",
   "packageManager": "pnpm@12.18.0",

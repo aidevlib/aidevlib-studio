@@ -1,1 +1,2 @@
 declare const __AIDEVLIB_ENABLE_PROTOTYPE_EXTENSION__: boolean
+declare const __AIDEVLIB_APP_VERSION__: string

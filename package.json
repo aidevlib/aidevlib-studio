@@ -1,6 +1,7 @@
 {
   "name": "aidevlib-studio",
   "version": "0.1.0",
+  "license": "Apache-2.0",
   "private": true,
   "description": "Local multi-Agent CLI desktop workbench (Electron + Kanban + /team + Prototype Studio)",
   "packageManager": "pnpm@12.18.0",
@@ -20,6 +21,7 @@
     "pack:mac": "pnpm --dir agent-runtime run build && pnpm --dir studio run pack:mac",
     "typecheck": "pnpm --dir agent-runtime run typecheck && pnpm --dir studio run typecheck",
     "lint": "pnpm --dir studio run lint",
-    "test": "pnpm --dir agent-runtime run test && pnpm --dir studio run test"
+    "test": "pnpm --dir agent-runtime run test && pnpm --dir studio run test",
+    "bump": "node scripts/bump-version.mjs"
   }
 }

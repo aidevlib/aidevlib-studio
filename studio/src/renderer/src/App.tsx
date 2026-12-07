@@ -3,6 +3,7 @@ import { AlertTriangle, Loader2 } from 'lucide-react'
 import { applyDocumentTheme, useWorkbenchStore } from '@/store/workbench-store'
 import { useWorkStore } from '@/store/work-store'
 import { useTeamStore } from '@/store/team-store'
+import { useUpdateStore } from '@/store/update-store'
 import { WorkbenchHostContext, type WorkbenchModuleHostApi } from '@/modules/module-registry'
 import { ProjectThreadsSidebar } from '@/components/sidebar/ProjectThreadsSidebar'
 import { SearchChatsDialog } from '@/components/sidebar/SearchChatsDialog'
@@ -11,6 +12,7 @@ import { ChatStage } from '@/components/chat/ChatStage'
 import { RightWorkspaceDrawer } from '@/components/workspace/RightWorkspaceDrawer'
 import { SessionOverviewPanel } from '@/components/workspace/SessionOverviewPanel'
 import { SettingsDialog } from '@/components/settings/SettingsDialog'
+import { ChangelogDialog } from '@/components/settings/ChangelogDialog'
 import { OnboardingWizard } from '@/components/onboarding/OnboardingWizard'
 import { FeatureGateDialog } from '@/components/account/FeatureGateDialog'
 import { getPrototypeExtension } from '@/extensions/studio-extension-registry'
@@ -116,7 +118,12 @@ export function App(): React.JSX.Element {
   const subscribeTeamEvents = useTeamStore((s) => s.subscribeTeamEvents)
   const loadAllTeamRuns = useTeamStore((s) => s.loadAllTeamRuns)
   const loadProjectTeamData = useTeamStore((s) => s.loadProjectTeamData)
+  const initUpdateStore = useUpdateStore((s) => s.init)
   const mainStageRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    return initUpdateStore()
+  }, [initUpdateStore])
 
   // Track <main> chat stage width so Overview auto-hides when narrowed (< 920px)
   // and auto-restores whenever width reaches standard (>= 920px) if user pinned it open.
@@ -401,6 +408,7 @@ export function App(): React.JSX.Element {
         <CreateWorkItemDialog />
         <ConcurrentExecutionDialog />
         <SettingsDialog />
+        <ChangelogDialog />
         <OnboardingWizard />
         <FeatureGateDialog />
         <SearchChatsDialog />

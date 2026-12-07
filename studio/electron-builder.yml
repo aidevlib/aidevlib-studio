@@ -6,6 +6,12 @@ directories:
   buildResources: resources/brand
   output: release
 
+publish:
+  - provider: github
+    owner: aidevlib
+    repo: aidevlib-studio
+    releaseType: release
+
 files:
   - out/**/*
   - package.json
@@ -25,6 +31,8 @@ extraResources:
     to: bin
     filter:
       - 'aidevlib-terminal-host*'
+  - from: resources/CHANGELOG.md
+    to: CHANGELOG.md
 
 win:
   icon: resources/brand/app-icon.ico
@@ -49,6 +57,9 @@ mac:
   artifactName: '${productName}-${version}-${arch}.${ext}'
   target:
     - target: dmg
+      arch:
+        - arm64
+    - target: zip
       arch:
         - arm64
 

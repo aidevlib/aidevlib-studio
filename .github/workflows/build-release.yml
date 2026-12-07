@@ -74,11 +74,14 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: pnpm --dir studio run pack:win
 
-      - name: Upload Windows installer artifact
+      - name: Upload Windows installer & auto-update metadata
         uses: actions/upload-artifact@v4
         with:
           name: aidevlib-windows-x64
-          path: studio/release/*.exe
+          path: |
+            studio/release/*.exe
+            studio/release/*.blockmap
+            studio/release/latest.yml
           if-no-files-found: error
 
   build-macos:
@@ -140,16 +143,20 @@ jobs:
           pnpm --dir studio run typecheck
           pnpm --dir studio run test
 
-      - name: Build macOS DMG (arm64)
+      - name: Build macOS DMG + ZIP (arm64)
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: pnpm --dir studio run pack:mac
 
-      - name: Upload macOS DMG artifact
+      - name: Upload macOS DMG, ZIP & auto-update metadata
         uses: actions/upload-artifact@v4
         with:
           name: aidevlib-macos-arm64
-          path: studio/release/*.dmg
+          path: |
+            studio/release/*.dmg
+            studio/release/*.zip
+            studio/release/*.blockmap
+            studio/release/latest-mac.yml
           if-no-files-found: error
 
   publish-release:
@@ -158,6 +165,19 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository (for CHANGELOG.md release notes)
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Extract version changelog notes
+        run: |
+          node scripts/extract-release-notes.mjs "${{ github.ref_name }}" > release-notes.md || true
+          cat release-notes.md
+
       - name: Download Windows artifact
         uses: actions/download-artifact@v4
         with:
@@ -174,5 +194,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: AiDevLib ${{ github.ref_name }}
+          body_path: release-notes.md
           files: dist-release/*
           generate_release_notes: true

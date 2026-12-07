@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertCircle,
+  ArrowDownToLine,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -9,19 +11,26 @@ import {
   Download,
   ExternalLink,
   FolderOpen,
+  History,
   Info,
   Palette,
   RefreshCw,
+  RotateCcw,
+  Scale,
+  Sparkles,
   Terminal
 } from 'lucide-react'
 import type { AppSettings, EffortLevel, ProviderId } from '@aidevlib/agent-chat-engine'
 import { CORE_PROVIDER_IDS } from '@shared/ipc-contract'
+import { compareSemver } from '@shared/changelog-utils'
 import { getCliInstallGuide, getPlatformInstallCommand } from '@shared/cli-install-catalog'
 import { useWorkbenchStore, type SettingsSection } from '@/store/workbench-store'
+import { useUpdateStore } from '@/store/update-store'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { showToast } from '@/components/ui/toast'
 import { PROVIDER_DISPLAY_NAMES, ProviderIcon } from '@/components/icons/ProviderIcons'
+import { StreamingMarkdown } from '@/components/markdown/StreamingMarkdown'
 import {
   BrandLogo,
   WORKBENCH_BRAND_NAME,
@@ -39,7 +48,7 @@ const SECTIONS: ReadonlyArray<{
   { id: 'appearance', label: '外观与交互', icon: Palette },
   { id: 'providers', label: '本机 CLI 与模型', icon: Cpu },
   { id: 'data', label: '数据与隐私', icon: Database },
-  { id: 'about', label: '关于', icon: Info }
+  { id: 'about', label: '关于与更新', icon: Info }
 ]
 
 const SHORTCUTS_MAC = [
@@ -146,6 +155,62 @@ export function SettingsDialog(): React.JSX.Element {
   const updateSettings = useWorkbenchStore((s) => s.updateSettings)
   const refreshProviders = useWorkbenchStore((s) => s.refreshProviders)
   const reopenOnboarding = useWorkbenchStore((s) => s.reopenOnboarding)
+
+  const updateState = useUpdateStore((s) => s.state)
+  const releaseNotes = useUpdateStore((s) => s.releaseNotes)
+  const notesLoaded = useUpdateStore((s) => s.notesLoaded)
+  const loadReleaseNotes = useUpdateStore((s) => s.loadReleaseNotes)
+  const checkForUpdates = useUpdateStore((s) => s.checkForUpdates)
+  const downloadUpdate = useUpdateStore((s) => s.downloadUpdate)
+  const quitAndInstall = useUpdateStore((s) => s.quitAndInstall)
+  const updateUpdaterPrefs = useUpdateStore((s) => s.updatePreferences)
+  const openChangelog = useUpdateStore((s) => s.openChangelog)
+
+  const hasActiveUpdate =
+    updateState.status === 'downloaded' ||
+    (updateState.status === 'available' &&
+      Boolean(
+        updateState.latestVersion &&
+          compareSemver(updateState.latestVersion, updateState.currentVersion) > 0 &&
+          updateState.ignoredVersion !== updateState.latestVersion
+      ))
+
+  useEffect(() => {
+    if (open && section === 'about' && !notesLoaded) {
+      void loadReleaseNotes(false)
+    }
+  }, [open, section, notesLoaded, loadReleaseNotes])
+
+  const latestReleaseEntry = releaseNotes[0] ?? null
+
+  const handleCheckUpdates = async (): Promise<void> => {
+    const next = await checkForUpdates()
+    if (next.status === 'available' && next.latestVersion) {
+      showToast(`发现新版本 v${next.latestVersion}`, 'info')
+    } else if (next.status === 'not-available') {
+      showToast(`当前已是最新版本 v${next.currentVersion}`, 'success')
+    } else if (next.status === 'error' && next.errorMessage) {
+      showToast(next.errorMessage, 'error')
+    }
+  }
+
+  const handleDownloadOrOpenRelease = async (): Promise<void> => {
+    if (!updateState.canAutoInstall) {
+      await window.workbenchApi.openExternal(updateState.latestReleaseUrl ?? updateState.releasesUrl)
+      return
+    }
+    const next = await downloadUpdate()
+    if (next.status === 'error' && next.errorMessage) {
+      showToast(next.errorMessage, 'error')
+    }
+  }
+
+  const handleQuitAndInstall = async (): Promise<void> => {
+    const res = await quitAndInstall()
+    if (!res.ok) {
+      showToast(res.error ?? '重启安装失败', 'error')
+    }
+  }
 
   const [probing, setProbing] = useState(false)
   const [probingProviderId, setProbingProviderId] = useState<ProviderId | null>(null)
@@ -336,6 +401,12 @@ export function SettingsDialog(): React.JSX.Element {
                       >
                         {installedCount}/{totalCount}
                       </span>
+                    )}
+                    {item.id === 'about' && hasActiveUpdate && (
+                      <span
+                        aria-label="有可用更新"
+                        className="size-2 shrink-0 rounded-full bg-violet-500"
+                      />
                     )}
                   </button>
                 )
@@ -792,22 +863,233 @@ export function SettingsDialog(): React.JSX.Element {
             {section === 'about' && (
               <div className="flex flex-col divide-y divide-[var(--border-whisper)]">
                 {/* Clean product identity header */}
-                <div className="flex items-center gap-4 pb-5">
-                  <BrandLogo size="lg" />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="text-base font-semibold tracking-tight text-[var(--text-primary)]">
-                        {WORKBENCH_BRAND_NAME}
-                      </span>
-                      <span className="rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-secondary)]">
-                        {WORKBENCH_VERSION}
-                      </span>
+                <div className="flex items-center justify-between gap-4 pb-4">
+                  <div className="flex min-w-0 items-center gap-3.5">
+                    <BrandLogo size="lg" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-base font-semibold tracking-tight text-[var(--text-primary)]">
+                          {WORKBENCH_BRAND_NAME}
+                        </span>
+                        <span className="rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-secondary)]">
+                          v{updateState.currentVersion}
+                        </span>
+                        <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                          <Scale className="size-3 text-[var(--text-tertiary)]" />
+                          {updateState.license}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-[var(--text-secondary)]">
+                        多 Agent CLI 本地协作与看板同步工作台
+                      </p>
                     </div>
-                    <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                      多 Agent CLI 本地协作与看板同步工作台
-                    </p>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      data-open-changelog-btn
+                      onClick={() => openChangelog(updateState.latestVersion ?? updateState.currentVersion)}
+                    >
+                      <History className="size-3.5" />
+                      更新日志
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="soft"
+                      data-check-update-btn
+                      disabled={
+                        updateState.status === 'checking' || updateState.status === 'downloading'
+                      }
+                      onClick={() => void handleCheckUpdates()}
+                    >
+                      <RefreshCw
+                        className={cn(
+                          'size-3.5',
+                          updateState.status === 'checking' && 'animate-spin'
+                        )}
+                      />
+                      检查更新
+                    </Button>
                   </div>
                 </div>
+
+                {/* Version management & live update status (borderless subtle semantic tint per AGENTS.md) */}
+                <div className="flex flex-col gap-3 py-4">
+                  {updateState.status === 'available' && updateState.latestVersion && (
+                    <div className="-mx-6 flex flex-col gap-2.5 bg-violet-500/[0.06] px-6 py-3 dark:bg-violet-500/[0.11]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-xs font-medium text-violet-700 dark:text-violet-300">
+                          <Sparkles className="size-3.5 shrink-0" />
+                          <span>
+                            发现新版本{' '}
+                            <span className="font-mono font-semibold">
+                              v{updateState.latestVersion}
+                            </span>
+                            {updateState.latestPublishedAt
+                              ? ` · 发布于 ${updateState.latestPublishedAt}`
+                              : ''}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => openChangelog(updateState.latestVersion)}
+                          >
+                            查看完整日志
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            onClick={() => void handleDownloadOrOpenRelease()}
+                          >
+                            {updateState.canAutoInstall ? (
+                              <>
+                                <ArrowDownToLine className="size-3.5" />
+                                下载更新
+                              </>
+                            ) : (
+                              <>
+                                <ExternalLink className="size-3.5" />
+                                前往下载
+                              </>
+                            )}
+                          </Button>
+                        </div>
+                      </div>
+                      {updateState.autoInstallHint && (
+                        <p className="text-[11.5px] text-[var(--text-secondary)]">
+                          {updateState.autoInstallHint}
+                        </p>
+                      )}
+                      {updateState.latestReleaseNotes && (
+                        <div className="max-h-36 overflow-y-auto pt-1 text-xs">
+                          <StreamingMarkdown
+                            content={updateState.latestReleaseNotes}
+                            streaming={false}
+                            className="text-xs"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {updateState.status === 'downloading' && updateState.progress && (
+                    <div className="-mx-6 flex flex-col gap-2 bg-violet-500/[0.06] px-6 py-3 dark:bg-violet-500/[0.11]">
+                      <div className="flex items-center justify-between text-xs text-[var(--text-primary)]">
+                        <span className="font-medium">
+                          正在下载新版本 v{updateState.latestVersion}…
+                        </span>
+                        <span className="font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
+                          {Math.round(updateState.progress.percent)}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-active)]">
+                        <div
+                          className="h-full rounded-full bg-[var(--primary-bg)] transition-[width] duration-150"
+                          style={{
+                            width: `${Math.max(4, Math.min(100, updateState.progress.percent))}%`
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {updateState.status === 'downloaded' && (
+                    <div className="-mx-6 flex items-center justify-between gap-3 bg-emerald-500/[0.07] px-6 py-3 dark:bg-emerald-500/[0.12]">
+                      <div className="flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                        <CheckCircle2 className="size-4 shrink-0" />
+                        <span>
+                          新版本 v{updateState.latestVersion} 已下载就绪，重启应用即可自动安装
+                        </span>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        onClick={() => void handleQuitAndInstall()}
+                      >
+                        <RotateCcw className="size-3.5" />
+                        立即重启并更新
+                      </Button>
+                    </div>
+                  )}
+
+                  {updateState.status === 'error' && updateState.errorMessage && (
+                    <div className="-mx-6 flex items-center justify-between gap-3 bg-amber-500/[0.07] px-6 py-2.5 dark:bg-amber-500/[0.12]">
+                      <div className="flex min-w-0 items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
+                        <AlertCircle className="size-3.5 shrink-0" />
+                        <span className="truncate">{updateState.errorMessage}</span>
+                      </div>
+                      <Button size="sm" variant="ghost" onClick={() => void handleCheckUpdates()}>
+                        重试
+                      </Button>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-sm font-medium text-[var(--text-primary)]">
+                        启动时自动检查更新
+                      </div>
+                      <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                        {updateState.status === 'not-available'
+                          ? `当前已是最新版本 v${updateState.currentVersion}`
+                          : updateState.checkedAt
+                            ? `上次检查：${new Date(updateState.checkedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
+                            : '基于 GitHub Releases 检查正式版本与更新日志'}
+                      </div>
+                    </div>
+                    <SegmentedOption<'on' | 'off'>
+                      value={updateState.autoCheckEnabled ? 'on' : 'off'}
+                      options={[
+                        { value: 'on', label: '开启' },
+                        { value: 'off', label: '关闭' }
+                      ]}
+                      onChange={(v) => void updateUpdaterPrefs({ autoCheckEnabled: v === 'on' })}
+                    />
+                  </div>
+                </div>
+
+                {/* Inline latest changelog preview */}
+                {latestReleaseEntry && (
+                  <div className="py-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-medium text-[var(--text-primary)]">
+                          最近更新日志
+                        </span>
+                        <span className="rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                          {latestReleaseEntry.tagName}
+                        </span>
+                        {latestReleaseEntry.publishedAt && (
+                          <span className="text-[11px] text-[var(--text-tertiary)] tabular-nums">
+                            {latestReleaseEntry.publishedAt}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openChangelog(latestReleaseEntry.version)}
+                        className="cursor-pointer text-xs text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)]"
+                      >
+                        查看全部版本 →
+                      </button>
+                    </div>
+                    <div className="relative mt-2.5 max-h-40 overflow-hidden">
+                      <StreamingMarkdown
+                        content={latestReleaseEntry.notesMarkdown}
+                        streaming={false}
+                        className="text-xs"
+                      />
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-[var(--surface-elevated)] to-transparent"
+                      />
+                    </div>
+                  </div>
+                )}
 
                 {/* Keyboard Shortcuts Cheatsheet */}
                 <div className="py-4">
@@ -827,17 +1109,29 @@ export function SettingsDialog(): React.JSX.Element {
                   </div>
                 </div>
 
-                {/* Runtime summary */}
-                <div className="flex items-center justify-between gap-4 pt-4">
+                {/* Open-source license & runtime summary */}
+                <div className="flex items-center justify-between gap-4 pt-4 pb-2">
                   <div>
-                    <div className="text-sm font-medium text-[var(--text-primary)]">运行状态</div>
+                    <div className="text-sm font-medium text-[var(--text-primary)]">
+                      开源协议与运行状态
+                    </div>
                     <p className="mt-1 text-xs text-[var(--text-secondary)]">
-                      {platformLabel} · 本地 SQLite (WAL) · 已就绪 {installedCount}/{totalCount} 个本机 CLI
+                      Apache-2.0 开源协议 · {platformLabel} · 已就绪 {installedCount}/{totalCount} 个本机 CLI
                     </p>
                   </div>
-                  <Button size="sm" variant="soft" onClick={reopenOnboarding}>
-                    重新查看首次引导
-                  </Button>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => void window.workbenchApi.openExternal(updateState.repoUrl)}
+                    >
+                      <ExternalLink className="size-3.5" />
+                      GitHub
+                    </Button>
+                    <Button size="sm" variant="soft" onClick={reopenOnboarding}>
+                      重新查看引导
+                    </Button>
+                  </div>
                 </div>
               </div>
             )}
