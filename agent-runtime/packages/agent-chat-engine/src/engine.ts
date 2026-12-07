@@ -1,0 +1,1070 @@
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import type {
+  AppSettings,
+  ApprovalMeta,
+  BotEscalationFilter,
+  BotEscalationRecord,
+  BotFilter,
+  BotMessageFilter,
+  BotMessageRecord,
+  BotRecord,
+  CreateBotEscalationInput,
+  CreateBotInput,
+  CreateBotMessageInput,
+  CreateEntityLinkInput,
+  CreateMilestoneInput,
+  CreatePlanInput,
+  CreatePrototypeInput,
+  CreatePrototypeRevisionInput,
+  CreateSpecPackageInput,
+  CreateWorkItemInput,
+  CreateWorkItemStepInput,
+  EffortLevel,
+  EngineStreamEvent,
+  EntityLinkFilter,
+  EntityLinkRecord,
+  InitialWorkItemStepInput,
+  ModelOption,
+  PlanRecord,
+  ProjectMilestoneRecord,
+  ProjectPortfolioSummary,
+  ProjectPreference,
+  ProjectRecord,
+  ProjectRoleRecord,
+  PrototypeRecord,
+  PrototypeRevisionRecord,
+  ProviderId,
+  ProviderProbeInfo,
+  ReorderWorkItemEntry,
+  ResolveApprovalInput,
+  SendTurnInput,
+  SlashCommandItem,
+  SpecPackageFilter,
+  SpecPackageRecord,
+  ThreadKind,
+  ThreadRecord,
+  ThreadTranscript,
+  TurnItemRecord,
+  TurnUsage,
+  UpdateBotEscalationPatch,
+  UpdateBotPatch,
+  UpdateMilestonePatch,
+  UpdatePlanPatch,
+  UpdateProjectRolePatch,
+  UpdatePrototypePatch,
+  UpdateSpecPackagePatch,
+  UpdateWorkItemPatch,
+  UpdateWorkItemStepPatch,
+  UpsertProjectRoleInput,
+  WorkItemFilter,
+  WorkItemRecord,
+  WorkItemStepRecord
+} from './types.js'
+import { WorkbenchDb } from './storage/workbench-db.js'
+import { ProviderRegistry } from './adapters/provider-registry.js'
+import { createDeltaCoalescer } from './coalescer/delta-coalescer.js'
+
+export interface AgentChatEngineOptions {
+  dbPath: string
+}
+
+interface PendingApprovalEntry {
+  threadId: string
+  turnId: string
+  itemId: string
+  approval: ApprovalMeta
+  reply: (optionId: string) => void
+}
+
+interface ActiveRunState {
+  threadId: string
+  turnId: string
+  abortController: AbortController
+  startedAt: number
+}
+
+function deriveInitialThreadTitle(text: string): string {
+  const cleaned = text.replace(/\s+/g, ' ').trim()
+  if (cleaned.length === 0) return '新对话'
+  return cleaned.length > 36 ? `${cleaned.slice(0, 36)}…` : cleaned
+}
+
+export class AgentChatEngine {
+  private readonly db: WorkbenchDb
+  private readonly registry: ProviderRegistry
+  private readonly listeners = new Set<(event: EngineStreamEvent) => void>()
+  private readonly activeRuns = new Map<string, ActiveRunState>()
+  private readonly pendingApprovals = new Map<string, PendingApprovalEntry>()
+
+  constructor(options: AgentChatEngineOptions) {
+    this.db = new WorkbenchDb(options.dbPath)
+    this.registry = new ProviderRegistry()
+  }
+
+  onEvent(listener: (event: EngineStreamEvent) => void): () => void {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  getDb(): WorkbenchDb {
+    return this.db
+  }
+
+  private emit(event: EngineStreamEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event)
+      } catch {
+        // Never allow one subscriber error to break streaming
+      }
+    }
+  }
+
+  // ---- Projects & Preferences ----
+
+  listProjects(): ProjectRecord[] {
+    return this.db.listProjects()
+  }
+
+  getProject(projectId: string): ProjectRecord | null {
+    return this.db.getProject(projectId)
+  }
+
+  updateProjectSettings(projectId: string, settingsJson: string): ProjectRecord | null {
+    return this.db.updateProjectSettings(projectId, settingsJson)
+  }
+
+  addProject(rootPath: string, customName?: string): ProjectRecord {
+    const trimmed = rootPath.trim()
+    const isGitRepo = existsSync(join(trimmed, '.git'))
+    const name = customName?.trim() || basename(trimmed) || trimmed
+    return this.db.upsertProject({ name, rootPath: trimmed, isGitRepo })
+  }
+
+  async removeProject(projectId: string): Promise<void> {
+    const threads = this.db.listThreads(projectId)
+    for (const thread of threads) {
+      await this.stopTurn(thread.id)
+      await this.registry.disposeThread(thread.id)
+    }
+    this.db.removeProject(projectId)
+  }
+
+  listProjectPreferences(): ProjectPreference[] {
+    return this.db.listProjectPreferences()
+  }
+
+  getEffectiveProjectPreference(projectId: string | null): {
+    provider: ProviderId
+    modelId: string | null
+    effort: EffortLevel | null
+  } {
+    if (projectId !== null) {
+      const saved = this.db.getProjectPreference(projectId)
+      if (saved) {
+        return {
+          provider: saved.provider,
+          modelId: saved.modelId,
+          effort: saved.effort
+        }
+      }
+    }
+    const settings = this.db.getAppSettings()
+    return {
+      provider: settings.defaultProvider,
+      modelId: settings.defaultModelId,
+      effort: settings.defaultEffort
+    }
+  }
+
+  setProjectPreference(input: {
+    projectId: string
+    provider: ProviderId
+    modelId: string | null
+    effort: EffortLevel | null
+  }): ProjectPreference {
+    const saved = this.db.setProjectPreference(input)
+    this.emit({ type: 'preference.updated', preference: saved })
+    return saved
+  }
+
+  // ---- Threads ----
+
+  listThreads(projectId?: string | null): ThreadRecord[] {
+    return this.db.listThreads(projectId)
+  }
+
+  getThread(threadId: string): ThreadRecord | null {
+    return this.db.getThread(threadId)
+  }
+
+  listThreadsByWorkItem(workItemId: string): ThreadRecord[] {
+    return this.db.listThreadsByWorkItem(workItemId)
+  }
+
+  createThread(
+    input: {
+      projectId?: string | null
+      title?: string
+      provider?: ProviderId
+      modelId?: string | null
+      effort?: EffortLevel | null
+      workItemId?: string | null
+      threadKind?: ThreadKind
+    } = {}
+  ): ThreadRecord {
+    const projectId = input.projectId ?? null
+    if (projectId !== null && !this.db.getProject(projectId)) {
+      throw new Error(`Project not found: ${projectId}`)
+    }
+    const workItemId = input.workItemId ?? null
+    if (workItemId !== null && !this.db.getWorkItem(workItemId)) {
+      throw new Error(`WorkItem not found: ${workItemId}`)
+    }
+    const pref = this.getEffectiveProjectPreference(projectId)
+    const provider = input.provider ?? pref.provider
+    const modelId = input.modelId !== undefined ? input.modelId : pref.modelId
+    const effort = input.effort !== undefined ? input.effort : pref.effort
+
+    const thread = this.db.createThread({
+      projectId,
+      title: input.title,
+      provider,
+      modelId,
+      effort,
+      workItemId,
+      threadKind: input.threadKind ?? 'chat'
+    })
+    this.emit({ type: 'thread.updated', thread })
+    return thread
+  }
+
+  linkThreadToWorkItem(
+    threadId: string,
+    workItemId: string | null,
+    threadKind?: ThreadKind
+  ): ThreadRecord | null {
+    if (workItemId !== null && !this.db.getWorkItem(workItemId)) {
+      throw new Error(`WorkItem not found: ${workItemId}`)
+    }
+    const updated = this.db.updateThread(threadId, {
+      workItemId,
+      ...(threadKind !== undefined ? { threadKind } : {})
+    })
+    if (updated) {
+      this.emit({ type: 'thread.updated', thread: updated })
+    }
+    return updated
+  }
+
+  moveThreadToProject(threadId: string, projectId: string | null): ThreadRecord | null {
+    const existing = this.db.getThread(threadId)
+    if (!existing) return null
+
+    if (projectId !== null && !this.db.getProject(projectId)) {
+      throw new Error(`Project not found: ${projectId}`)
+    }
+
+    if (existing.projectId === projectId) {
+      return existing
+    }
+
+    const hasTurns = this.db.countThreadTurns(threadId) > 0
+    const adoptedPref =
+      !hasTurns && projectId !== null ? this.getEffectiveProjectPreference(projectId) : null
+
+    // Moving a thread changes its effective cwd, so clear nativeSessionId safely.
+    const updated = this.db.updateThread(threadId, {
+      projectId,
+      nativeSessionId: null,
+      ...(adoptedPref
+        ? {
+            provider: adoptedPref.provider,
+            modelId: adoptedPref.modelId,
+            effort: adoptedPref.effort
+          }
+        : {})
+    })
+
+    if (updated) {
+      this.emit({ type: 'thread.updated', thread: updated })
+    }
+    return updated
+  }
+
+  updateThreadSelection(
+    threadId: string,
+    selection: { provider: ProviderId; modelId: string | null; effort: EffortLevel | null }
+  ): ThreadRecord | null {
+    const existing = this.db.getThread(threadId)
+    if (!existing) return null
+
+    // Changing provider resets nativeSessionId because sessions are provider-scoped
+    const providerChanged = existing.provider !== selection.provider
+    const updated = this.db.updateThread(threadId, {
+      provider: selection.provider,
+      modelId: selection.modelId,
+      effort: selection.effort,
+      ...(providerChanged ? { nativeSessionId: null } : {})
+    })
+
+    if (updated) {
+      if (updated.projectId !== null) {
+        this.setProjectPreference({
+          projectId: updated.projectId,
+          provider: selection.provider,
+          modelId: selection.modelId,
+          effort: selection.effort
+        })
+      } else {
+        this.db.updateAppSettings({
+          defaultProvider: selection.provider,
+          defaultModelId: selection.modelId,
+          defaultEffort: selection.effort
+        })
+      }
+      this.emit({ type: 'thread.updated', thread: updated })
+    }
+    return updated
+  }
+
+  renameThread(threadId: string, title: string): ThreadRecord | null {
+    const trimmed = title.trim()
+    if (!trimmed) return null
+    const updated = this.db.updateThread(threadId, {
+      title: trimmed,
+      titleSource: 'user'
+    })
+    if (updated) {
+      this.emit({ type: 'thread.updated', thread: updated })
+    }
+    return updated
+  }
+
+  pinThread(threadId: string, pinned: boolean): ThreadRecord | null {
+    const updated = this.db.updateThread(threadId, { pinned })
+    if (updated) {
+      this.emit({ type: 'thread.updated', thread: updated })
+    }
+    return updated
+  }
+
+  async deleteThread(threadId: string): Promise<void> {
+    await this.stopTurn(threadId)
+    await this.registry.disposeThread(threadId)
+    this.db.deleteThread(threadId)
+  }
+
+  getThreadTranscript(threadId: string): ThreadTranscript | null {
+    return this.db.getThreadTranscript(threadId)
+  }
+
+  // ---- Plans ----
+
+  listPlans(projectId: string): PlanRecord[] {
+    return this.db.listPlans(projectId)
+  }
+
+  getPlan(planId: string): PlanRecord | null {
+    return this.db.getPlan(planId)
+  }
+
+  getPlanBySourcePath(projectId: string, sourcePath: string): PlanRecord | null {
+    return this.db.getPlanBySourcePath(projectId, sourcePath)
+  }
+
+  createPlan(input: CreatePlanInput): PlanRecord {
+    return this.db.createPlan(input)
+  }
+
+  updatePlan(planId: string, patch: UpdatePlanPatch): PlanRecord | null {
+    return this.db.updatePlan(planId, patch)
+  }
+
+  deletePlan(planId: string): void {
+    this.db.deletePlan(planId)
+  }
+
+  // ---- Work Items ----
+
+  listWorkItems(projectId: string, filter?: WorkItemFilter): WorkItemRecord[] {
+    return this.db.listWorkItems(projectId, filter)
+  }
+
+  getWorkItem(workItemId: string): WorkItemRecord | null {
+    return this.db.getWorkItem(workItemId)
+  }
+
+  getWorkItemByCode(projectId: string, code: string): WorkItemRecord | null {
+    return this.db.getWorkItemByCode(projectId, code)
+  }
+
+  createWorkItem(input: CreateWorkItemInput): WorkItemRecord {
+    return this.db.createWorkItem(input)
+  }
+
+  updateWorkItem(workItemId: string, patch: UpdateWorkItemPatch): WorkItemRecord | null {
+    return this.db.updateWorkItem(workItemId, patch)
+  }
+
+  deleteWorkItem(workItemId: string): void {
+    this.db.deleteWorkItem(workItemId)
+  }
+
+  reorderWorkItems(projectId: string, updates: ReorderWorkItemEntry[]): WorkItemRecord[] {
+    return this.db.reorderWorkItems(projectId, updates)
+  }
+
+  // ---- Work Item Steps ----
+
+  listWorkItemSteps(workItemId: string): WorkItemStepRecord[] {
+    return this.db.listWorkItemSteps(workItemId)
+  }
+
+  createWorkItemStep(input: CreateWorkItemStepInput): WorkItemStepRecord {
+    return this.db.createWorkItemStep(input)
+  }
+
+  updateWorkItemStep(stepId: string, patch: UpdateWorkItemStepPatch): WorkItemStepRecord | null {
+    return this.db.updateWorkItemStep(stepId, patch)
+  }
+
+  deleteWorkItemStep(stepId: string): void {
+    this.db.deleteWorkItemStep(stepId)
+  }
+
+  replaceWorkItemSteps(
+    workItemId: string,
+    steps: InitialWorkItemStepInput[]
+  ): WorkItemStepRecord[] {
+    return this.db.replaceWorkItemSteps(workItemId, steps)
+  }
+
+  // ---- Entity Links ----
+
+  listEntityLinks(projectId: string, filter?: EntityLinkFilter): EntityLinkRecord[] {
+    return this.db.listEntityLinks(projectId, filter)
+  }
+
+  createEntityLink(input: CreateEntityLinkInput): EntityLinkRecord {
+    return this.db.createEntityLink(input)
+  }
+
+  deleteEntityLink(id: string): void {
+    this.db.deleteEntityLink(id)
+  }
+
+  // ---- Prototypes & Revisions ----
+
+  listPrototypes(projectId: string): PrototypeRecord[] {
+    return this.db.listPrototypes(projectId)
+  }
+
+  getPrototype(prototypeId: string): PrototypeRecord | null {
+    return this.db.getPrototype(prototypeId)
+  }
+
+  createPrototype(input: CreatePrototypeInput): PrototypeRecord {
+    return this.db.createPrototype(input)
+  }
+
+  updatePrototype(prototypeId: string, patch: UpdatePrototypePatch): PrototypeRecord | null {
+    return this.db.updatePrototype(prototypeId, patch)
+  }
+
+  deletePrototype(prototypeId: string): void {
+    this.db.deletePrototype(prototypeId)
+  }
+
+  listPrototypeRevisions(prototypeId: string): PrototypeRevisionRecord[] {
+    return this.db.listPrototypeRevisions(prototypeId)
+  }
+
+  createPrototypeRevision(input: CreatePrototypeRevisionInput): PrototypeRevisionRecord {
+    return this.db.createPrototypeRevision(input)
+  }
+
+  // ---- Bots, Messages & Escalations (Schema v4) ----
+
+  listBots(filter?: BotFilter): BotRecord[] {
+    return this.db.listBots(filter)
+  }
+
+  getBot(botId: string): BotRecord | null {
+    return this.db.getBot(botId)
+  }
+
+  createBot(input: CreateBotInput): BotRecord {
+    return this.db.createBot(input)
+  }
+
+  updateBot(botId: string, patch: UpdateBotPatch): BotRecord | null {
+    return this.db.updateBot(botId, patch)
+  }
+
+  deleteBot(botId: string): void {
+    this.db.deleteBot(botId)
+  }
+
+  incrementBotHandledCount(botId: string, delta?: number): BotRecord | null {
+    return this.db.incrementBotHandledCount(botId, delta)
+  }
+
+  listBotMessages(filter?: BotMessageFilter): BotMessageRecord[] {
+    return this.db.listBotMessages(filter)
+  }
+
+  createBotMessage(input: CreateBotMessageInput): BotMessageRecord {
+    return this.db.createBotMessage(input)
+  }
+
+  listBotEscalations(filter?: BotEscalationFilter): BotEscalationRecord[] {
+    return this.db.listBotEscalations(filter)
+  }
+
+  getBotEscalation(escalationId: string): BotEscalationRecord | null {
+    return this.db.getBotEscalation(escalationId)
+  }
+
+  createBotEscalation(input: CreateBotEscalationInput): BotEscalationRecord {
+    return this.db.createBotEscalation(input)
+  }
+
+  updateBotEscalation(
+    escalationId: string,
+    patch: UpdateBotEscalationPatch
+  ): BotEscalationRecord | null {
+    return this.db.updateBotEscalation(escalationId, patch)
+  }
+
+  countPendingEscalations(projectId?: string | null): number {
+    return this.db.countPendingEscalations(projectId)
+  }
+
+  // ---- Milestones, Project Roles, Spec Packages & Portfolio (Schema v4) ----
+
+  listMilestones(projectId: string): ProjectMilestoneRecord[] {
+    return this.db.listMilestones(projectId)
+  }
+
+  getMilestone(milestoneId: string): ProjectMilestoneRecord | null {
+    return this.db.getMilestone(milestoneId)
+  }
+
+  createMilestone(input: CreateMilestoneInput): ProjectMilestoneRecord {
+    return this.db.createMilestone(input)
+  }
+
+  updateMilestone(
+    milestoneId: string,
+    patch: UpdateMilestonePatch
+  ): ProjectMilestoneRecord | null {
+    return this.db.updateMilestone(milestoneId, patch)
+  }
+
+  deleteMilestone(milestoneId: string): void {
+    this.db.deleteMilestone(milestoneId)
+  }
+
+  listProjectRoles(projectId: string): ProjectRoleRecord[] {
+    return this.db.listProjectRoles(projectId)
+  }
+
+  getProjectRole(roleId: string): ProjectRoleRecord | null {
+    return this.db.getProjectRole(roleId)
+  }
+
+  ensureDefaultProjectRoles(projectId: string): ProjectRoleRecord[] {
+    return this.db.ensureDefaultProjectRoles(projectId)
+  }
+
+  upsertProjectRole(input: UpsertProjectRoleInput): ProjectRoleRecord {
+    return this.db.upsertProjectRole(input)
+  }
+
+  updateProjectRole(roleId: string, patch: UpdateProjectRolePatch): ProjectRoleRecord | null {
+    return this.db.updateProjectRole(roleId, patch)
+  }
+
+  deleteProjectRole(roleId: string): void {
+    this.db.deleteProjectRole(roleId)
+  }
+
+  listSpecPackages(projectId: string, filter?: SpecPackageFilter): SpecPackageRecord[] {
+    return this.db.listSpecPackages(projectId, filter)
+  }
+
+  getSpecPackage(specPackageId: string): SpecPackageRecord | null {
+    return this.db.getSpecPackage(specPackageId)
+  }
+
+  createSpecPackage(input: CreateSpecPackageInput): SpecPackageRecord {
+    return this.db.createSpecPackage(input)
+  }
+
+  updateSpecPackage(
+    specPackageId: string,
+    patch: UpdateSpecPackagePatch
+  ): SpecPackageRecord | null {
+    return this.db.updateSpecPackage(specPackageId, patch)
+  }
+
+  deleteSpecPackage(specPackageId: string): void {
+    this.db.deleteSpecPackage(specPackageId)
+  }
+
+  getProjectPortfolioSummary(projectId?: string): ProjectPortfolioSummary {
+    return this.db.getProjectPortfolioSummary(projectId)
+  }
+
+  // ---- Providers & Settings ----
+
+  probeProviders(forceRefresh = false): Promise<ProviderProbeInfo[]> {
+    return this.registry.probeAll(forceRefresh)
+  }
+
+  listProviderModels(providerId: ProviderId, cwd?: string): Promise<ModelOption[]> {
+    return this.registry.listModels(providerId, cwd)
+  }
+
+  listSlashCommands(providerId: ProviderId, cwd?: string): Promise<SlashCommandItem[]> {
+    return this.registry.listCommands(providerId, cwd)
+  }
+
+  getAppSettings(): AppSettings {
+    return this.db.getAppSettings()
+  }
+
+  updateAppSettings(patch: Partial<AppSettings>): AppSettings {
+    return this.db.updateAppSettings(patch)
+  }
+
+  isThreadRunning(threadId: string): boolean {
+    return this.activeRuns.has(threadId)
+  }
+
+  // ---- Turn Execution with 60ms Delta Coalescer & Lifecycle Barriers ----
+
+  async sendTurn(input: SendTurnInput): Promise<{ userTurnId: string; assistantTurnId: string }> {
+    const thread = this.db.getThread(input.threadId)
+    if (!thread) {
+      throw new Error(`Thread not found: ${input.threadId}`)
+    }
+    const project = thread.projectId !== null ? this.db.getProject(thread.projectId) : null
+    if (thread.projectId !== null && !project) {
+      throw new Error(`Project not found: ${thread.projectId}`)
+    }
+    if (this.activeRuns.has(thread.id)) {
+      throw new Error('当前对话正在生成中，请先等待完成或点击停止')
+    }
+
+    const provider = input.provider ?? thread.provider
+    const modelId = input.modelId !== undefined ? input.modelId : thread.modelId
+    const effort = input.effort !== undefined ? input.effort : thread.effort
+    const providerChanged = provider !== thread.provider
+
+    // Auto-title on first user message & persist preference immediately
+    const shouldAutoTitle = thread.titleSource === 'auto' && thread.title === '新对话'
+    const updatedThread =
+      this.db.updateThread(thread.id, {
+        provider,
+        modelId,
+        effort,
+        ...(providerChanged ? { nativeSessionId: null } : {}),
+        ...(shouldAutoTitle ? { title: deriveInitialThreadTitle(input.text) } : {})
+      }) ?? thread
+
+    if (project) {
+      this.setProjectPreference({
+        projectId: project.id,
+        provider,
+        modelId,
+        effort
+      })
+    } else {
+      this.db.updateAppSettings({
+        defaultProvider: provider,
+        defaultModelId: modelId,
+        defaultEffort: effort
+      })
+    }
+    this.emit({ type: 'thread.updated', thread: updatedThread })
+
+    const attachments = input.attachments ?? []
+    const userTurn = this.db.createTurn({
+      threadId: thread.id,
+      role: 'user',
+      provider: null,
+      modelId: null,
+      effort: null,
+      status: 'completed',
+      userText: input.text,
+      attachments
+    })
+
+    const assistantTurn = this.db.createTurn({
+      threadId: thread.id,
+      role: 'assistant',
+      provider,
+      modelId,
+      effort,
+      status: 'streaming'
+    })
+
+    const abortController = new AbortController()
+    const startedAt = Date.now()
+    this.activeRuns.set(thread.id, {
+      threadId: thread.id,
+      turnId: assistantTurn.id,
+      abortController,
+      startedAt
+    })
+
+    this.emit({
+      type: 'turn.started',
+      threadId: thread.id,
+      userTurn,
+      assistantTurn
+    })
+
+    const cwd = project ? project.rootPath : homedir()
+
+    // Launch background turn execution so IPC caller gets immediate IDs
+    void this.executeAssistantTurn({
+      thread: updatedThread,
+      cwd,
+      assistantTurnId: assistantTurn.id,
+      text: input.text,
+      attachments,
+      provider,
+      modelId,
+      effort,
+      abortController,
+      startedAt
+    })
+
+    return { userTurnId: userTurn.id, assistantTurnId: assistantTurn.id }
+  }
+
+  async stopTurn(threadId: string): Promise<void> {
+    const active = this.activeRuns.get(threadId)
+    if (!active) return
+    // Cancel any pending approvals belonging to this thread
+    for (const [reqId, pending] of this.pendingApprovals) {
+      if (pending.threadId === threadId) {
+        this.pendingApprovals.delete(reqId)
+        pending.reply('__cancelled__')
+      }
+    }
+    active.abortController.abort()
+  }
+
+  resolveApproval(input: ResolveApprovalInput): boolean {
+    const pending = this.pendingApprovals.get(input.requestId)
+    if (!pending || pending.threadId !== input.threadId) {
+      return false
+    }
+    this.pendingApprovals.delete(input.requestId)
+
+    const chosenOption = pending.approval.options.find((o) => o.id === input.optionId)
+    const denied = chosenOption?.kind === 'deny' || input.optionId === '__cancelled__'
+    const updatedMeta: ApprovalMeta = {
+      ...pending.approval,
+      decision: input.optionId,
+      decisionLabel: chosenOption?.label ?? (denied ? '已拒绝' : '已允许')
+    }
+
+    const updatedItem = this.db.upsertTurnItem({
+      id: pending.itemId,
+      turnId: pending.turnId,
+      kind: 'approval',
+      status: denied ? 'denied' : 'completed',
+      text: pending.approval.title,
+      meta: updatedMeta as unknown as Record<string, unknown>
+    })
+
+    this.emit({
+      type: 'approval.resolved',
+      threadId: pending.threadId,
+      turnId: pending.turnId,
+      requestId: input.requestId,
+      item: updatedItem
+    })
+
+    pending.reply(input.optionId)
+    return true
+  }
+
+  async dispose(): Promise<void> {
+    for (const threadId of [...this.activeRuns.keys()]) {
+      await this.stopTurn(threadId)
+    }
+    await this.registry.disposeAll()
+    this.db.close()
+  }
+
+  private async executeAssistantTurn(args: {
+    thread: ThreadRecord
+    cwd: string
+    assistantTurnId: string
+    text: string
+    attachments: SendTurnInput['attachments']
+    provider: ProviderId
+    modelId: string | null
+    effort: EffortLevel | null
+    abortController: AbortController
+    startedAt: number
+  }): Promise<void> {
+    const { thread, cwd, assistantTurnId, provider, modelId, effort, abortController, startedAt } =
+      args
+
+    let nextItemSeq = 1
+    let activeTextItemId: string | null = null
+    let activeThinkingItemId: string | null = null
+    let thinkingStartedAt: number | null = null
+    const toolItemIds = new Map<string, string>()
+    const liveItemMeta = new Map<string, { kind: TurnItemRecord['kind']; seq: number; meta: Record<string, unknown> | null }>()
+    const latestTexts = new Map<string, string>()
+    let finalUsage: TurnUsage | null = null
+
+    const coalescer = createDeltaCoalescer({
+      emit: (itemId, text) => {
+        const info = liveItemMeta.get(itemId)
+        if (!info) return
+        latestTexts.set(itemId, text)
+        const now = Date.now()
+        const meta =
+          info.kind === 'thinking' && thinkingStartedAt
+            ? { ...(info.meta ?? {}), durationMs: now - thinkingStartedAt }
+            : info.meta
+        const item: TurnItemRecord = {
+          id: itemId,
+          turnId: assistantTurnId,
+          seq: info.seq,
+          kind: info.kind,
+          status: 'streaming',
+          text,
+          meta,
+          updatedAt: now
+        }
+        this.emit({
+          type: 'item.updated',
+          threadId: thread.id,
+          turnId: assistantTurnId,
+          item
+        })
+      }
+    })
+
+    const sealActiveStreamingItems = (kindFilter?: 'text' | 'thinking'): void => {
+      coalescer.flushAll()
+      const candidates: Array<{ id: string; kind: 'text' | 'thinking' }> = []
+      if ((!kindFilter || kindFilter === 'thinking') && activeThinkingItemId) {
+        candidates.push({ id: activeThinkingItemId, kind: 'thinking' })
+        activeThinkingItemId = null
+      }
+      if ((!kindFilter || kindFilter === 'text') && activeTextItemId) {
+        candidates.push({ id: activeTextItemId, kind: 'text' })
+        activeTextItemId = null
+      }
+
+      for (const candidate of candidates) {
+        const info = liveItemMeta.get(candidate.id)
+        const text = coalescer.snapshot(candidate.id)?.text ?? latestTexts.get(candidate.id) ?? ''
+        const meta =
+          candidate.kind === 'thinking' && thinkingStartedAt
+            ? { ...(info?.meta ?? {}), durationMs: Date.now() - thinkingStartedAt }
+            : info?.meta ?? null
+        if (candidate.kind === 'thinking') {
+          thinkingStartedAt = null
+        }
+        const persisted = this.db.upsertTurnItem({
+          id: candidate.id,
+          turnId: assistantTurnId,
+          seq: info?.seq,
+          kind: candidate.kind,
+          status: 'completed',
+          text,
+          meta
+        })
+        coalescer.forget(candidate.id)
+        this.emit({
+          type: 'item.updated',
+          threadId: thread.id,
+          turnId: assistantTurnId,
+          item: persisted
+        })
+      }
+    }
+
+    try {
+      const adapter = this.registry.get(provider)
+      const result = await adapter.runTurn({
+        threadId: thread.id,
+        cwd,
+        text: args.text,
+        attachments: args.attachments ?? [],
+        modelId,
+        effort,
+        nativeSessionId: thread.nativeSessionId,
+        signal: abortController.signal,
+        callbacks: {
+          onSessionId: (nativeSessionId) => {
+            if (nativeSessionId && nativeSessionId !== thread.nativeSessionId) {
+              this.db.updateThread(thread.id, { nativeSessionId })
+            }
+          },
+          onThinkingDelta: (delta) => {
+            if (!activeThinkingItemId) {
+              // Seal active text block if model switches back to thinking
+              if (activeTextItemId) {
+                sealActiveStreamingItems('text')
+              }
+              activeThinkingItemId = randomUUID()
+              thinkingStartedAt = Date.now()
+              liveItemMeta.set(activeThinkingItemId, {
+                kind: 'thinking',
+                seq: nextItemSeq++,
+                meta: {}
+              })
+            }
+            coalescer.append(activeThinkingItemId, delta)
+          },
+          onTextDelta: (delta) => {
+            if (activeThinkingItemId) {
+              sealActiveStreamingItems('thinking')
+            }
+            if (!activeTextItemId) {
+              activeTextItemId = randomUUID()
+              liveItemMeta.set(activeTextItemId, {
+                kind: 'text',
+                seq: nextItemSeq++,
+                meta: null
+              })
+            }
+            coalescer.append(activeTextItemId, delta)
+          },
+          onToolCall: (toolCall) => {
+            // Lifecycle barrier: flush preceding thinking/text before showing tool activity
+            sealActiveStreamingItems()
+            const key = toolCall.toolCallId || `${toolCall.toolName}-${nextItemSeq}`
+            let itemId = toolItemIds.get(key)
+            let seq: number | undefined
+            if (!itemId) {
+              itemId = randomUUID()
+              toolItemIds.set(key, itemId)
+              seq = nextItemSeq++
+              liveItemMeta.set(itemId, { kind: 'tool_call', seq, meta: null })
+            } else {
+              seq = liveItemMeta.get(itemId)?.seq
+            }
+            const persisted = this.db.upsertTurnItem({
+              id: itemId,
+              turnId: assistantTurnId,
+              seq,
+              kind: 'tool_call',
+              status: toolCall.status,
+              text: toolCall.title,
+              meta: toolCall as unknown as Record<string, unknown>
+            })
+            this.emit({
+              type: 'item.updated',
+              threadId: thread.id,
+              turnId: assistantTurnId,
+              item: persisted
+            })
+          },
+          onApprovalRequest: (approval, reply) => {
+            // Lifecycle barrier: flush all preceding text before approval card appears
+            sealActiveStreamingItems()
+            const itemId = randomUUID()
+            const seq = nextItemSeq++
+            const persisted = this.db.upsertTurnItem({
+              id: itemId,
+              turnId: assistantTurnId,
+              seq,
+              kind: 'approval',
+              status: 'waiting_approval',
+              text: approval.title,
+              meta: approval as unknown as Record<string, unknown>
+            })
+            this.pendingApprovals.set(approval.requestId, {
+              threadId: thread.id,
+              turnId: assistantTurnId,
+              itemId,
+              approval,
+              reply
+            })
+            this.emit({
+              type: 'approval.requested',
+              threadId: thread.id,
+              turnId: assistantTurnId,
+              item: persisted,
+              approval
+            })
+          },
+          onUsage: (usage) => {
+            finalUsage = usage
+          }
+        }
+      })
+
+      sealActiveStreamingItems()
+      const durationMs = Date.now() - startedAt
+      const status = result.stopped ? 'stopped' : 'completed'
+      const usage = result.usage ?? finalUsage
+
+      if (result.nativeSessionId) {
+        this.db.updateThread(thread.id, { nativeSessionId: result.nativeSessionId })
+      }
+      this.db.completeTurn(assistantTurnId, { status, durationMs, usage })
+
+      this.emit({
+        type: 'turn.completed',
+        threadId: thread.id,
+        turnId: assistantTurnId,
+        status,
+        durationMs,
+        usage
+      })
+    } catch (error) {
+      sealActiveStreamingItems()
+      const message = error instanceof Error ? error.message : String(error)
+      const durationMs = Date.now() - startedAt
+
+      const errorItem = this.db.upsertTurnItem({
+        turnId: assistantTurnId,
+        seq: nextItemSeq++,
+        kind: 'error',
+        status: 'error',
+        text: message,
+        meta: null
+      })
+      this.emit({
+        type: 'item.updated',
+        threadId: thread.id,
+        turnId: assistantTurnId,
+        item: errorItem
+      })
+
+      this.db.completeTurn(assistantTurnId, { status: 'error', durationMs, usage: finalUsage })
+      this.emit({
+        type: 'turn.failed',
+        threadId: thread.id,
+        turnId: assistantTurnId,
+        message,
+        recoverable: true
+      })
+    } finally {
+      coalescer.dispose()
+      if (this.activeRuns.get(thread.id)?.turnId === assistantTurnId) {
+        this.activeRuns.delete(thread.id)
+      }
+    }
+  }
+}

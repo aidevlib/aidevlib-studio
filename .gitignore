@@ -1,0 +1,16 @@
+# Dependencies & build outputs
+**/node_modules/
+**/dist/
+**/out/
+**/release/
+**/target/
+studio/resources/bin/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.log
+*.local
+.vscode/
+.idea/
+_private/

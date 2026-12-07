@@ -1,0 +1,16 @@
+packages:
+  - "packages/*"
+
+allowUnusedPatches: true
+
+allowBuilds:
+  esbuild: true
+
+patchedDependencies:
+  "@xterm/xterm@6.1.0-beta.340": patches/@xterm__xterm@6.1.0-beta.340.patch
+  "@xterm/headless@6.1.0-beta.338": patches/@xterm__headless@6.1.0-beta.338.patch
+  "@xterm/addon-webgl@0.20.0-beta.333": patches/@xterm__addon-webgl@0.20.0-beta.333.patch
+  "@xterm/addon-serialize@0.15.0-beta.334": patches/@xterm__addon-serialize@0.15.0-beta.334.patch
+  "@xterm/addon-search@0.17.0-beta.334": patches/@xterm__addon-search@0.17.0-beta.334.patch
+  "@xterm/addon-ligatures@0.11.0-beta.334": patches/@xterm__addon-ligatures@0.11.0-beta.334.patch
+  "@xterm/addon-image@0.10.0-beta.335": patches/@xterm__addon-image@0.10.0-beta.335.patch

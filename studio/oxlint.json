@@ -1,0 +1,16 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["react", "typescript", "unicorn"],
+  "jsPlugins": [
+    "./config/oxlint-plugins/ime-enter-guard.mjs",
+    "./config/oxlint-plugins/quadratic-buffer-concat.mjs"
+  ],
+  "rules": {
+    "react/rules-of-hooks": "error",
+    "react/exhaustive-deps": "warn",
+    "typescript/no-explicit-any": "warn",
+    "ime-enter-guard/require-ime-guard": "error",
+    "quadratic-buffer-concat/no-loop-carried-concat": "error"
+  },
+  "ignorePatterns": ["out/**", "dist/**", "node_modules/**"]
+}

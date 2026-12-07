@@ -1,0 +1,1189 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEditor, EditorContent } from '@tiptap/react'
+import StarterKit from '@tiptap/starter-kit'
+import Placeholder from '@tiptap/extension-placeholder'
+import {
+  ArrowUp,
+  AtSign,
+  ChevronDown,
+  Command,
+  ImagePlus,
+  Plus,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  Terminal,
+  Users,
+  X
+} from 'lucide-react'
+import type {
+  ChatAttachment,
+  EffortLevel,
+  ProviderId,
+  SlashCommandItem
+} from '@aidevlib/agent-chat-engine'
+import type { ProjectFileEntry } from '@shared/ipc-contract'
+import { getComposerDraftKey, useWorkbenchStore } from '@/store/workbench-store'
+import { useTeamStore } from '@/store/team-store'
+import { ModelPickerPopover } from './ModelPickerPopover'
+import { EffortSlider } from './EffortSlider'
+import {
+  FileMentionChip,
+  SlashCommandChip,
+  extractFileMentionsFromDoc,
+  parsePlainTextToComposerContent,
+  resolveSlashCommandCategory,
+  type SlashCommandCategory
+} from './composer-token-nodes'
+import { FileTypeIcon } from '@/components/file-tree'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger
+} from '@/components/ui/menu'
+import { PROVIDER_DISPLAY_NAMES } from '@/components/icons/ProviderIcons'
+import { Tooltip } from '@/components/ui/tooltip'
+import { showToast } from '@/components/ui/toast'
+import { cn } from '@/lib/cn'
+
+const EFFORT_SHORT_LABELS: Readonly<Record<EffortLevel, string>> = {
+  low: 'Low',
+  medium: 'Med',
+  high: 'High',
+  xhigh: 'XHigh'
+}
+
+const WORKBENCH_SLASH_COMMANDS: readonly SlashCommandItem[] = [
+  {
+    name: 'team',
+    description: '零预设动态组建跨 CLI 团队：强脑出蓝图 + 省流执行 + 0-Token 门禁，实时同步看板',
+    inputHint: '[--auto] [--eco] <任务或 Bug 描述>',
+    category: 'workbench',
+    source: 'workbench'
+  },
+  { name: 'new', description: '开启一条新对话', category: 'workbench', source: 'workbench' },
+  { name: 'model', description: '切换供应商、模型或推理强度', category: 'workbench', source: 'workbench' },
+  { name: 'files', description: '打开右侧工程文件目录与查看器', category: 'workbench', source: 'workbench' },
+  { name: 'git', description: '打开右侧 Git 分支、改动与提交记录', category: 'workbench', source: 'workbench' },
+  { name: 'term', description: '打开右侧内置本地终端', category: 'workbench', source: 'workbench' }
+]
+
+const PROJECT_ONLY_WORKBENCH_COMMANDS = new Set(['team', 'files', 'git', 'term'])
+
+const SOURCE_LABELS: Readonly<Partial<Record<SlashCommandItem['source'], string>>> = {
+  'project-skill': '工程技能',
+  'user-skill': '本机技能',
+  'builtin-skill': '内置技能',
+  'claude-command': '自定义',
+  acp: 'CLI',
+  'cli-builtin': 'CLI',
+  workbench: '工作台'
+}
+
+interface FloatingPillComposerProps {
+  centered?: boolean
+  compact?: boolean
+  onAfterSend?: () => void
+}
+
+const EMPTY_ATTACHMENTS: ChatAttachment[] = []
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : ''
+      const comma = result.indexOf(',')
+      resolve(comma >= 0 ? result.slice(comma + 1) : result)
+    }
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(file)
+  })
+}
+
+export function FloatingPillComposer({
+  centered = false,
+  compact = false,
+  onAfterSend
+}: FloatingPillComposerProps): React.JSX.Element {
+  const activeProjectId = useWorkbenchStore((s) => s.activeProjectId)
+  const activeThreadId = useWorkbenchStore((s) => s.activeThreadId)
+  const projects = useWorkbenchStore((s) => s.projects)
+  const threads = useWorkbenchStore((s) => s.threads)
+  const preferencesByProject = useWorkbenchStore((s) => s.preferencesByProject)
+  const modelsByProvider = useWorkbenchStore((s) => s.modelsByProvider)
+  const settings = useWorkbenchStore((s) => s.settings)
+  const runningThreads = useWorkbenchStore((s) => s.runningThreads)
+  const composerDraftSeed = useWorkbenchStore((s) => s.composerDraftSeed)
+  const draftKey = getComposerDraftKey(activeThreadId, activeProjectId)
+  const currentDraft = useWorkbenchStore((s) => s.composerDraftsByKey[draftKey])
+
+  const sendTurn = useWorkbenchStore((s) => s.sendTurn)
+  const stopActiveTurn = useWorkbenchStore((s) => s.stopActiveTurn)
+  const updateActiveSelection = useWorkbenchStore((s) => s.updateActiveSelection)
+  const createThreadInProject = useWorkbenchStore((s) => s.createThreadInProject)
+  const renameThread = useWorkbenchStore((s) => s.renameThread)
+  const setRightDrawerTab = useWorkbenchStore((s) => s.setRightDrawerTab)
+  const setComposerDraftText = useWorkbenchStore((s) => s.setComposerDraftText)
+  const setComposerDraftAttachments = useWorkbenchStore((s) => s.setComposerDraftAttachments)
+  const clearComposerDraft = useWorkbenchStore((s) => s.clearComposerDraft)
+
+  const activeProject = projects.find((p) => p.id === activeProjectId) ?? null
+  const activeThread = threads.find((t) => t.id === activeThreadId) ?? null
+  const projectPref = activeProjectId ? preferencesByProject[activeProjectId] : undefined
+
+  const provider: ProviderId =
+    activeThread?.provider ?? projectPref?.provider ?? settings.defaultProvider
+  const modelId: string | null =
+    activeThread?.modelId ?? projectPref?.modelId ?? settings.defaultModelId
+  const effort: EffortLevel | null =
+    activeThread?.effort ?? projectPref?.effort ?? settings.defaultEffort
+
+  const isRunning = activeThreadId ? Boolean(runningThreads[activeThreadId]) : false
+  const attachments = currentDraft?.attachments ?? EMPTY_ATTACHMENTS
+  const hasText = (currentDraft?.text ?? '').trim().length > 0
+  const [modelPickerOpen, setModelPickerOpen] = useState(false)
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false)
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false)
+
+  // @ file mention state
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null)
+  const [mentionResults, setMentionResults] = useState<ProjectFileEntry[]>([])
+  const [mentionIndex, setMentionIndex] = useState(0)
+
+  // / slash command & skills state
+  const [cliCommands, setCliCommands] = useState<SlashCommandItem[]>([])
+  const [slashQuery, setSlashQuery] = useState<string | null>(null)
+  const [slashIndex, setSlashIndex] = useState(0)
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const slashListRef = useRef<HTMLDivElement | null>(null)
+  const mentionListRef = useRef<HTMLDivElement | null>(null)
+  const pendingMenuActionRef = useRef<'mention' | 'slash' | null>(null)
+  const dragDepthRef = useRef(0)
+  const draftKeyRef = useRef(draftKey)
+  const isHydratingDraftRef = useRef(false)
+  const lastAppliedSeedNonceRef = useRef<number>(composerDraftSeed?.nonce ?? 0)
+
+  // Load real CLI slash commands & local/project skills whenever provider or project changes
+  useEffect(() => {
+    let cancelled = false
+    void window.workbenchApi
+      .listSlashCommands(provider, activeProject?.rootPath)
+      .then((items) => {
+        if (!cancelled) setCliCommands(items)
+      })
+      .catch(() => {
+        if (!cancelled) setCliCommands([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [provider, activeProject?.rootPath])
+
+  const allSlashCommands = useMemo<SlashCommandItem[]>(() => {
+    const seen = new Set<string>()
+    const merged: SlashCommandItem[] = []
+    for (const wb of WORKBENCH_SLASH_COMMANDS) {
+      if (!activeProject && PROJECT_ONLY_WORKBENCH_COMMANDS.has(wb.name)) continue
+      if (!seen.has(wb.name)) {
+        seen.add(wb.name)
+        merged.push(wb)
+      }
+    }
+    for (const item of cliCommands) {
+      if (!seen.has(item.name)) {
+        seen.add(item.name)
+        merged.push(item)
+      }
+    }
+    return merged
+  }, [cliCommands, activeProject])
+
+  const filteredSlash = useMemo<SlashCommandItem[]>(() => {
+    if (slashQuery === null) return []
+    const q = slashQuery.trim().toLowerCase()
+    if (!q) return allSlashCommands
+    return allSlashCommands
+      .filter(
+        (c) =>
+          c.name.toLowerCase().includes(q) || c.description.toLowerCase().includes(q)
+      )
+      .sort((a, b) => {
+        const aExact = a.name.toLowerCase() === q ? 0 : 1
+        const bExact = b.name.toLowerCase() === q ? 0 : 1
+        if (aExact !== bExact) return aExact - bExact
+        const aStarts = a.name.toLowerCase().startsWith(q) ? 0 : 1
+        const bStarts = b.name.toLowerCase().startsWith(q) ? 0 : 1
+        if (aStarts !== bStarts) return aStarts - bStarts
+        const aWb = a.source === 'workbench' ? 0 : 1
+        const bWb = b.source === 'workbench' ? 0 : 1
+        return aWb - bWb
+      })
+  }, [allSlashCommands, slashQuery])
+
+  const knownCommandCategories = useMemo(() => {
+    const map = new Map<string, SlashCommandCategory>()
+    map.set('team', 'workbench')
+    for (const item of cliCommands) {
+      map.set(
+        item.name.toLowerCase(),
+        item.category === 'skill' ? 'skill' : 'agent'
+      )
+    }
+    return map
+  }, [cliCommands])
+
+  // Keep latest interactive state in a ref so TipTap's handleKeyDown never reads stale closures
+  const keyStateRef = useRef({
+    isRunning,
+    sendKey: settings.sendKey,
+    mentionQuery,
+    mentionResults,
+    mentionIndex,
+    slashQuery,
+    filteredSlash,
+    slashIndex,
+    knownCommandCategories,
+    activeProjectPath: activeProject?.rootPath ?? null,
+    submit: () => {},
+    stop: () => {},
+    pickMention: (_entry: ProjectFileEntry) => {},
+    pickSlash: (_item: SlashCommandItem) => {}
+  })
+
+  const placeholderText = `给 ${PROVIDER_DISPLAY_NAMES[provider]} 发消息`
+
+  const editor = useEditor({
+    content: parsePlainTextToComposerContent(currentDraft?.text ?? ''),
+    extensions: [
+      StarterKit.configure({
+        heading: false,
+        blockquote: false,
+        bulletList: false,
+        orderedList: false,
+        horizontalRule: false,
+        codeBlock: false
+      }),
+      SlashCommandChip,
+      FileMentionChip,
+      Placeholder.configure({
+        placeholder: placeholderText
+      })
+    ],
+    editorProps: {
+      attributes: {
+        class: cn(
+          'tiptap-composer thin-scroll max-h-[208px] min-h-[24px] w-full overflow-y-auto text-[var(--text-primary)]',
+          compact ? 'text-[14px] leading-[1.5]' : 'text-[15px] leading-[1.55]'
+        )
+      },
+      handleKeyDown: (_view, event) => {
+        // Mandatory CJK IME guard (enforced by ime-enter-guard oxlint plugin)
+        if (event.isComposing || event.keyCode === 229) {
+          return false
+        }
+        const st = keyStateRef.current
+
+        if (event.key === 'Escape') {
+          if (st.mentionQuery !== null) {
+            setMentionQuery(null)
+            return true
+          }
+          if (st.slashQuery !== null) {
+            setSlashQuery(null)
+            return true
+          }
+          if (st.isRunning) {
+            st.stop()
+            return true
+          }
+          return false
+        }
+
+        if (st.mentionQuery !== null && st.mentionResults.length > 0) {
+          if (event.key === 'ArrowDown') {
+            event.preventDefault()
+            setMentionIndex((i) => (i + 1) % st.mentionResults.length)
+            return true
+          }
+          if (event.key === 'ArrowUp') {
+            event.preventDefault()
+            setMentionIndex((i) => (i - 1 + st.mentionResults.length) % st.mentionResults.length)
+            return true
+          }
+          if (event.key === 'Enter' || event.key === 'Tab') {
+            event.preventDefault()
+            const pick = st.mentionResults[st.mentionIndex]
+            if (pick) st.pickMention(pick)
+            return true
+          }
+        }
+
+        if (st.slashQuery !== null && st.filteredSlash.length > 0) {
+          if (event.key === 'ArrowDown') {
+            event.preventDefault()
+            setSlashIndex((i) => (i + 1) % st.filteredSlash.length)
+            return true
+          }
+          if (event.key === 'ArrowUp') {
+            event.preventDefault()
+            setSlashIndex((i) => (i - 1 + st.filteredSlash.length) % st.filteredSlash.length)
+            return true
+          }
+          if (event.key === 'Enter' || event.key === 'Tab') {
+            event.preventDefault()
+            const pick = st.filteredSlash[st.slashIndex]
+            if (pick) st.pickSlash(pick)
+            return true
+          }
+        }
+
+        const modSend = st.sendKey === 'mod-enter'
+        if (event.key === 'Enter') {
+          if (modSend) {
+            if (event.metaKey || event.ctrlKey) {
+              event.preventDefault()
+              st.submit()
+              return true
+            }
+            return false
+          }
+          if (!event.shiftKey) {
+            event.preventDefault()
+            st.submit()
+            return true
+          }
+        }
+        return false
+      }
+    },
+    onUpdate: ({ editor: ed }) => {
+      if (isHydratingDraftRef.current) return
+      const { from, empty } = ed.state.selection
+      const $from = ed.state.selection.$from
+      const paraStart = $from.start()
+      const beforeInPara = ed.state.doc.textBetween(paraStart, from, '\n', '\ufffc')
+
+      // Live auto-format leading `/command ` (e.g. `/team `) into a formatted inline token chip
+      if (empty && !ed.view.composing && paraStart === 1) {
+        const autoCmdMatch = /^\/([a-zA-Z0-9:_-]+)\s$/.exec(beforeInPara)
+        if (autoCmdMatch?.[1]) {
+          const cmdName = autoCmdMatch[1]
+          const category = resolveSlashCommandCategory(
+            cmdName,
+            keyStateRef.current.knownCommandCategories
+          )
+          if (category) {
+            const replaceFrom = from - autoCmdMatch[0].length
+            setSlashQuery(null)
+            ed.chain()
+              .deleteRange({ from: replaceFrom, to: from })
+              .insertContent([
+                { type: 'slashCommandChip', attrs: { name: cmdName, category } },
+                { type: 'text', text: ' ' }
+              ])
+              .run()
+            return
+          }
+        }
+      }
+
+      const plain = ed.getText({ blockSeparator: '\n' })
+      setComposerDraftText(draftKeyRef.current, plain)
+
+      // Detect @file mention right before cursor (supports adjacent chips via \ufffc sentinel)
+      const mentionMatch = /(?:^|[\s\ufffc])@([^\s@\ufffc]*)$/.exec(beforeInPara)
+      if (mentionMatch && keyStateRef.current.activeProjectPath) {
+        setMentionQuery(mentionMatch[1] ?? '')
+        setMentionIndex(0)
+        setSlashQuery(null)
+        return
+      }
+      setMentionQuery(null)
+
+      // Detect /command or /skill right before cursor (supports hyphen, colon, underscore, CJK search)
+      const slashMatch = /(?:^|[\s\ufffc])\/([^\s/\ufffc]*)$/.exec(beforeInPara)
+      if (slashMatch) {
+        setSlashQuery(slashMatch[1] ?? '')
+        setSlashIndex(0)
+      } else {
+        setSlashQuery(null)
+      }
+    }
+  })
+
+  // Scroll keyboard-highlighted item into view inside slash & mention popups
+  useEffect(() => {
+    const container = slashListRef.current
+    if (!container || slashQuery === null) return
+    const activeEl = container.querySelector<HTMLElement>('[data-active="true"]')
+    activeEl?.scrollIntoView({ block: 'nearest' })
+  }, [slashIndex, slashQuery])
+
+  useEffect(() => {
+    const container = mentionListRef.current
+    if (!container || mentionQuery === null) return
+    const activeEl = container.querySelector<HTMLElement>('[data-active="true"]')
+    activeEl?.scrollIntoView({ block: 'nearest' })
+  }, [mentionIndex, mentionQuery])
+
+  // Hydrate TipTap content whenever active thread/scope draftKey changes (zero cross-thread leakage)
+  useEffect(() => {
+    draftKeyRef.current = draftKey
+    if (!editor || editor.isDestroyed) return
+    const savedText = useWorkbenchStore.getState().composerDraftsByKey[draftKey]?.text ?? ''
+    const currentText = editor.getText({ blockSeparator: '\n' })
+    if (currentText !== savedText) {
+      isHydratingDraftRef.current = true
+      try {
+        editor.commands.setContent(
+          parsePlainTextToComposerContent(savedText, keyStateRef.current.knownCommandCategories),
+          { emitUpdate: false }
+        )
+      } finally {
+        isHydratingDraftRef.current = false
+      }
+    }
+  }, [draftKey, editor])
+
+  // Apply newly seeded draft (e.g. from prompt suggestion, reuse button, or file viewer @ button)
+  useEffect(() => {
+    if (!composerDraftSeed || !editor || editor.isDestroyed) return
+    if (composerDraftSeed.nonce === lastAppliedSeedNonceRef.current) return
+    lastAppliedSeedNonceRef.current = composerDraftSeed.nonce
+    isHydratingDraftRef.current = true
+    try {
+      editor.commands.setContent(
+        parsePlainTextToComposerContent(
+          composerDraftSeed.text,
+          keyStateRef.current.knownCommandCategories
+        ),
+        {
+          emitUpdate: false
+        }
+      )
+      editor.commands.focus('end')
+    } finally {
+      isHydratingDraftRef.current = false
+    }
+  }, [composerDraftSeed, editor])
+
+  // Fetch fuzzy project files whenever @mention query changes
+  useEffect(() => {
+    if (mentionQuery === null || !activeProject) {
+      return
+    }
+    let cancelled = false
+    void window.workbenchApi
+      .searchProjectFiles(activeProject.rootPath, mentionQuery)
+      .then((files) => {
+        if (!cancelled) {
+          setMentionResults(files)
+          setMentionIndex(0)
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [mentionQuery, activeProject])
+
+  const insertMentionFile = useCallback(
+    (entry: ProjectFileEntry) => {
+      if (!editor) return
+      const { from } = editor.state.selection
+      const paraStart = editor.state.selection.$from.start()
+      const before = editor.state.doc.textBetween(paraStart, from, '\n', '\ufffc')
+      const match = /@([^\s@\ufffc]*)$/.exec(before)
+      if (match) {
+        const deleteFrom = from - match[0].length
+        editor
+          .chain()
+          .focus()
+          .deleteRange({ from: deleteFrom, to: from })
+          .insertContent([
+            {
+              type: 'fileMentionChip',
+              attrs: {
+                path: entry.relativePath,
+                name: entry.name,
+                isDirectory: false
+              }
+            },
+            { type: 'text', text: ' ' }
+          ])
+          .run()
+      }
+      setMentionQuery(null)
+    },
+    [editor]
+  )
+
+  const selectSlashCommand = useCallback(
+    (item: SlashCommandItem) => {
+      if (!editor) return
+      const { from } = editor.state.selection
+      const paraStart = editor.state.selection.$from.start()
+      const before = editor.state.doc.textBetween(paraStart, from, '\n', '\ufffc')
+      const match = /\/([^\s/\ufffc]*)$/.exec(before)
+      const deleteFrom = match ? from - match[0].length : from
+
+      setSlashQuery(null)
+
+      if (item.category === 'workbench') {
+        if (item.name === 'team') {
+          editor
+            .chain()
+            .focus()
+            .deleteRange({ from: deleteFrom, to: from })
+            .insertContent([
+              {
+                type: 'slashCommandChip',
+                attrs: { name: 'team', category: 'workbench' }
+              },
+              { type: 'text', text: ' ' }
+            ])
+            .run()
+          return
+        }
+        editor.chain().focus().deleteRange({ from: deleteFrom, to: from }).run()
+        if (item.name === 'new') {
+          void createThreadInProject(activeProjectId)
+        } else if (item.name === 'model') {
+          setModelPickerOpen(true)
+        } else if (item.name === 'files' && activeProjectId) {
+          setRightDrawerTab('files')
+        } else if (item.name === 'git' && activeProjectId) {
+          setRightDrawerTab('git')
+        } else if (item.name === 'term' && activeProjectId) {
+          setRightDrawerTab('terminal')
+        }
+        return
+      }
+
+      // Skill or Agent CLI slash command: insert formatted chip that serializes cleanly to `/name `
+      const chipCategory: SlashCommandCategory =
+        item.category === 'skill' ? 'skill' : 'agent'
+      editor
+        .chain()
+        .focus()
+        .deleteRange({ from: deleteFrom, to: from })
+        .insertContent([
+          {
+            type: 'slashCommandChip',
+            attrs: { name: item.name, category: chipCategory }
+          },
+          { type: 'text', text: ' ' }
+        ])
+        .run()
+    },
+    [activeProjectId, createThreadInProject, editor, setRightDrawerTab]
+  )
+
+  const handleFilesSelected = useCallback(async (files: FileList | File[]) => {
+    const incoming = Array.from(files)
+    const next: ChatAttachment[] = []
+    for (const file of incoming) {
+      if (file.type.startsWith('image/')) {
+        const base64 = await readFileAsBase64(file)
+        next.push({
+          id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'image',
+          name: file.name || 'image.png',
+          mimeType: file.type || 'image/png',
+          base64,
+          sizeBytes: file.size
+        })
+      }
+    }
+    if (next.length > 0) {
+      const key = draftKeyRef.current
+      const prev = useWorkbenchStore.getState().composerDraftsByKey[key]?.attachments ?? []
+      setComposerDraftAttachments(key, [...prev, ...next])
+    }
+  }, [setComposerDraftAttachments])
+
+  const handleSubmit = useCallback(async () => {
+    if (!editor || isRunning) return
+    const text = editor.getText({ blockSeparator: '\n' }).trim()
+    const key = draftKeyRef.current
+    const currentAtts = useWorkbenchStore.getState().composerDraftsByKey[key]?.attachments ?? []
+    if (!text && currentAtts.length === 0) return
+
+    // Intercept Workbench-native /team multi-agent collaboration command before single-CLI sendTurn
+    const teamMatch = /^\/team(?:\s+([\s\S]*))?$/i.exec(text)
+    if (teamMatch) {
+      let remaining = (teamMatch[1] ?? '').trim()
+      let inlineExecutionMode: 'auto' | 'confirm' | undefined
+      let inlineCostProfile: 'eco' | 'balanced' | 'max' | undefined
+      while (true) {
+        const modeFlag = /^--(auto|confirm)\b\s*/i.exec(remaining)
+        if (modeFlag?.[1]) {
+          inlineExecutionMode = modeFlag[1].toLowerCase() as 'auto' | 'confirm'
+          remaining = remaining.slice(modeFlag[0].length).trim()
+          continue
+        }
+        const profileFlag = /^--(eco|balanced|max)\b\s*/i.exec(remaining)
+        if (profileFlag?.[1]) {
+          inlineCostProfile = profileFlag[1].toLowerCase() as 'eco' | 'balanced' | 'max'
+          remaining = remaining.slice(profileFlag[0].length).trim()
+          continue
+        }
+        break
+      }
+      const teamPrompt = remaining
+      if (!teamPrompt) {
+        showToast(
+          '请在 /team 后输入任务或 Bug 描述，例如：/team 修复登录页白屏 或 /team --auto --eco 实现导出功能',
+          'info'
+        )
+        editor.chain().focus('end').run()
+        return
+      }
+      const targetProjectId = activeThread?.projectId ?? activeProjectId
+      if (!targetProjectId) {
+        showToast('请先选择或添加一个本地工程后再使用 /team 多角色协同', 'info')
+        return
+      }
+
+      isHydratingDraftRef.current = true
+      try {
+        editor.commands.clearContent(false)
+      } finally {
+        isHydratingDraftRef.current = false
+      }
+      clearComposerDraft(key)
+      setMentionQuery(null)
+      setSlashQuery(null)
+
+      try {
+        let resolvedThreadId = activeThreadId
+        let currentTitle = activeThread?.title ?? ''
+        if (!resolvedThreadId) {
+          const created = await createThreadInProject(targetProjectId)
+          resolvedThreadId = created.id
+          currentTitle = created.title
+        }
+        if (currentTitle === '新对话' || !currentTitle.trim()) {
+          const shortTitle = `Team · ${teamPrompt.split(/\r?\n/)[0]?.slice(0, 26) ?? '协同任务'}`
+          void renameThread(resolvedThreadId, shortTitle)
+        }
+        const projSettings = useTeamStore.getState().projectSettingsByProject[targetProjectId]
+        const projectMode = inlineExecutionMode ?? projSettings?.defaultExecutionMode ?? 'confirm'
+        await useTeamStore.getState().startTeamPlanning({
+          projectId: targetProjectId,
+          sourceThreadId: resolvedThreadId,
+          prompt: teamPrompt,
+          preferredProvider: provider,
+          preferredModelId: modelId,
+          preferredEffort: effort,
+          ...(inlineExecutionMode ? { executionMode: inlineExecutionMode } : {}),
+          ...(inlineCostProfile ? { costProfile: inlineCostProfile } : {})
+        })
+        showToast(
+          projectMode === 'auto'
+            ? '已启动 /team（全自动 Auto）：已登记看板，规划蓝图后将自动执行…'
+            : '已启动 /team 强脑规划：已登记看板「待规划」，正在生成压缩蓝图…',
+          'success'
+        )
+        onAfterSend?.()
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '启动 /team 规划失败', 'error')
+      }
+      return
+    }
+
+    // Merge any inline @file chips into turn attachments (deduplicated) before clearing editor
+    const inlineFiles = extractFileMentionsFromDoc(editor.state.doc)
+    const toSendAttachments: ChatAttachment[] = [...currentAtts]
+    for (const file of inlineFiles) {
+      if (!toSendAttachments.some((a) => a.kind === 'file' && a.path === file.path)) {
+        toSendAttachments.push({
+          id: `file-${file.path}`,
+          kind: 'file',
+          name: file.name,
+          mimeType: 'text/plain',
+          path: file.path
+        })
+      }
+    }
+    isHydratingDraftRef.current = true
+    try {
+      editor.commands.clearContent(false)
+    } finally {
+      isHydratingDraftRef.current = false
+    }
+    clearComposerDraft(key)
+    setMentionQuery(null)
+    setSlashQuery(null)
+
+    await sendTurn(text, toSendAttachments)
+    onAfterSend?.()
+  }, [
+    activeProjectId,
+    activeThread,
+    activeThreadId,
+    clearComposerDraft,
+    createThreadInProject,
+    editor,
+    effort,
+    isRunning,
+    modelId,
+    onAfterSend,
+    provider,
+    renameThread,
+    sendTurn
+  ])
+
+  // Keep TipTap placeholder in sync when provider changes without reading refs in render
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return
+    const ext = editor.extensionManager.extensions.find((e) => e.name === 'placeholder')
+    if (ext && 'options' in ext && ext.options && typeof ext.options === 'object') {
+      ;(ext.options as { placeholder?: string }).placeholder = placeholderText
+      editor.view.dispatch(editor.state.tr)
+    }
+  }, [editor, placeholderText])
+
+  // Sync latest handlers & popup state into ref every render
+  useEffect(() => {
+    keyStateRef.current = {
+      isRunning,
+      sendKey: settings.sendKey,
+      mentionQuery,
+      mentionResults,
+      mentionIndex,
+      slashQuery,
+      filteredSlash,
+      slashIndex,
+      knownCommandCategories,
+      activeProjectPath: activeProject?.rootPath ?? null,
+      submit: () => {
+        void handleSubmit()
+      },
+      stop: () => {
+        void stopActiveTurn()
+      },
+      pickMention: insertMentionFile,
+      pickSlash: selectSlashCommand
+    }
+  })
+
+  const activeModels = modelsByProvider[provider] ?? []
+  const activeModelObj = activeModels.find((m) => m.id === modelId) ?? activeModels[0]
+  const showEffortPill = Boolean(activeModelObj && activeModelObj.efforts.length > 0 && effort)
+  const canSend = (hasText || attachments.length > 0) && !isRunning
+
+  const insertTriggerChar = useCallback(
+    (char: '@' | '/') => {
+      if (!editor) return
+      const plain = editor.getText()
+      const needsSpace = plain.length > 0 && !/\s$/.test(plain)
+      editor
+        .chain()
+        .focus('end')
+        .insertContent(`${needsSpace ? ' ' : ''}${char}`)
+        .run()
+    },
+    [editor]
+  )
+
+  const handlePlusMenuOpenChangeComplete = useCallback(
+    (isOpen: boolean) => {
+      if (isOpen) return
+      const action = pendingMenuActionRef.current
+      if (!action) return
+      pendingMenuActionRef.current = null
+      requestAnimationFrame(() => {
+        insertTriggerChar(action === 'mention' ? '@' : '/')
+      })
+    },
+    [insertTriggerChar]
+  )
+
+  const sendHint = settings.sendKey === 'mod-enter' ? '⌘Enter 发送' : 'Enter 发送'
+  const captionHint = activeProject
+    ? `@ 引用文件 · / 技能与指令 · ${sendHint}`
+    : `/ 技能与指令 · ${sendHint}`
+
+  return (
+    <div
+      className={cn(
+        'relative mx-auto w-full max-w-[48rem]',
+        compact ? 'px-2.5 pb-2.5' : centered ? 'px-4' : 'px-4 pb-2.5'
+      )}
+    >
+      {/* Fixed-height @ file mention popup */}
+      {mentionQuery !== null && mentionResults.length > 0 && (
+        <div
+          ref={mentionListRef}
+          className="thin-scroll absolute right-4 bottom-full left-4 z-40 mb-2 h-[240px] overflow-y-auto rounded-2xl bg-[var(--surface-elevated)] p-1.5 shadow-[var(--shadow-popover)] backdrop-blur-xl"
+        >
+          <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--text-tertiary)]">
+            引用当前工程文件
+          </div>
+          {mentionResults.map((entry, idx) => {
+            const active = idx === mentionIndex
+            return (
+              <button
+                key={entry.relativePath}
+                type="button"
+                data-active={active ? 'true' : undefined}
+                onMouseDown={(e) => {
+                  e.preventDefault()
+                  insertMentionFile(entry)
+                }}
+                className={cn(
+                  'flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-left text-xs transition-[background-color] duration-100',
+                  active
+                    ? 'bg-[var(--surface-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                )}
+              >
+                <FileTypeIcon name={entry.name} className="size-3.5 shrink-0" />
+                <span className="font-medium">{entry.name}</span>
+                {entry.directory && (
+                  <span className="truncate text-[var(--text-tertiary)]">{entry.directory}</span>
+                )}
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Fixed-height / Slash Commands & Skills popup (CLI commands + Local/Project Skills + Workbench) */}
+      {slashQuery !== null && (
+        <div
+          ref={slashListRef}
+          className="thin-scroll absolute right-4 bottom-full left-4 z-40 mb-2 h-[312px] overflow-y-auto rounded-2xl bg-[var(--surface-elevated)] p-1.5 shadow-[var(--shadow-popover)] backdrop-blur-xl"
+        >
+          <div className="flex items-center justify-between px-2.5 py-1 text-[11px] text-[var(--text-tertiary)]">
+            <span className="font-medium">
+              {PROVIDER_DISPLAY_NAMES[provider]} 指令与技能（{filteredSlash.length}）
+            </span>
+            <span>↑↓ 选择 · Enter 插入</span>
+          </div>
+
+          {filteredSlash.length === 0 ? (
+            <div className="flex h-[240px] items-center justify-center text-xs text-[var(--text-tertiary)]">
+              未找到匹配的技能或指令
+            </div>
+          ) : (
+            <div className="flex flex-col gap-0.5">
+              {filteredSlash.map((item, idx) => {
+                const active = idx === slashIndex
+                const sourceTag = SOURCE_LABELS[item.source]
+                return (
+                  <button
+                    key={`${item.category}:${item.name}`}
+                    type="button"
+                    data-active={active ? 'true' : undefined}
+                    onMouseDown={(e) => {
+                      e.preventDefault()
+                      selectSlashCommand(item)
+                    }}
+                    onMouseEnter={() => setSlashIndex(idx)}
+                    className={cn(
+                      'flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-[background-color] duration-100',
+                      active
+                        ? 'bg-[var(--surface-active)] text-[var(--text-primary)]'
+                        : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                    )}
+                  >
+                    {item.name === 'team' ? (
+                      <Users className="size-3.5 shrink-0 text-violet-600 dark:text-violet-400" />
+                    ) : item.category === 'skill' ? (
+                      <Sparkles className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                    ) : item.category === 'agent' ? (
+                      <Terminal className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
+                    ) : (
+                      <Command className="size-3.5 shrink-0 text-[var(--text-tertiary)]" />
+                    )}
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-xs font-medium text-[var(--text-primary)]">
+                          /{item.name}
+                        </span>
+                        {item.inputHint && (
+                          <span className="truncate font-mono text-[11px] text-[var(--text-tertiary)]">
+                            {item.inputHint}
+                          </span>
+                        )}
+                      </div>
+                      {item.description && (
+                        <div className="mt-0.5 truncate text-[11.5px] text-[var(--text-secondary)]">
+                          {item.description}
+                        </div>
+                      )}
+                    </div>
+
+                    {sourceTag && (
+                      <span className="shrink-0 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-tertiary)]">
+                        {sourceTag}
+                      </span>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Authentic ChatGPT Elevated Floating Composer */}
+      <div
+        onPaste={(e) => {
+          const files = e.clipboardData?.files
+          if (files && files.length > 0) {
+            void handleFilesSelected(files)
+          }
+        }}
+        onDragEnter={(e) => {
+          e.preventDefault()
+          dragDepthRef.current += 1
+          setIsDraggingFiles(true)
+        }}
+        onDragOver={(e) => e.preventDefault()}
+        onDragLeave={(e) => {
+          e.preventDefault()
+          dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+          if (dragDepthRef.current === 0) {
+            setIsDraggingFiles(false)
+          }
+        }}
+        onDrop={(e) => {
+          e.preventDefault()
+          dragDepthRef.current = 0
+          setIsDraggingFiles(false)
+          if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+            void handleFilesSelected(e.dataTransfer.files)
+          }
+        }}
+        onClick={(e) => {
+          if (e.target === e.currentTarget) {
+            editor?.commands.focus()
+          }
+        }}
+        className={cn(
+          'relative flex flex-col rounded-[26px] border bg-[var(--surface-composer)] shadow-[var(--shadow-composer)] transition-[border-color,box-shadow] duration-180 focus-within:border-[var(--border-composer-focus)] focus-within:shadow-[var(--shadow-composer-focus)]',
+          isDraggingFiles
+            ? 'border-[var(--primary-bg)] ring-2 ring-[var(--focus-ring)]'
+            : 'border-[var(--border-composer)]'
+        )}
+      >
+        {isDraggingFiles && (
+          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-[25px] bg-[var(--surface-composer)]/90 text-xs font-medium text-[var(--text-primary)] backdrop-blur-xs">
+            松开以添加图片附件
+          </div>
+        )}
+
+        {/* Attachment strip inside top of composer */}
+        {attachments.length > 0 && (
+          <div className={cn('flex flex-wrap items-center gap-2', compact ? 'px-3 pt-2.5' : 'px-4 pt-3')}>
+            {attachments.map((att) => (
+              <div
+                key={att.id}
+                className="group relative flex items-center gap-1.5 rounded-xl bg-[var(--surface-pill)] p-1 pr-2 text-xs text-[var(--text-primary)]"
+              >
+                {att.kind === 'image' && att.base64 ? (
+                  <img
+                    src={`data:${att.mimeType};base64,${att.base64}`}
+                    alt={att.name}
+                    className="size-10 rounded-lg object-cover"
+                  />
+                ) : (
+                  <FileTypeIcon name={att.name} className="ml-1 size-3.5 shrink-0" />
+                )}
+                <span className="max-w-[140px] truncate">{att.name}</span>
+                <button
+                  type="button"
+                  aria-label="移除附件"
+                  onClick={() =>
+                    setComposerDraftAttachments(
+                      draftKey,
+                      attachments.filter((item) => item.id !== att.id)
+                    )
+                  }
+                  className="ml-0.5 inline-flex size-5 cursor-pointer items-center justify-center rounded-full text-[var(--text-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <X className="size-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Rich editor body (16px horizontal rhythm matching ChatGPT) */}
+        <div
+          className={cn(
+            'cursor-text',
+            compact ? 'px-3.5 pt-2.5 pb-1' : 'px-4 pt-3.5 pb-1.5'
+          )}
+          onClick={() => editor?.commands.focus()}
+        >
+          <EditorContent editor={editor} />
+        </div>
+
+        {/* Bottom action bar inside composer (+ button optically aligned with 16px text edge) */}
+        <div
+          className={cn(
+            'flex items-center justify-between gap-2',
+            compact ? 'px-2 pt-1 pb-2' : 'px-2.5 pt-1.5 pb-2.5'
+          )}
+        >
+          <div className="flex min-w-0 items-center gap-0.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files) {
+                  void handleFilesSelected(e.target.files)
+                  e.target.value = ''
+                }
+              }}
+            />
+
+            <DropdownMenu
+              open={plusMenuOpen}
+              onOpenChange={setPlusMenuOpen}
+              onOpenChangeComplete={handlePlusMenuOpenChangeComplete}
+            >
+              <Tooltip content="添加附件、引用文件或技能">
+                <DropdownMenuTrigger
+                  render={
+                    <button
+                      type="button"
+                      aria-label="添加附件与工具"
+                      className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition-[background-color,color] duration-140 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] data-[popup-open]:bg-[var(--surface-hover)] data-[popup-open]:text-[var(--text-primary)]"
+                    >
+                      <Plus className="size-[18px] stroke-[1.9]" />
+                    </button>
+                  }
+                />
+              </Tooltip>
+              <DropdownMenuContent side="top" align="start" sideOffset={10} className="w-[216px]">
+                <DropdownMenuItem
+                  onClick={() => {
+                    fileInputRef.current?.click()
+                  }}
+                >
+                  <ImagePlus className="size-4 text-[var(--text-secondary)]" />
+                  <span>添加图片附件</span>
+                </DropdownMenuItem>
+                {activeProject && (
+                  <DropdownMenuItem
+                    onClick={() => {
+                      pendingMenuActionRef.current = 'mention'
+                    }}
+                  >
+                    <AtSign className="size-4 text-[var(--text-secondary)]" />
+                    <span className="flex-1">引用工程文件</span>
+                    <span className="font-mono text-[11px] text-[var(--text-tertiary)]">@</span>
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  onClick={() => {
+                    pendingMenuActionRef.current = 'slash'
+                  }}
+                >
+                  <Sparkles className="size-4 text-[var(--text-secondary)]" />
+                  <span className="flex-1">技能与斜杠指令</span>
+                  <span className="font-mono text-[11px] text-[var(--text-tertiary)]">/</span>
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+
+            <ModelPickerPopover
+              provider={provider}
+              modelId={modelId}
+              effort={effort}
+              compact={compact}
+              openExternal={modelPickerOpen}
+              onOpenExternalChange={setModelPickerOpen}
+              onChange={(next) => {
+                void updateActiveSelection(next)
+              }}
+            />
+
+            {showEffortPill && effort && activeModelObj && (
+              <Popover>
+                <PopoverTrigger
+                  render={
+                    <button
+                      type="button"
+                      className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[13px] font-medium text-[var(--text-secondary)] transition-[background-color,color] duration-140 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                    >
+                      <SlidersHorizontal className="size-3.5 text-[var(--text-tertiary)]" />
+                      <span>{EFFORT_SHORT_LABELS[effort]}</span>
+                      <ChevronDown className="size-3 text-[var(--text-tertiary)]" />
+                    </button>
+                  }
+                />
+                <PopoverContent side="top" align="start" sideOffset={10} className="w-[264px] p-3.5">
+                  <EffortSlider
+                    value={effort}
+                    options={activeModelObj.efforts}
+                    onChange={(nextEffort) => {
+                      void updateActiveSelection({
+                        provider,
+                        modelId: activeModelObj.id,
+                        effort: nextEffort
+                      })
+                    }}
+                  />
+                </PopoverContent>
+              </Popover>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {isRunning ? (
+              <Tooltip content="停止生成（Esc）">
+                <button
+                  type="button"
+                  aria-label="停止生成"
+                  onClick={() => void stopActiveTurn()}
+                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded-full bg-[var(--primary-bg)] text-[var(--primary-fg)] transition-[opacity,transform] duration-150 hover:opacity-85 active:scale-95"
+                >
+                  <Square className="size-3 rounded-[2px] fill-current" />
+                </button>
+              </Tooltip>
+            ) : (
+              <Tooltip content={settings.sendKey === 'mod-enter' ? '发送（⌘Enter）' : '发送（Enter）'}>
+                <button
+                  type="button"
+                  aria-label="发送消息"
+                  disabled={!canSend}
+                  onClick={() => void handleSubmit()}
+                  className={cn(
+                    'inline-flex size-8 items-center justify-center rounded-full transition-[background-color,color,transform] duration-150',
+                    canSend
+                      ? 'cursor-pointer bg-[var(--primary-bg)] text-[var(--primary-fg)] hover:opacity-88 active:scale-95'
+                      : 'cursor-not-allowed bg-[var(--composer-disabled-bg)] text-[var(--composer-disabled-fg)]'
+                  )}
+                >
+                  <ArrowUp className="size-[17px] stroke-[2.25]" />
+                </button>
+              </Tooltip>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Whisper-quiet ChatGPT micro-caption underneath the floating pill */}
+      {!compact && !centered && (
+        <p className="mt-2 select-none text-center text-[11px] text-[var(--text-tertiary)]">
+          {captionHint}
+        </p>
+      )}
+    </div>
+  )
+}

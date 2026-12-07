@@ -1,0 +1,9 @@
+node_modules/
+dist/
+out/
+coverage/
+.turbo/
+native/terminal-host/target/
+*.log
+.DS_Store
+Thumbs.db

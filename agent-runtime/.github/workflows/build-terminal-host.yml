@@ -1,0 +1,43 @@
+name: Build Rust Terminal Host
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "native/terminal-host/**"
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: aidevlib-terminal-host-darwin-arm64
+            bin: aidevlib-terminal-host
+          - os: macos-13
+            target: x86_64-apple-darwin
+            artifact: aidevlib-terminal-host-darwin-x64
+            bin: aidevlib-terminal-host
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: aidevlib-terminal-host-win32-x64
+            bin: aidevlib-terminal-host.exe
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path native/terminal-host/Cargo.toml --locked
+      - name: Build release binary
+        run: cargo build --manifest-path native/terminal-host/Cargo.toml --release --locked --target ${{ matrix.target }}
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: native/terminal-host/target/${{ matrix.target }}/release/${{ matrix.bin }}

@@ -1,0 +1,56 @@
+appId: com.aidevlib.app
+productName: AiDevLib
+copyright: Copyright © 2026 AiDevLib
+
+directories:
+  buildResources: resources/brand
+  output: release
+
+files:
+  - out/**/*
+  - package.json
+  - '!**/*.map'
+
+asar: true
+asarUnpack:
+  - '**/node_modules/@anthropic-ai/claude-agent-sdk/**'
+
+extraResources:
+  - from: resources/brand
+    to: brand
+    filter:
+      - app-icon.png
+      - app-icon.ico
+  - from: resources/bin
+    to: bin
+    filter:
+      - 'aidevlib-terminal-host*'
+
+win:
+  icon: resources/brand/app-icon.ico
+  artifactName: '${productName}-Setup-${version}-${arch}.${ext}'
+  target:
+    - target: nsis
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: AiDevLib
+  deleteAppDataOnUninstall: false
+
+mac:
+  icon: resources/brand/app-icon.png
+  category: public.app-category.developer-tools
+  artifactName: '${productName}-${version}-${arch}.${ext}'
+  target:
+    - target: dmg
+      arch:
+        - arm64
+
+dmg:
+  title: '${productName} ${version}'

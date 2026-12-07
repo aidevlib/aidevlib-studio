@@ -1,0 +1,25 @@
+{
+  "name": "aidevlib-studio",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local multi-Agent CLI desktop workbench (Electron + Kanban + /team + Prototype Studio)",
+  "packageManager": "pnpm@12.18.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "setup": "pnpm --dir agent-runtime install && pnpm --dir agent-runtime run build:packages && pnpm --dir studio install",
+    "setup:full": "pnpm --dir agent-runtime install && pnpm --dir agent-runtime run build && pnpm --dir studio install",
+    "build:rust": "pnpm --dir agent-runtime run build:rust",
+    "build:runtime": "pnpm --dir agent-runtime run build:packages",
+    "build": "pnpm --dir agent-runtime run build:packages && pnpm --dir studio run build",
+    "dev": "pnpm --dir studio run dev",
+    "start": "pnpm --dir studio run start",
+    "pack:dir": "pnpm --dir studio run pack:dir",
+    "pack:win": "pnpm --dir agent-runtime run build && pnpm --dir studio run pack:win",
+    "pack:mac": "pnpm --dir agent-runtime run build && pnpm --dir studio run pack:mac",
+    "typecheck": "pnpm --dir agent-runtime run typecheck && pnpm --dir studio run typecheck",
+    "lint": "pnpm --dir studio run lint",
+    "test": "pnpm --dir agent-runtime run test && pnpm --dir studio run test"
+  }
+}

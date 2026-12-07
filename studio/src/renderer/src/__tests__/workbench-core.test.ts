@@ -1,0 +1,453 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type {
+  ProjectRecord,
+  ThreadRecord,
+  ThreadTranscript,
+  TurnRecord
+} from '@aidevlib/agent-chat-engine'
+import { KeyedEntityStore } from '../store/keyed-entity-store'
+import { splitTopLevelMarkdownBlocks } from '../components/markdown/markdown-blocks'
+import { getComposerDraftKey, useWorkbenchStore } from '../store/workbench-store'
+
+describe('KeyedEntityStore', () => {
+  it('only notifies subscribers for the mutated key and cleans up empty buckets', () => {
+    const store = new KeyedEntityStore<string>()
+    let aCalls = 0
+    let bCalls = 0
+    const offA = store.subscribe('a', () => {
+      aCalls += 1
+    })
+    const offB = store.subscribe('b', () => {
+      bCalls += 1
+    })
+
+    store.set('a', 'chunk-1')
+    expect(aCalls).toBe(1)
+    expect(bCalls).toBe(0)
+
+    // Same reference does not re-notify
+    store.set('a', 'chunk-1')
+    expect(aCalls).toBe(1)
+
+    store.set('b', 'other')
+    expect(aCalls).toBe(1)
+    expect(bCalls).toBe(1)
+
+    offA()
+    offB()
+    store.set('a', 'chunk-2')
+    expect(aCalls).toBe(1)
+  })
+})
+
+describe('splitTopLevelMarkdownBlocks', () => {
+  it('splits paragraphs, headings, and code fences into stable top-level blocks', () => {
+    const md = [
+      '# 架构说明',
+      '',
+      '第一段说明文本。',
+      '',
+      '```ts',
+      'export const x = 1',
+      '```',
+      '',
+      '尾段正在流式输出'
+    ].join('\n')
+
+    const blocks = splitTopLevelMarkdownBlocks(md)
+    expect(blocks.length).toBe(4)
+    expect(blocks[0]?.content).toContain('# 架构说明')
+    expect(blocks[2]?.content).toContain('export const x = 1')
+    expect(blocks[3]?.content).toContain('尾段正在流式输出')
+  })
+})
+
+function makeThread(overrides: Partial<ThreadRecord> & { id: string }): ThreadRecord {
+  const now = overrides.updatedAt ?? Date.now()
+  return {
+    projectId: null,
+    title: '新对话',
+    titleSource: 'auto',
+    provider: 'antigravity',
+    modelId: null,
+    effort: 'high',
+    nativeSessionId: null,
+    pinned: false,
+    archived: false,
+    workItemId: null,
+    threadKind: 'chat',
+    createdAt: overrides.createdAt ?? now,
+    updatedAt: now,
+    ...overrides
+  }
+}
+
+function makeTurn(overrides: Partial<TurnRecord> & { id: string; threadId: string }): TurnRecord {
+  return {
+    seq: 1,
+    role: 'user',
+    provider: 'antigravity',
+    modelId: null,
+    effort: 'high',
+    status: 'completed',
+    userText: '你好',
+    attachments: [],
+    durationMs: null,
+    usage: null,
+    createdAt: Date.now(),
+    completedAt: Date.now(),
+    ...overrides
+  }
+}
+
+function makeProject(id: string, name: string): ProjectRecord {
+  const now = Date.now()
+  return {
+    id,
+    name,
+    rootPath: `/tmp/${id}`,
+    isGitRepo: true,
+    sortOrder: 0,
+    createdAt: now,
+    lastOpenedAt: now,
+    settingsJson: '{}'
+  }
+}
+
+describe('useWorkbenchStore.createThreadInProject empty-chat deduplication', () => {
+  let seq = 0
+  let transcriptsById: Map<string, ThreadTranscript>
+  let createThreadMock: ReturnType<typeof vi.fn>
+  let getThreadTranscriptMock: ReturnType<typeof vi.fn>
+  let sendTurnMock: ReturnType<typeof vi.fn>
+  let listProviderModelsMock: ReturnType<typeof vi.fn>
+  let getGitStatusMock: ReturnType<typeof vi.fn>
+  const originalWindow = (globalThis as { window?: unknown }).window
+
+  beforeEach(() => {
+    seq = 0
+    transcriptsById = new Map()
+
+    createThreadMock = vi.fn(
+      async (input?: { projectId?: string | null; title?: string; threadKind?: ThreadRecord['threadKind'] }) => {
+        seq += 1
+        const thread = makeThread({
+          id: `created-${seq}`,
+          projectId: input?.projectId ?? null,
+          title: input?.title ?? '新对话',
+          threadKind: input?.threadKind ?? 'chat',
+          updatedAt: 1_700_000_000_000 + seq * 1_000
+        })
+        transcriptsById.set(thread.id, { thread, turns: [] })
+        return thread
+      }
+    )
+
+    getThreadTranscriptMock = vi.fn(async (threadId: string) => {
+      return transcriptsById.get(threadId) ?? null
+    })
+
+    sendTurnMock = vi.fn(async (input: { threadId: string; text: string }) => {
+      const existing = transcriptsById.get(input.threadId)
+      if (existing) {
+        existing.turns.push({
+          ...makeTurn({
+            id: `turn-u-${Date.now()}`,
+            threadId: input.threadId,
+            seq: existing.turns.length + 1,
+            role: 'user',
+            userText: input.text
+          }),
+          items: []
+        })
+      }
+      return { userTurnId: 'u-1', assistantTurnId: 'a-1' }
+    })
+
+    listProviderModelsMock = vi.fn(async () => [])
+    getGitStatusMock = vi.fn(async () => ({
+      isGitRepo: true,
+      branch: 'main',
+      ahead: 0,
+      behind: 0,
+      changes: []
+    }))
+
+    ;(globalThis as { window?: unknown }).window = {
+      workbenchApi: {
+        createThread: createThreadMock,
+        deleteThread: vi.fn(async () => undefined),
+        getThreadTranscript: getThreadTranscriptMock,
+        sendTurn: sendTurnMock,
+        listProviderModels: listProviderModelsMock,
+        getGitStatus: getGitStatusMock
+      }
+    }
+
+    useWorkbenchStore.setState({
+      bootstrapped: true,
+      projects: [makeProject('proj_1', 'Project One'), makeProject('proj_2', 'Project Two')],
+      threads: [],
+      activeProjectId: null,
+      activeThreadId: null,
+      activeTurns: [],
+      transcriptLoading: false,
+      turnCountByThread: {},
+      composerDraftsByKey: {},
+      composerDraftSeed: null,
+      runningThreads: {},
+      pendingApprovalThreads: {},
+      expandedProjects: {},
+      projectsSectionOpen: false,
+      prototypeStudioOpen: false,
+      activePrototypeIdForStudio: null,
+      modelsByProvider: {},
+      loadingModelsByProvider: {},
+      gitStatusByProject: {}
+    })
+  })
+
+  afterEach(() => {
+    if (originalWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window
+    } else {
+      ;(globalThis as { window?: unknown }).window = originalWindow
+    }
+    vi.restoreAllMocks()
+  })
+
+  it('reuses the same empty chat thread on repeated and concurrent calls without calling createThread again', async () => {
+    const first = await useWorkbenchStore.getState().createThreadInProject(null)
+    expect(first.id).toBe('created-1')
+    expect(createThreadMock).toHaveBeenCalledTimes(1)
+
+    const second = await useWorkbenchStore.getState().createThreadInProject(null)
+    const third = await useWorkbenchStore.getState().createThreadInProject(null)
+    expect(second.id).toBe(first.id)
+    expect(third.id).toBe(first.id)
+    expect(createThreadMock).toHaveBeenCalledTimes(1)
+    expect(useWorkbenchStore.getState().threads).toHaveLength(1)
+
+    // Even concurrent rapid clicks in a fresh scope invoke createThread only once
+    const [p1, p2] = await Promise.all([
+      useWorkbenchStore.getState().createThreadInProject('proj_1'),
+      useWorkbenchStore.getState().createThreadInProject('proj_1')
+    ])
+    expect(p1.id).toBe('created-2')
+    expect(p2.id).toBe('created-2')
+    expect(createThreadMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('maintains general (null) and project (proj_1) empty threads independently and never reuses prototype threads', async () => {
+    const protoThread = makeThread({
+      id: 'proto-thread-1',
+      projectId: 'proj_1',
+      title: '登录原型',
+      threadKind: 'prototype',
+      updatedAt: 1_700_000_050_000
+    })
+    transcriptsById.set(protoThread.id, { thread: protoThread, turns: [] })
+    useWorkbenchStore.setState({
+      threads: [protoThread],
+      turnCountByThread: { [protoThread.id]: 0 }
+    })
+
+    // General scope creates its own empty chat thread
+    const generalEmpty = await useWorkbenchStore.getState().createThreadInProject(null)
+    expect(generalEmpty.projectId).toBeNull()
+    expect(createThreadMock).toHaveBeenCalledTimes(1)
+
+    // Project scope must NOT reuse general empty thread or prototype thread
+    const projEmpty = await useWorkbenchStore.getState().createThreadInProject('proj_1')
+    expect(projEmpty.projectId).toBe('proj_1')
+    expect(projEmpty.id).not.toBe(generalEmpty.id)
+    expect(projEmpty.id).not.toBe(protoThread.id)
+    expect(createThreadMock).toHaveBeenCalledTimes(2)
+
+    // Switching back and forth reuses each scope's existing empty thread without creating new ones
+    const generalAgain = await useWorkbenchStore.getState().createThreadInProject(null)
+    const projAgain = await useWorkbenchStore.getState().createThreadInProject('proj_1')
+    expect(generalAgain.id).toBe(generalEmpty.id)
+    expect(projAgain.id).toBe(projEmpty.id)
+    expect(createThreadMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('creates a fresh thread once the existing thread has executed at least 1 turn', async () => {
+    const first = await useWorkbenchStore.getState().createThreadInProject('proj_1')
+    expect(createThreadMock).toHaveBeenCalledTimes(1)
+
+    // Simulate turn execution via engine turn.started event
+    const userTurn = makeTurn({ id: 't-u1', threadId: first.id, seq: 1, role: 'user' })
+    const assistantTurn = makeTurn({
+      id: 't-a1',
+      threadId: first.id,
+      seq: 2,
+      role: 'assistant',
+      status: 'streaming',
+      userText: null,
+      completedAt: null
+    })
+    useWorkbenchStore.getState().handleEngineEvent({
+      type: 'turn.started',
+      threadId: first.id,
+      userTurn,
+      assistantTurn
+    })
+    useWorkbenchStore.getState().handleEngineEvent({
+      type: 'turn.completed',
+      threadId: first.id,
+      turnId: assistantTurn.id,
+      status: 'completed',
+      durationMs: 120,
+      usage: null
+    })
+
+    const second = await useWorkbenchStore.getState().createThreadInProject('proj_1')
+    expect(second.id).not.toBe(first.id)
+    expect(createThreadMock).toHaveBeenCalledTimes(2)
+
+    // Repeated call reuses the newly created empty thread
+    const secondAgain = await useWorkbenchStore.getState().createThreadInProject('proj_1')
+    expect(secondAgain.id).toBe(second.id)
+    expect(createThreadMock).toHaveBeenCalledTimes(2)
+
+    // Sending a turn via sendTurn also marks the thread non-empty so next New Chat creates a third thread
+    await useWorkbenchStore.getState().sendTurn('帮我重构这个模块')
+    const third = await useWorkbenchStore.getState().createThreadInProject('proj_1')
+    expect(third.id).not.toBe(second.id)
+    expect(createThreadMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('reuses a persisted empty thread after app restart via getThreadTranscript and closes Prototype Studio', async () => {
+    const persistedUsed = makeThread({
+      id: 'persisted-used',
+      projectId: 'proj_1',
+      title: '排查构建失败原因',
+      updatedAt: 1_700_000_020_000
+    })
+    const persistedEmpty = makeThread({
+      id: 'persisted-empty',
+      projectId: 'proj_1',
+      title: '新对话',
+      updatedAt: 1_700_000_010_000
+    })
+    transcriptsById.set(persistedUsed.id, {
+      thread: persistedUsed,
+      turns: [{ ...makeTurn({ id: 'old-turn-1', threadId: persistedUsed.id }), items: [] }]
+    })
+    transcriptsById.set(persistedEmpty.id, {
+      thread: persistedEmpty,
+      turns: []
+    })
+
+    // Cold cache right after restart: turnCountByThread is empty, Prototype Studio is open, project collapsed
+    useWorkbenchStore.setState({
+      threads: [persistedUsed, persistedEmpty],
+      activeProjectId: 'proj_1',
+      activeThreadId: persistedUsed.id,
+      turnCountByThread: {},
+      expandedProjects: { proj_1: false },
+      projectsSectionOpen: false,
+      prototypeStudioOpen: true,
+      activePrototypeIdForStudio: 'proto-1'
+    })
+
+    const reused = await useWorkbenchStore.getState().createThreadInProject('proj_1')
+    expect(reused.id).toBe(persistedEmpty.id)
+    expect(createThreadMock).not.toHaveBeenCalled()
+    expect(getThreadTranscriptMock).toHaveBeenCalledWith(persistedEmpty.id)
+
+    const nextState = useWorkbenchStore.getState()
+    expect(nextState.activeThreadId).toBe(persistedEmpty.id)
+    expect(nextState.expandedProjects['proj_1']).toBe(true)
+    expect(nextState.projectsSectionOpen).toBe(true)
+    expect(nextState.prototypeStudioOpen).toBe(false)
+    expect(nextState.activePrototypeIdForStudio).toBeNull()
+  })
+
+  it('does not reuse running or approval-waiting threads even when known turn count is 0', async () => {
+    const busyThread = makeThread({
+      id: 'busy-thread',
+      projectId: null,
+      title: '新对话'
+    })
+    transcriptsById.set(busyThread.id, { thread: busyThread, turns: [] })
+
+    useWorkbenchStore.setState({
+      threads: [busyThread],
+      turnCountByThread: { [busyThread.id]: 0 },
+      runningThreads: { [busyThread.id]: true }
+    })
+
+    const created = await useWorkbenchStore.getState().createThreadInProject(null)
+    expect(created.id).not.toBe(busyThread.id)
+    expect(createThreadMock).toHaveBeenCalledTimes(1)
+
+    // Also test pending approval guard
+    useWorkbenchStore.setState({
+      threads: [busyThread],
+      activeThreadId: null,
+      turnCountByThread: { [busyThread.id]: 0 },
+      runningThreads: {},
+      pendingApprovalThreads: { [busyThread.id]: 1 }
+    })
+    const created2 = await useWorkbenchStore.getState().createThreadInProject(null)
+    expect(created2.id).not.toBe(busyThread.id)
+    expect(createThreadMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('preserves composer drafts (text + attachments) per thread across thread switches and clears on send or delete', async () => {
+    const threadA = await useWorkbenchStore.getState().createThreadInProject(null)
+    const threadB = await useWorkbenchStore.getState().createThreadInProject('proj_1')
+
+    expect(getComposerDraftKey(threadA.id, null)).toBe(threadA.id)
+    expect(getComposerDraftKey(null, 'proj_1')).toBe('__new__:proj_1')
+    expect(getComposerDraftKey(null, null)).toBe('__new__:general')
+
+    // Type draft + add attachment in thread A
+    useWorkbenchStore.getState().setComposerDraftText(threadA.id, '第一行草稿\n第二行草稿')
+    useWorkbenchStore.getState().setComposerDraftAttachments(threadA.id, [
+      {
+        id: 'att-1',
+        kind: 'file',
+        name: 'README.md',
+        mimeType: 'text/plain',
+        path: 'README.md'
+      }
+    ])
+
+    // Switch to thread B -> B has its own empty draft; A's draft remains untouched
+    await useWorkbenchStore.getState().selectThread(threadB.id)
+    expect(useWorkbenchStore.getState().composerDraftsByKey[threadB.id]).toBeUndefined()
+    expect(useWorkbenchStore.getState().composerDraftsByKey[threadA.id]?.text).toBe(
+      '第一行草稿\n第二行草稿'
+    )
+
+    // Type a different draft in thread B
+    useWorkbenchStore.getState().setComposerDraftText(threadB.id, 'B 对话的草稿')
+
+    // Switch back to thread A -> A's exact multi-line draft & attachment are still intact
+    await useWorkbenchStore.getState().selectThread(threadA.id)
+    expect(useWorkbenchStore.getState().composerDraftsByKey[threadA.id]).toEqual({
+      text: '第一行草稿\n第二行草稿',
+      attachments: [
+        {
+          id: 'att-1',
+          kind: 'file',
+          name: 'README.md',
+          mimeType: 'text/plain',
+          path: 'README.md'
+        }
+      ]
+    })
+
+    // Sending in thread A clears A's draft while keeping B's draft untouched
+    await useWorkbenchStore.getState().sendTurn('第一行草稿\n第二行草稿')
+    expect(useWorkbenchStore.getState().composerDraftsByKey[threadA.id]).toBeUndefined()
+    expect(useWorkbenchStore.getState().composerDraftsByKey[threadB.id]?.text).toBe('B 对话的草稿')
+
+    // Deleting thread B cleans up B's draft
+    await useWorkbenchStore.getState().deleteThread(threadB.id)
+    expect(useWorkbenchStore.getState().composerDraftsByKey[threadB.id]).toBeUndefined()
+  })
+})

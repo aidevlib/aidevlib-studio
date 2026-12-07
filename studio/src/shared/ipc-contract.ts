@@ -1,0 +1,993 @@
+import type {
+  AppSettings,
+  BotChannelType,
+  BotEscalationFilter,
+  BotEscalationRecord,
+  BotFilter,
+  BotMessageFilter,
+  BotMessageRecord,
+  BotRecord,
+  BotStatus,
+  ChangedFileStat,
+  CreateBotInput,
+  CreateEntityLinkInput,
+  CreateMilestoneInput,
+  CreatePlanInput,
+  CreatePrototypeInput,
+  CreatePrototypeRevisionInput,
+  CreateSpecPackageInput,
+  CreateWorkItemInput,
+  CreateWorkItemStepInput,
+  EffortLevel,
+  EngineStreamEvent,
+  EntityLinkFilter,
+  EntityLinkRecord,
+  ModelOption,
+  PlanRecord,
+  ProjectMilestoneRecord,
+  ProjectPortfolioSummary,
+  ProjectPreference,
+  ProjectRecord,
+  ProjectRoleRecord,
+  PrototypeRecord,
+  PrototypeRevisionRecord,
+  ProviderId,
+  ProviderProbeInfo,
+  ReorderWorkItemEntry,
+  ResolveApprovalInput,
+  SendTurnInput,
+  SlashCommandItem,
+  SpecPackageFilter,
+  SpecPackageRecord,
+  SpecPackageStage,
+  SpecRoleSignoffStatus,
+  ThreadKind,
+  ThreadRecord,
+  ThreadTranscript,
+  UpdateBotPatch,
+  UpdateMilestonePatch,
+  UpdatePlanPatch,
+  UpdateProjectRolePatch,
+  UpdatePrototypePatch,
+  UpdateSpecPackagePatch,
+  UpdateWorkItemPatch,
+  UpdateWorkItemStepPatch,
+  UpsertProjectRoleInput,
+  WorkItemFilter,
+  WorkItemKind,
+  WorkItemPriority,
+  WorkItemRecord,
+  WorkItemStatus,
+  WorkItemStepRecord
+} from '@aidevlib/agent-chat-engine'
+
+export const CORE_PROVIDER_IDS = [
+  'antigravity',
+  'claude',
+  'codex',
+  'cursor',
+  'opencode',
+  'kimi'
+] as const
+
+export interface GitFileChange {
+  path: string
+  status: 'M' | 'A' | 'D' | 'R' | 'U'
+  staged: boolean
+  additions: number
+  deletions: number
+}
+
+export interface GitStatusSummary {
+  isGitRepo: boolean
+  branch: string | null
+  ahead: number
+  behind: number
+  changes: GitFileChange[]
+}
+
+export interface GitBranchEntry {
+  name: string
+  current: boolean
+  isRemote: boolean
+}
+
+export interface GitCommitEntry {
+  hash: string
+  shortHash: string
+  subject: string
+  author: string
+  relativeTime: string
+  dateIso: string
+}
+
+export interface GitCommitFileChange {
+  path: string
+  status: 'M' | 'A' | 'D' | 'R'
+  additions: number
+  deletions: number
+}
+
+export interface ProjectFileEntry {
+  relativePath: string
+  name: string
+  directory: string
+}
+
+export interface DirectoryEntry {
+  name: string
+  relativePath: string
+  kind: 'dir' | 'file'
+  size: number
+  mtimeMs: number
+  ignored: boolean
+}
+
+export type FilePreviewKind =
+  | 'code'
+  | 'markdown'
+  | 'html'
+  | 'json'
+  | 'csv'
+  | 'image'
+  | 'svg'
+  | 'pdf'
+  | 'audio'
+  | 'video'
+  | 'binary'
+  | 'too-large'
+
+export interface ResolvedChatPath {
+  exists: boolean
+  isDirectory: boolean
+  absolutePath: string
+  relativePath: string | null
+  inProject: boolean
+  startLine?: number
+  endLine?: number
+}
+
+export interface FilePreviewData {
+  kind: FilePreviewKind
+  relativePath: string
+  absolutePath: string
+  name: string
+  size: number
+  mtimeMs: number
+  mimeType: string
+  language?: string
+  lineCount?: number
+  content?: string
+  dataUrl?: string
+  fileUrl?: string
+  csvRows?: string[][]
+  truncated?: boolean
+}
+
+export type TerminalStreamEvent =
+  | { type: 'data'; sessionId: string; data: string }
+  | { type: 'exit'; sessionId: string; exitCode: number | null }
+
+// ---- Phase 2: Plans, Work Items, Sync & Execution ----
+
+export type PlanImportFormat = 'antigravity' | 'claude' | 'checklist' | 'generic'
+
+export interface CandidatePlanFile {
+  relPath: string
+  title: string
+  mtimeMs: number
+  size: number
+}
+
+export interface ParsedPlanStep {
+  code?: string
+  title: string
+  isDone: boolean
+  isInProgress?: boolean
+  hasCheckbox?: boolean
+  sourceLine: number
+}
+
+export interface ParsedPlanTask {
+  code?: string
+  title: string
+  descriptionMd: string
+  acceptanceMd: string
+  status: WorkItemStatus
+  priority: WorkItemPriority
+  moduleTag: string
+  sourceLine: number
+  steps: ParsedPlanStep[]
+}
+
+export interface ParsedPlanDocument {
+  title: string
+  goal: string
+  frontmatter: Record<string, string>
+  contentHash: string
+  detectedFormat: PlanImportFormat
+  suggestedCode: string
+  sourcePath?: string
+  tasks: ParsedPlanTask[]
+}
+
+export interface PlanSyncResult {
+  plan: PlanRecord
+  direction: 'file_to_db'
+  skipped: boolean
+  skipReason?: 'self_write' | 'unchanged' | 'missing_file' | 'no_source_path'
+  contentHash: string
+  addedTasks: number
+  updatedTasks: number
+  addedSteps: number
+  updatedSteps: number
+  orphanedTaskIds: string[]
+}
+
+export type WorkExecutionMode = 'implement' | 'fix_bug' | 'decompose_plan'
+
+export interface LaunchWorkItemExecutionInput {
+  workItemId: string
+  mode?: WorkExecutionMode
+  provider?: ProviderId
+  modelId?: string | null
+  effort?: EffortLevel | null
+  extraInstruction?: string
+  reuseExistingThread?: boolean
+}
+
+export interface LaunchWorkItemExecutionResult {
+  workItem: WorkItemRecord
+  thread: ThreadRecord
+  turn: { userTurnId: string; assistantTurnId: string }
+}
+
+export interface AcceptWorkItemInput {
+  workItemId: string
+  commitChanges?: boolean
+  commitMessage?: string
+}
+
+export interface AcceptWorkItemResult {
+  workItem: WorkItemRecord
+  commitHash?: string
+  commitError?: string
+}
+
+export interface RejectWorkItemInput {
+  workItemId: string
+  feedback: string
+  provider?: ProviderId
+  modelId?: string | null
+  effort?: EffortLevel | null
+}
+
+export type WorkSyncEvent =
+  | { type: 'plan.updated'; projectId: string; plan: PlanRecord }
+  | { type: 'plan.deleted'; projectId: string; planId: string }
+  | { type: 'workItem.updated'; projectId: string; workItem: WorkItemRecord }
+  | { type: 'workItem.deleted'; projectId: string; workItemId: string }
+  | {
+      type: 'plan.synced'
+      projectId: string
+      planId: string
+      direction: 'file_to_db' | 'db_to_file'
+    }
+
+// ---- Phase 3: Project Management (PM) & Multi-BOT Command Center ----
+
+export interface PmGenerateSpecPackInput {
+  specPackageId: string
+  targets?: Array<'spec' | 'plan' | 'test'>
+  extraInstruction?: string
+  useAgent?: boolean
+  provider?: ProviderId
+  modelId?: string | null
+  effort?: EffortLevel | null
+}
+
+export interface PmGenerateSpecPackResult {
+  specPackage: SpecPackageRecord
+  mode: 'template' | 'agent'
+  threadId?: string | null
+  summary: string
+}
+
+export interface PmDecomposeSpecPackInput {
+  specPackageId: string
+  replaceExisting?: boolean
+}
+
+export interface PmDecomposeSpecPackResult {
+  specPackage: SpecPackageRecord
+  createdWorkItems: WorkItemRecord[]
+  skippedCount: number
+}
+
+export interface PmSignoffSpecPackInput {
+  specPackageId: string
+  roleId: string
+  stage?: SpecPackageStage
+  status: SpecRoleSignoffStatus
+  reviewerName?: string
+  comment?: string
+}
+
+export interface PmArchiveSpecPackInput {
+  specPackageId: string
+  archiveMd?: string
+  writeToDisk?: boolean
+}
+
+export interface PmArchiveSpecPackResult {
+  specPackage: SpecPackageRecord
+  archivePath?: string | null
+}
+
+export type PmSyncEvent =
+  | { type: 'milestone.updated'; projectId: string; milestone: ProjectMilestoneRecord }
+  | { type: 'milestone.deleted'; projectId: string; milestoneId: string }
+  | { type: 'role.updated'; projectId: string; role: ProjectRoleRecord }
+  | { type: 'role.deleted'; projectId: string; roleId: string }
+  | { type: 'spec.updated'; projectId: string; specPackage: SpecPackageRecord }
+  | { type: 'spec.deleted'; projectId: string; specPackageId: string }
+
+export interface BotChannelTestResult {
+  ok: boolean
+  channelType: BotChannelType
+  latencyMs: number
+  detail: string
+}
+
+export interface BotWebhookInfo {
+  running: boolean
+  port: number | null
+  baseUrl: string | null
+  botUrl: string | null
+  secret: string | null
+  sampleCurl: string | null
+}
+
+export interface SimulateBotInboundInput {
+  botId: string
+  content: string
+  senderName?: string
+  externalChatId?: string
+  mode?: 'fast' | 'agent'
+}
+
+export interface SimulateBotInboundResult {
+  inboundMessage: BotMessageRecord
+  outboundMessage: BotMessageRecord | null
+  escalation: BotEscalationRecord | null
+  createdWorkItem: WorkItemRecord | null
+  threadId?: string | null
+}
+
+export interface RunBotPatrolResult {
+  bot: BotRecord
+  message: BotMessageRecord
+  createdEscalations: BotEscalationRecord[]
+  summary: string
+}
+
+export interface ResolveBotEscalationInput {
+  escalationId: string
+  action: 'approved' | 'rejected' | 'replied' | 'taken_over' | 'dismissed'
+  decision?: string
+  note?: string
+  appendToMemory?: boolean
+}
+
+export interface ResolveBotEscalationResult {
+  escalation: BotEscalationRecord
+  replyMessage: BotMessageRecord | null
+  takeoverThread: ThreadRecord | null
+}
+
+export type BotStreamEvent =
+  | { type: 'bot-updated'; bot: BotRecord }
+  | { type: 'bot-deleted'; botId: string }
+  | { type: 'message-added'; message: BotMessageRecord }
+  | { type: 'escalation-updated'; escalation: BotEscalationRecord }
+  | {
+      type: 'patrol-finished'
+      botId: string
+      summary: string
+      createdEscalationCount: number
+    }
+
+export interface WorkbenchBootstrapData {
+  projects: ProjectRecord[]
+  preferences: ProjectPreference[]
+  threads: ThreadRecord[]
+  providers: ProviderProbeInfo[]
+  settings: AppSettings
+  dataDir: string
+  platform: NodeJS.Platform
+}
+
+export interface PrototypeShareState {
+  prototypeId: string
+  token: string
+  running: boolean
+  port: number | null
+  localUrl: string | null
+  lanEnabled: boolean
+  lanUrls: string[]
+  lanPrimaryUrl: string | null
+  passcodeEnabled: boolean
+  passcode: string | null
+  connectedViewers: number
+}
+
+export interface UpdatePrototypeShareInput {
+  lanEnabled?: boolean
+  passcodeEnabled?: boolean
+  passcode?: string | null
+  regenerateToken?: boolean
+}
+
+export interface ExportPrototypeHtmlInput {
+  prototypeId: string
+  title?: string
+  specJson?: string
+  initialScreenId?: string | null
+  openAfterSave?: boolean
+}
+
+export interface ExportPrototypeHtmlResult {
+  canceled: boolean
+  filePath?: string
+  byteLength?: number
+}
+
+// ---------------------------------------------------------------------------
+// Cross-CLI /team Multi-Agent Collaboration & Project Delivery Changelog
+// ---------------------------------------------------------------------------
+
+export type TeamRoleSlot = 'coordinator' | 'implementer' | 'reviewer' | 'tester'
+export type TeamApprovalPolicy = 'manual_start' | 'gate_high_risk' | 'auto'
+export type TeamExecutionMode = 'confirm' | 'auto'
+export type TeamCostProfile = 'eco' | 'balanced' | 'max'
+export type TeamTaskComplexity = 'S' | 'M' | 'L'
+export type TeamCapabilityTag =
+  | 'planning'
+  | 'frontend'
+  | 'backend'
+  | 'fullstack'
+  | 'testing'
+  | 'review'
+  | 'docs'
+  | 'research'
+
+export interface TeamTokenUsage {
+  inputTokens: number
+  outputTokens: number
+  cachedInputTokens: number
+  totalTokens: number
+  turns: number
+}
+
+export interface TeamGateCheckResult {
+  command: string
+  passed: boolean
+  exitCode: number
+  durationMs: number
+  outputExcerpt: string
+  ranAt: number
+}
+
+export interface TeamProjectSettings {
+  projectId: string
+  defaultExecutionMode: TeamExecutionMode
+  costProfile: TeamCostProfile
+  enableDeterministicGate: boolean
+  tokenBudgetSoftLimit: number | null
+  maxReviewRounds: number
+  updatedAt: number
+}
+
+export interface UpdateTeamProjectSettingsInput {
+  projectId: string
+  defaultExecutionMode?: TeamExecutionMode
+  costProfile?: TeamCostProfile
+  enableDeterministicGate?: boolean
+  tokenBudgetSoftLimit?: number | null
+  maxReviewRounds?: number
+}
+
+export interface TeamRoleConfig {
+  projectId: string
+  roleKey: string
+  teamSlot: TeamRoleSlot
+  effort: EffortLevel | null
+  writeScope: string
+  approvalPolicy: TeamApprovalPolicy
+  enabledForTeam: boolean
+  updatedAt: number
+}
+
+export interface UpsertTeamRoleConfigInput {
+  projectId: string
+  roleKey: string
+  teamSlot?: TeamRoleSlot
+  effort?: EffortLevel | null
+  writeScope?: string
+  approvalPolicy?: TeamApprovalPolicy
+  enabledForTeam?: boolean
+}
+
+export type TeamRunStatus =
+  | 'planning'
+  | 'awaiting_run'
+  | 'running'
+  | 'awaiting_approval'
+  | 'awaiting_manual'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+
+export type TeamStepStatus =
+  | 'pending'
+  | 'queued'
+  | 'running'
+  | 'awaiting_approval'
+  | 'awaiting_manual'
+  | 'completed'
+  | 'skipped'
+  | 'failed'
+
+export interface TeamPendingApproval {
+  requestId: string
+  threadId: string
+  turnId: string
+  stepId: string
+  roleName: string
+  provider: ProviderId
+  modelId: string | null
+  title: string
+  command?: string
+  detail: string
+  options: Array<{ id: string; label: string; kind?: string }>
+  createdAt: number
+}
+
+export interface TeamPlanStep {
+  id: string
+  order: number
+  title: string
+  description: string
+  roleKey: string
+  roleName: string
+  workerHandle?: string
+  capabilityTag?: TeamCapabilityTag
+  teamSlot: TeamRoleSlot
+  provider: ProviderId
+  modelId: string | null
+  effort: EffortLevel | null
+  dependsOn: string[]
+  targetFiles: string[]
+  interfaceContract?: string
+  verifyCommands?: string[]
+  acceptanceCriteria: string
+  manualAction?: boolean
+  manualInstruction?: string
+  enabled: boolean
+  status: TeamStepStatus
+  roundCount?: number
+  threadId: string | null
+  workItemStepId: string | null
+  summary: string
+  error: string | null
+  startedAt: number | null
+  completedAt: number | null
+  durationMs: number | null
+  changedFiles: ChangedFileStat[]
+  usage?: TeamTokenUsage
+  gateResults?: TeamGateCheckResult[]
+}
+
+export interface TeamBoardMessage {
+  id: string
+  runId: string
+  seq: number
+  stepId: string | null
+  fromRole: string
+  toRole: string
+  provider: ProviderId | null
+  modelId: string | null
+  kind:
+    | 'plan'
+    | 'brief'
+    | 'update'
+    | 'done'
+    | 'review'
+    | 'ask'
+    | 'reject'
+    | 'gate'
+    | 'approval'
+    | 'manual'
+    | 'error'
+    | 'delivery'
+  content: string
+  refs?: number[]
+  artifactFiles: string[]
+  createdAt: number
+}
+
+export interface TeamRunRecord {
+  id: string
+  projectId: string
+  sourceThreadId: string | null
+  coordinatorThreadId: string | null
+  coordinatorProvider: ProviderId
+  coordinatorModelId: string | null
+  coordinatorEffort: EffortLevel | null
+  executionMode?: TeamExecutionMode
+  costProfile?: TeamCostProfile
+  complexity?: TeamTaskComplexity
+  sharedContextPack?: string
+  enableDeterministicGate?: boolean
+  tokenBudgetSoftLimit?: number | null
+  budgetPaused?: boolean
+  coordinatorUsage?: TeamTokenUsage
+  totalUsage?: TeamTokenUsage
+  gateChecksSavedAiTurns?: number
+  maxReviewRounds?: number
+  reviewRoundCount?: number
+  peerAskCount?: number
+  dynamicRoster?: boolean
+  userPrompt: string
+  title: string
+  summary: string
+  kind: WorkItemKind
+  priority: WorkItemPriority
+  status: TeamRunStatus
+  steps: TeamPlanStep[]
+  boardMessages: TeamBoardMessage[]
+  pendingApproval: TeamPendingApproval | null
+  planId: string | null
+  workItemId: string | null
+  baseCommit: string | null
+  finalCommit: string | null
+  changedFiles: ChangedFileStat[]
+  error: string | null
+  createdAt: number
+  startedAt: number | null
+  completedAt: number | null
+  updatedAt: number
+}
+
+export interface ProjectChangeLogRecord {
+  id: string
+  projectId: string
+  runId: string | null
+  workItemId: string | null
+  planId: string | null
+  sourceThreadId: string | null
+  kind: WorkItemKind
+  title: string
+  summary: string
+  rolesUsed: Array<{
+    roleKey: string
+    roleName: string
+    provider: ProviderId
+    modelId: string | null
+  }>
+  changedFiles: ChangedFileStat[]
+  baseCommit: string | null
+  commitHash: string | null
+  durationMs: number | null
+  costProfile?: TeamCostProfile
+  totalUsage?: TeamTokenUsage
+  completedAt: number
+}
+
+export interface StartTeamPlanningInput {
+  projectId: string
+  sourceThreadId?: string | null
+  prompt: string
+  workItemId?: string | null
+  preferredProvider?: ProviderId
+  preferredModelId?: string | null
+  preferredEffort?: EffortLevel | null
+  executionMode?: TeamExecutionMode
+  costProfile?: TeamCostProfile
+  maxReviewRounds?: number
+}
+
+export interface UpdateTeamStepPatch {
+  title?: string
+  description?: string
+  roleKey?: string
+  roleName?: string
+  workerHandle?: string
+  capabilityTag?: TeamCapabilityTag
+  teamSlot?: TeamRoleSlot
+  provider?: ProviderId
+  modelId?: string | null
+  effort?: EffortLevel | null
+  targetFiles?: string[]
+  manualAction?: boolean
+  manualInstruction?: string
+  enabled?: boolean
+}
+
+export interface SwitchTeamStepModelInput {
+  runId: string
+  stepId: string
+  provider: ProviderId
+  modelId: string | null
+  effort?: EffortLevel | null
+  resume?: boolean
+}
+
+export interface PostTeamBoardMessageInput {
+  runId: string
+  content: string
+  targetHandle?: string | null
+}
+
+export interface ResolveTeamApprovalInput {
+  runId: string
+  requestId: string
+  optionId: string
+}
+
+export interface CompleteTeamManualStepInput {
+  runId: string
+  stepId: string
+  note?: string
+}
+
+export type TeamStreamEvent =
+  | { type: 'team.run_updated'; run: TeamRunRecord }
+  | { type: 'team.run_deleted'; projectId: string; runId: string }
+  | { type: 'team.roles_updated'; projectId: string; configs: TeamRoleConfig[] }
+  | { type: 'team.project_settings_updated'; settings: TeamProjectSettings }
+  | { type: 'team.changelog_added'; entry: ProjectChangeLogRecord }
+
+export interface WorkbenchApi {
+  bootstrap(): Promise<WorkbenchBootstrapData>
+
+  // Projects
+  pickProjectFolder(): Promise<ProjectRecord | null>
+  addProject(rootPath: string, name?: string): Promise<ProjectRecord>
+  removeProject(projectId: string): Promise<void>
+  openInFinder(targetPath: string): Promise<void>
+  setProjectPreference(input: {
+    projectId: string
+    provider: ProviderId
+    modelId: string | null
+    effort: EffortLevel | null
+  }): Promise<ProjectPreference>
+  updateProjectSettings(projectId: string, settingsJson: string): Promise<ProjectRecord | null>
+
+  // Threads
+  listThreads(projectId?: string | null): Promise<ThreadRecord[]>
+  createThread(input?: {
+    projectId?: string | null
+    title?: string
+    provider?: ProviderId
+    modelId?: string | null
+    effort?: EffortLevel | null
+    workItemId?: string | null
+    threadKind?: ThreadKind
+  }): Promise<ThreadRecord>
+  moveThreadToProject(threadId: string, projectId: string | null): Promise<ThreadRecord | null>
+  updateThreadSelection(
+    threadId: string,
+    selection: { provider: ProviderId; modelId: string | null; effort: EffortLevel | null }
+  ): Promise<ThreadRecord | null>
+  renameThread(threadId: string, title: string): Promise<ThreadRecord | null>
+  pinThread(threadId: string, pinned: boolean): Promise<ThreadRecord | null>
+  deleteThread(threadId: string): Promise<void>
+  getThreadTranscript(threadId: string): Promise<ThreadTranscript | null>
+
+  // Chat streaming
+  sendTurn(input: SendTurnInput): Promise<{ userTurnId: string; assistantTurnId: string }>
+  stopTurn(threadId: string): Promise<void>
+  resolveApproval(input: ResolveApprovalInput): Promise<boolean>
+  onEngineEvent(listener: (event: EngineStreamEvent) => void): () => void
+
+  // Providers & models
+  probeProviders(forceRefresh?: boolean): Promise<ProviderProbeInfo[]>
+  listProviderModels(providerId: ProviderId, cwd?: string): Promise<ModelOption[]>
+  listSlashCommands(providerId: ProviderId, cwd?: string): Promise<SlashCommandItem[]>
+
+  // Lightweight Git (branches, status, diffs & commit history — zero worktrees)
+  getGitStatus(projectPath: string): Promise<GitStatusSummary>
+  listGitBranches(projectPath: string): Promise<GitBranchEntry[]>
+  checkoutGitBranch(projectPath: string, branch: string): Promise<{ ok: boolean; error?: string }>
+  getGitDiff(projectPath: string, filePath?: string): Promise<string>
+  listGitCommits(projectPath: string, limit?: number): Promise<GitCommitEntry[]>
+  getGitCommitFiles(projectPath: string, hash: string): Promise<GitCommitFileChange[]>
+  getGitCommitDiff(projectPath: string, hash: string, filePath?: string): Promise<string>
+  commitProjectChanges(
+    projectPath: string,
+    message: string
+  ): Promise<{ ok: boolean; commitHash?: string; error?: string }>
+
+  // Project files & multi-type viewer
+  searchProjectFiles(projectPath: string, query: string): Promise<ProjectFileEntry[]>
+  listDirectory(
+    projectPath: string,
+    relativeDir?: string,
+    includeHidden?: boolean
+  ): Promise<DirectoryEntry[]>
+  readFilePreview(projectPath: string, relativePath: string): Promise<FilePreviewData>
+  resolveChatFilePath(rawTarget: string, projectRoot?: string | null): Promise<ResolvedChatPath>
+  readLocalFilePreview(
+    absolutePath: string,
+    projectRoot?: string | null
+  ): Promise<FilePreviewData>
+
+  // Plans & Bidirectional Markdown Sync
+  listPlans(projectId: string): Promise<PlanRecord[]>
+  createPlan(input: CreatePlanInput): Promise<PlanRecord>
+  updatePlan(planId: string, patch: UpdatePlanPatch): Promise<PlanRecord | null>
+  deletePlan(planId: string): Promise<void>
+  discoverPlanFiles(projectId: string): Promise<CandidatePlanFile[]>
+  previewPlanFile(projectId: string, relPath: string): Promise<ParsedPlanDocument>
+  importPlanFile(
+    projectId: string,
+    relPath: string,
+    options?: { title?: string; activate?: boolean }
+  ): Promise<PlanSyncResult>
+  syncPlanFile(projectId: string, planId: string): Promise<PlanSyncResult>
+  pickPlanMarkdownFile(projectId: string): Promise<string | null>
+
+  // Work Items, Steps & Entity Links
+  listWorkItems(projectId: string, filter?: WorkItemFilter): Promise<WorkItemRecord[]>
+  getWorkItem(workItemId: string): Promise<WorkItemRecord | null>
+  createWorkItem(input: CreateWorkItemInput): Promise<WorkItemRecord>
+  updateWorkItem(workItemId: string, patch: UpdateWorkItemPatch): Promise<WorkItemRecord | null>
+  deleteWorkItem(workItemId: string): Promise<void>
+  reorderWorkItems(projectId: string, updates: ReorderWorkItemEntry[]): Promise<WorkItemRecord[]>
+  createWorkItemStep(input: CreateWorkItemStepInput): Promise<WorkItemStepRecord>
+  updateWorkItemStep(
+    stepId: string,
+    patch: UpdateWorkItemStepPatch
+  ): Promise<WorkItemStepRecord | null>
+  deleteWorkItemStep(stepId: string): Promise<void>
+  listEntityLinks(projectId: string, filter?: EntityLinkFilter): Promise<EntityLinkRecord[]>
+  createEntityLink(input: CreateEntityLinkInput): Promise<EntityLinkRecord>
+  deleteEntityLink(id: string): Promise<void>
+
+  // Prototypes & Revisions
+  listPrototypes(projectId: string): Promise<PrototypeRecord[]>
+  getPrototype(prototypeId: string): Promise<PrototypeRecord | null>
+  createPrototype(input: CreatePrototypeInput): Promise<PrototypeRecord>
+  updatePrototype(
+    prototypeId: string,
+    patch: UpdatePrototypePatch
+  ): Promise<PrototypeRecord | null>
+  deletePrototype(prototypeId: string): Promise<void>
+  listPrototypeRevisions(prototypeId: string): Promise<PrototypeRevisionRecord[]>
+  createPrototypeRevision(input: CreatePrototypeRevisionInput): Promise<PrototypeRevisionRecord>
+  exportPrototypeHtml(input: ExportPrototypeHtmlInput): Promise<ExportPrototypeHtmlResult>
+  getPrototypeShareState(prototypeId: string): Promise<PrototypeShareState>
+  updatePrototypeShare(
+    prototypeId: string,
+    input: UpdatePrototypeShareInput
+  ): Promise<PrototypeShareState>
+  stopPrototypeShare(prototypeId: string): Promise<PrototypeShareState>
+  openPrototypeLocalPreview(
+    prototypeId: string,
+    screenId?: string | null
+  ): Promise<PrototypeShareState>
+
+  // Task Execution Loop & Work Sync Push Events
+  checkConcurrentWorkExecution(
+    projectId: string,
+    excludeWorkItemId?: string
+  ): Promise<WorkItemRecord | null>
+  launchWorkItemExecution(
+    input: LaunchWorkItemExecutionInput
+  ): Promise<LaunchWorkItemExecutionResult>
+  acceptWorkItem(input: AcceptWorkItemInput): Promise<AcceptWorkItemResult>
+  rejectWorkItem(input: RejectWorkItemInput): Promise<LaunchWorkItemExecutionResult>
+  onWorkEvent(listener: (event: WorkSyncEvent) => void): () => void
+
+  // Project Management (Milestones, Roles, Spec Packages & Portfolio)
+  getPortfolioSummary(projectId?: string): Promise<ProjectPortfolioSummary>
+  listMilestones(projectId: string): Promise<ProjectMilestoneRecord[]>
+  getMilestone(milestoneId: string): Promise<ProjectMilestoneRecord | null>
+  createMilestone(input: CreateMilestoneInput): Promise<ProjectMilestoneRecord>
+  updateMilestone(
+    milestoneId: string,
+    patch: UpdateMilestonePatch
+  ): Promise<ProjectMilestoneRecord | null>
+  deleteMilestone(milestoneId: string): Promise<void>
+  listProjectRoles(projectId: string): Promise<ProjectRoleRecord[]>
+  ensureDefaultProjectRoles(projectId: string): Promise<ProjectRoleRecord[]>
+  upsertProjectRole(input: UpsertProjectRoleInput): Promise<ProjectRoleRecord>
+  updateProjectRole(
+    roleId: string,
+    patch: UpdateProjectRolePatch
+  ): Promise<ProjectRoleRecord | null>
+  deleteProjectRole(roleId: string): Promise<void>
+  listSpecPackages(projectId: string, filter?: SpecPackageFilter): Promise<SpecPackageRecord[]>
+  getSpecPackage(specPackageId: string): Promise<SpecPackageRecord | null>
+  createSpecPackage(input: CreateSpecPackageInput): Promise<SpecPackageRecord>
+  updateSpecPackage(
+    specPackageId: string,
+    patch: UpdateSpecPackagePatch
+  ): Promise<SpecPackageRecord | null>
+  deleteSpecPackage(specPackageId: string): Promise<void>
+  generateSpecPackageDocs(input: PmGenerateSpecPackInput): Promise<PmGenerateSpecPackResult>
+  decomposeSpecPackage(input: PmDecomposeSpecPackInput): Promise<PmDecomposeSpecPackResult>
+  signoffSpecPackage(input: PmSignoffSpecPackInput): Promise<SpecPackageRecord | null>
+  archiveSpecPackage(input: PmArchiveSpecPackInput): Promise<PmArchiveSpecPackResult>
+  onPmEvent(listener: (event: PmSyncEvent) => void): () => void
+
+  // Multi-BOT Command Center (Bots, Messages, Escalations, Simulator, Patrol & Channels)
+  listBots(filter?: BotFilter): Promise<BotRecord[]>
+  getBot(botId: string): Promise<BotRecord | null>
+  createBot(input: CreateBotInput): Promise<BotRecord>
+  updateBot(botId: string, patch: UpdateBotPatch): Promise<BotRecord | null>
+  deleteBot(botId: string): Promise<void>
+  setBotStatus(botId: string, status: BotStatus): Promise<BotRecord | null>
+  testBotChannel(botId: string): Promise<BotChannelTestResult>
+  getBotWebhookInfo(botId?: string): Promise<BotWebhookInfo>
+  listBotMessages(filter?: BotMessageFilter): Promise<BotMessageRecord[]>
+  simulateBotInbound(input: SimulateBotInboundInput): Promise<SimulateBotInboundResult>
+  runBotPatrol(botId: string): Promise<RunBotPatrolResult>
+  listBotEscalations(filter?: BotEscalationFilter): Promise<BotEscalationRecord[]>
+  countPendingBotEscalations(projectId?: string | null): Promise<number>
+  resolveBotEscalation(input: ResolveBotEscalationInput): Promise<ResolveBotEscalationResult>
+  onBotEvent(listener: (event: BotStreamEvent) => void): () => void
+
+  // Cross-CLI /team Multi-Agent Collaboration & Project Delivery Changelog
+  getTeamProjectSettings(projectId: string): Promise<TeamProjectSettings>
+  updateTeamProjectSettings(input: UpdateTeamProjectSettingsInput): Promise<TeamProjectSettings>
+  listTeamRoleConfigs(projectId: string): Promise<TeamRoleConfig[]>
+  upsertTeamRoleConfig(input: UpsertTeamRoleConfigInput): Promise<TeamRoleConfig>
+  applyDefaultTeamPreset(projectId: string): Promise<{
+    roles: ProjectRoleRecord[]
+    configs: TeamRoleConfig[]
+  }>
+  listTeamRuns(projectId?: string | null, sourceThreadId?: string | null): Promise<TeamRunRecord[]>
+  getTeamRun(runId: string): Promise<TeamRunRecord | null>
+  startTeamPlanning(input: StartTeamPlanningInput): Promise<TeamRunRecord>
+  updateTeamPlanStep(
+    runId: string,
+    stepId: string,
+    patch: UpdateTeamStepPatch
+  ): Promise<TeamRunRecord | null>
+  switchTeamStepModel(input: SwitchTeamStepModelInput): Promise<TeamRunRecord | null>
+  postTeamBoardMessage(input: PostTeamBoardMessageInput): Promise<TeamRunRecord | null>
+  approveAndRunTeamPlan(runId: string): Promise<TeamRunRecord | null>
+  cancelTeamRun(runId: string): Promise<TeamRunRecord | null>
+  deleteTeamRun(runId: string): Promise<void>
+  resolveTeamApproval(input: ResolveTeamApprovalInput): Promise<boolean>
+  completeTeamManualStep(input: CompleteTeamManualStepInput): Promise<TeamRunRecord | null>
+  listProjectChangeLogs(projectId?: string | null): Promise<ProjectChangeLogRecord[]>
+  onTeamEvent(listener: (event: TeamStreamEvent) => void): () => void
+
+  // On-demand Rust PTY Terminal
+  terminalCreate(input: {
+    sessionId: string
+    cwd: string
+    cols: number
+    rows: number
+  }): Promise<{ ok: boolean; snapshotAnsi?: string; error?: string }>
+  terminalWrite(sessionId: string, data: string): Promise<void>
+  terminalResize(sessionId: string, cols: number, rows: number): Promise<void>
+  terminalKill(sessionId: string): Promise<void>
+  terminalClear(sessionId: string): Promise<void>
+  onTerminalEvent(listener: (event: TerminalStreamEvent) => void): () => void
+
+  // Settings & external links
+  getAppSettings(): Promise<AppSettings>
+  updateAppSettings(patch: Partial<AppSettings>): Promise<AppSettings>
+  openExternal(url: string): Promise<void>
+  openLocalPath(absolutePath: string): Promise<{ ok: boolean; error?: string }>
+  launchCliInstallInTerminal(providerId: ProviderId): Promise<{
+    ok: boolean
+    launched: boolean
+    command: string | null
+    error?: string
+  }>
+}

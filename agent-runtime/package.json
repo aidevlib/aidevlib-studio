@@ -1,0 +1,29 @@
+{
+  "name": "@aidevlib/agent-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cross-platform local Agent runtime extracted from Orca (Rust PTY host, process host, hooks/OSC 7501, multi-subscription accounts, git worktrees, and WebGL-pooled terminal UI)",
+  "packageManager": "pnpm@12.18.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build:rust": "cargo build --manifest-path native/terminal-host/Cargo.toml --release",
+    "test:rust": "cargo test --manifest-path native/terminal-host/Cargo.toml",
+    "build:packages": "pnpm -r --sort build",
+    "build": "pnpm run build:rust && pnpm run build:packages",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "smoke:pty": "tsx scripts/smoke-pty.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.21",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.4"
+  }
+}

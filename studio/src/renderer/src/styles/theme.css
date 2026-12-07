@@ -1,0 +1,359 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *):not(:where(.light, .light *)));
+@import "katex/dist/katex.min.css";
+
+@theme inline {
+  --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-background: var(--surface-canvas);
+  --color-foreground: var(--text-primary);
+  --color-muted: var(--surface-pill);
+  --color-muted-foreground: var(--text-secondary);
+  --color-accent: var(--surface-active);
+  --color-accent-foreground: var(--text-primary);
+  --color-popover: var(--surface-elevated);
+  --color-popover-foreground: var(--text-primary);
+  --color-border: var(--border-whisper);
+  --color-primary: var(--primary-bg);
+  --color-primary-foreground: var(--primary-fg);
+  --color-destructive: #ef4444;
+  --color-ring: var(--focus-ring);
+}
+
+:root,
+.light {
+  color-scheme: light;
+  --surface-sidebar: #f9f9f9;
+  --surface-canvas: #ffffff;
+  --surface-elevated: #ffffff;
+  --surface-composer: #ffffff;
+  --surface-pill: #f4f4f4;
+  --surface-code: #f6f6f7;
+  --surface-code-header: #ededf0;
+  --surface-hover: rgba(0, 0, 0, 0.045);
+  --surface-active: rgba(0, 0, 0, 0.075);
+  --border-whisper: rgba(0, 0, 0, 0.075);
+  --border-subtle: rgba(0, 0, 0, 0.12);
+  --border-composer: rgba(0, 0, 0, 0.09);
+  --border-composer-focus: rgba(0, 0, 0, 0.16);
+  --text-primary: #0d0d0d;
+  --text-secondary: #5d5d6c;
+  --text-tertiary: #8e8ea0;
+  --primary-bg: #0d0d0d;
+  --primary-fg: #ffffff;
+  --composer-disabled-bg: #ececec;
+  --composer-disabled-fg: #a1a1aa;
+  --focus-ring: rgba(13, 13, 13, 0.18);
+  --shadow-composer: 0 4px 20px -2px rgba(0, 0, 0, 0.05), 0 1px 3px rgba(0, 0, 0, 0.03);
+  --shadow-composer-focus: 0 6px 26px -2px rgba(0, 0, 0, 0.085), 0 1px 4px rgba(0, 0, 0, 0.04);
+  --shadow-popover: 0 8px 26px rgba(0, 0, 0, 0.085), 0 1px 3px rgba(0, 0, 0, 0.04), 0 0 0 1px rgba(0, 0, 0, 0.07);
+  --shadow-float-btn: 0 4px 14px rgba(0, 0, 0, 0.09), 0 0 0 1px rgba(0, 0, 0, 0.08);
+  --motion-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.dark {
+  color-scheme: dark;
+  --surface-sidebar: #171717;
+  --surface-canvas: #212121;
+  --surface-elevated: #2a2a2a;
+  --surface-composer: #303030;
+  --surface-pill: #2f2f2f;
+  --surface-code: #171717;
+  --surface-code-header: #1e1e1e;
+  --surface-hover: rgba(255, 255, 255, 0.055);
+  --surface-active: rgba(255, 255, 255, 0.105);
+  --border-whisper: rgba(255, 255, 255, 0.07);
+  --border-subtle: rgba(255, 255, 255, 0.13);
+  --border-composer: rgba(255, 255, 255, 0.09);
+  --border-composer-focus: rgba(255, 255, 255, 0.18);
+  --text-primary: #ececec;
+  --text-secondary: #9b9b9b;
+  --text-tertiary: #737373;
+  --primary-bg: #ffffff;
+  --primary-fg: #0d0d0d;
+  --composer-disabled-bg: rgba(255, 255, 255, 0.1);
+  --composer-disabled-fg: rgba(255, 255, 255, 0.36);
+  --focus-ring: rgba(236, 236, 236, 0.22);
+  --shadow-composer: 0 6px 26px rgba(0, 0, 0, 0.28), 0 1px 3px rgba(0, 0, 0, 0.18);
+  --shadow-composer-focus: 0 10px 34px rgba(0, 0, 0, 0.38), 0 2px 6px rgba(0, 0, 0, 0.22);
+  --shadow-popover: 0 16px 44px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --shadow-float-btn: 0 6px 20px rgba(0, 0, 0, 0.38), 0 0 0 1px rgba(255, 255, 255, 0.10);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--surface-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background-color: rgba(59, 130, 246, 0.28);
+  color: inherit;
+}
+
+.dark ::selection {
+  background-color: rgba(96, 165, 250, 0.34);
+  color: #ffffff;
+}
+
+/* Electron frameless drag regions */
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Silent 5px scrollbars — hidden at rest, subtle on hover */
+.thin-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+
+.thin-scroll:hover {
+  scrollbar-color: var(--border-subtle) transparent;
+}
+
+.thin-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.thin-scroll::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 9999px;
+}
+
+.thin-scroll:hover::-webkit-scrollbar-thumb {
+  background: var(--border-subtle);
+}
+
+/* ChatGPT-grade word-level streaming fade-in */
+@keyframes wb-word-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.wb-fade-word {
+  animation: wb-word-fade 280ms ease-out both;
+}
+
+/* Stitch-style progressive live prototype component entrance */
+@keyframes wb-proto-node-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.wb-proto-node-enter {
+  animation: wb-proto-node-enter 260ms var(--motion-ease) both;
+}
+
+/* Subtle AI blueprint scan shimmer during screen drafting */
+@keyframes wb-ai-scan {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.wb-ai-scan-bar {
+  animation: wb-ai-scan 1.6s ease-in-out infinite;
+}
+
+/* Subtle thinking shimmer (ChatGPT "Thinking..." polish) */
+@keyframes wb-shimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: -100% 0;
+  }
+}
+
+.wb-thinking-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--text-secondary) 0%,
+    var(--text-primary) 50%,
+    var(--text-secondary) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: wb-shimmer 1.8s linear infinite;
+}
+
+/* TipTap editor placeholder & clean reset */
+.tiptap-composer {
+  outline: none;
+  word-break: break-word;
+}
+
+.tiptap-composer p {
+  margin: 0;
+}
+
+.tiptap-composer p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  color: var(--text-tertiary);
+  float: left;
+  height: 0;
+  pointer-events: none;
+  font-weight: 400;
+}
+
+/* Assistant Markdown editorial typography (ChatGPT measure & rhythm) */
+.wb-prose {
+  font-size: var(--wb-prose-size, 15px);
+  line-height: 1.72;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.wb-prose > *:first-child {
+  margin-top: 0;
+}
+
+.wb-prose > *:last-child {
+  margin-bottom: 0;
+}
+
+.wb-prose p {
+  margin: 0.72em 0;
+}
+
+.wb-prose h1,
+.wb-prose h2,
+.wb-prose h3,
+.wb-prose h4 {
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.35;
+  color: var(--text-primary);
+  margin-top: 1.35em;
+  margin-bottom: 0.5em;
+}
+
+.wb-prose h1 { font-size: 1.35em; }
+.wb-prose h2 { font-size: 1.18em; }
+.wb-prose h3 { font-size: 1.05em; }
+
+.wb-prose ul,
+.wb-prose ol {
+  margin: 0.65em 0;
+  padding-left: 1.5em;
+}
+
+.wb-prose ul {
+  list-style-type: disc;
+}
+
+.wb-prose ol {
+  list-style-type: decimal;
+}
+
+.wb-prose li {
+  margin: 0.3em 0;
+}
+
+.wb-prose li > p {
+  margin: 0.25em 0;
+}
+
+.wb-prose blockquote {
+  margin: 0.85em 0;
+  padding: 0.15em 0 0.15em 1em;
+  border-left: 2px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.wb-prose hr {
+  border: 0;
+  border-top: 1px solid var(--border-whisper);
+  margin: 1.25em 0;
+}
+
+.wb-prose a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--text-tertiary);
+  text-underline-offset: 3px;
+  transition: text-decoration-color 150ms ease;
+}
+
+.wb-prose a:hover {
+  text-decoration-color: var(--text-primary);
+}
+
+.wb-prose :not(pre) > code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  padding: 0.14em 0.42em;
+  border-radius: 6px;
+  background-color: var(--surface-pill);
+  color: var(--text-primary);
+}
+
+.wb-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1em 0;
+  font-size: 0.92em;
+}
+
+.wb-prose th,
+.wb-prose td {
+  text-align: left;
+  padding: 0.55em 0.75em;
+  border-bottom: 1px solid var(--border-whisper);
+}
+
+.wb-prose th {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.wb-prose img {
+  max-width: 100%;
+  border-radius: 12px;
+  margin: 0.75em 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wb-fade-word,
+  .wb-thinking-shimmer {
+    animation: none !important;
+  }
+}

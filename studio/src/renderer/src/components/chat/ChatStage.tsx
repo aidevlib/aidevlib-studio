@@ -1,0 +1,421 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ArrowDown, ArrowUpRight, Download, RefreshCw, Sparkles, X } from 'lucide-react'
+import { useWorkbenchStore, type CopilotContext } from '@/store/workbench-store'
+import { useTeamStore } from '@/store/team-store'
+import { useFollowScroll } from './useFollowScroll'
+import { MessageTurnRow } from './MessageTurnRow'
+import { ProjectScopePicker } from './ProjectScopePicker'
+import { FloatingPillComposer } from '@/components/composer/FloatingPillComposer'
+import { TeamPlanCard } from '@/modules/team/TeamPlanCard'
+import { Tooltip } from '@/components/ui/tooltip'
+import { showToast } from '@/components/ui/toast'
+import { cn } from '@/lib/cn'
+
+const PROJECT_QUICK_PROMPTS = [
+  '/team ',
+  '梳理一下当前工程的目录结构与核心模块',
+  '帮我检查当前分支最近的改动和潜在风险',
+  '阅读关键入口文件并总结它的执行流程'
+] as const
+
+const COMPACT_QUICK_PROMPTS = [
+  '总结当前任务的实施要点与风险',
+  '检查当前分支未提交的代码改动'
+] as const
+
+const GENERAL_QUICK_PROMPTS = [
+  '帮我把一个模糊的想法拆解成可执行的实施计划',
+  '对比分析两种技术方案的优缺点与适用场景',
+  '帮我润色一段技术文档或方案说明'
+] as const
+
+export interface ChatStageProps {
+  compact?: boolean
+  contextBadge?: CopilotContext | null
+  onClearContext?: () => void
+  onExpandToMain?: () => void
+}
+
+export function ChatStage({
+  compact = false,
+  contextBadge = null,
+  onClearContext,
+  onExpandToMain
+}: ChatStageProps = {}): React.JSX.Element {
+  const bootstrapped = useWorkbenchStore((s) => s.bootstrapped)
+  const providers = useWorkbenchStore((s) => s.providers)
+  const activeProjectId = useWorkbenchStore((s) => s.activeProjectId)
+  const activeThreadId = useWorkbenchStore((s) => s.activeThreadId)
+  const projects = useWorkbenchStore((s) => s.projects)
+  const threads = useWorkbenchStore((s) => s.threads)
+  const activeTurns = useWorkbenchStore((s) => s.activeTurns)
+  const transcriptLoading = useWorkbenchStore((s) => s.transcriptLoading)
+  const gitStatusByProject = useWorkbenchStore((s) => s.gitStatusByProject)
+  const addProjectByDialog = useWorkbenchStore((s) => s.addProjectByDialog)
+  const moveThreadToProject = useWorkbenchStore((s) => s.moveThreadToProject)
+  const setActiveProjectScope = useWorkbenchStore((s) => s.setActiveProjectScope)
+  const seedComposerDraft = useWorkbenchStore((s) => s.seedComposerDraft)
+  const resolveApproval = useWorkbenchStore((s) => s.resolveApproval)
+  const regenerateTurn = useWorkbenchStore((s) => s.regenerateTurn)
+  const openSettings = useWorkbenchStore((s) => s.openSettings)
+  const refreshProviders = useWorkbenchStore((s) => s.refreshProviders)
+  const teamRunsById = useTeamStore((s) => s.runsById)
+  const [probingCli, setProbingCli] = useState(false)
+
+  const installedCliCount = useMemo(
+    () => providers.filter((p) => p.installed).length,
+    [providers]
+  )
+  const showZeroCliOnboarding = bootstrapped && providers.length > 0 && installedCliCount === 0
+
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  const { showJumpButton, scrollToBottom, followIfPinned } = useFollowScroll(scrollRef)
+
+  const threadTeamRuns = useMemo(() => {
+    if (!activeThreadId) return []
+    return Object.values(teamRunsById)
+      .filter((run) => run.sourceThreadId === activeThreadId)
+      .sort((a, b) => a.createdAt - b.createdAt)
+  }, [activeThreadId, teamRunsById])
+
+  const timelineEntries = useMemo(() => {
+    type TimelineItem =
+      | { kind: 'turn'; createdAt: number; turn: (typeof activeTurns)[number] }
+      | { kind: 'team'; createdAt: number; run: (typeof threadTeamRuns)[number] }
+    const items: TimelineItem[] = [
+      ...activeTurns.map((turn): TimelineItem => ({
+        kind: 'turn',
+        createdAt: turn.createdAt,
+        turn
+      })),
+      ...threadTeamRuns.map((run): TimelineItem => ({
+        kind: 'team',
+        createdAt: run.createdAt,
+        run
+      }))
+    ]
+    items.sort((a, b) => a.createdAt - b.createdAt)
+    return items
+  }, [activeTurns, threadTeamRuns])
+
+  const activeProject = activeProjectId
+    ? (projects.find((p) => p.id === activeProjectId) ?? null)
+    : null
+  const activeThread = activeThreadId
+    ? (threads.find((t) => t.id === activeThreadId) ?? null)
+    : null
+  const gitStatus = activeProjectId ? gitStatusByProject[activeProjectId] : undefined
+
+  // Scroll cleanly to bottom when switching to an existing populated thread
+  useEffect(() => {
+    if (!transcriptLoading && (activeTurns.length > 0 || threadTeamRuns.length > 0)) {
+      requestAnimationFrame(() => scrollToBottom('auto'))
+    }
+  }, [activeThreadId, transcriptLoading, activeTurns.length, threadTeamRuns.length, scrollToBottom])
+
+  const handleCopyText = useCallback((text: string) => {
+    void navigator.clipboard.writeText(text)
+    showToast('已复制到剪贴板', 'success')
+  }, [])
+
+  const handleReusePrompt = useCallback(
+    (text: string) => {
+      seedComposerDraft(text)
+    },
+    [seedComposerDraft]
+  )
+
+  const handleRegenerate = useCallback(
+    (turnId: string) => {
+      void regenerateTurn(turnId)
+    },
+    [regenerateTurn]
+  )
+
+  const handleResolveApproval = useCallback(
+    (threadId: string, requestId: string, optionId: string) => {
+      void resolveApproval(threadId, requestId, optionId)
+    },
+    [resolveApproval]
+  )
+
+  const handleStreamingResize = useCallback(() => {
+    requestAnimationFrame(() => followIfPinned())
+  }, [followIfPinned])
+
+  const handleAfterSend = useCallback(() => {
+    requestAnimationFrame(() => scrollToBottom('smooth'))
+  }, [scrollToBottom])
+
+  const handleSelectProjectScope = useCallback(
+    (nextProjectId: string | null) => {
+      if (activeThreadId) {
+        if (nextProjectId === (activeThread?.projectId ?? null)) return
+        void moveThreadToProject(activeThreadId, nextProjectId)
+        const targetName = nextProjectId
+          ? (projects.find((p) => p.id === nextProjectId)?.name ?? '工程')
+          : null
+        showToast(targetName ? `对话已归属到「${targetName}」` : '已切换为通用对话', 'info')
+        return
+      }
+      setActiveProjectScope(nextProjectId)
+    },
+    [activeThreadId, activeThread?.projectId, moveThreadToProject, projects, setActiveProjectScope]
+  )
+
+  const handleAddProjectForScope = useCallback(async () => {
+    const added = await addProjectByDialog({ createThread: !activeThreadId })
+    if (added && activeThreadId) {
+      await moveThreadToProject(activeThreadId, added.id)
+      showToast(`已添加工程「${added.name}」并关联当前对话`, 'success')
+    }
+  }, [activeThreadId, addProjectByDialog, moveThreadToProject])
+
+  const showCompactHeader = compact && (Boolean(contextBadge) || Boolean(onExpandToMain))
+
+  const compactContextBanner = showCompactHeader ? (
+    <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-whisper)] px-3.5">
+      <div className="flex min-w-0 items-center gap-1.5">
+        {contextBadge ? (
+          <span className="inline-flex min-w-0 items-center gap-1.5 rounded-md bg-[var(--surface-pill)] px-2 py-0.5 text-[11.5px] text-[var(--text-secondary)]">
+            <Sparkles className="size-3 shrink-0 text-[var(--text-tertiary)]" />
+            <span className="truncate">关联上下文：{contextBadge.label}</span>
+            {onClearContext && (
+              <button
+                type="button"
+                aria-label="清除关联上下文"
+                onClick={onClearContext}
+                className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--text-tertiary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+              >
+                <X className="size-2.5" />
+              </button>
+            )}
+          </span>
+        ) : (
+          <span className="truncate text-xs font-medium text-[var(--text-secondary)]">
+            {activeThread?.title ?? '随行 AI 助手'}
+          </span>
+        )}
+      </div>
+
+      {onExpandToMain && (
+        <Tooltip content="展开到主舞台" side="left">
+          <button
+            type="button"
+            aria-label="展开到主舞台"
+            onClick={onExpandToMain}
+            className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-secondary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+          >
+            <ArrowUpRight className="size-3.5" />
+          </button>
+        </Tooltip>
+      )}
+    </div>
+  ) : null
+
+  // Empty Thread (both Project Chat & General Chat)
+  const isEmptyThread =
+    activeTurns.length === 0 && threadTeamRuns.length === 0 && !transcriptLoading
+  if (isEmptyThread) {
+    if (compact) {
+      return (
+        <div className="flex min-h-0 flex-1 flex-col">
+          {compactContextBanner}
+          <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-3.5 pb-4">
+            <div className="mb-4 flex flex-col items-center text-center">
+              <h2 className="text-base font-medium tracking-tight text-[var(--text-primary)]">
+                {contextBadge ? `围绕「${contextBadge.label}」协作` : '随行 AI 助手'}
+              </h2>
+              {activeProject && (
+                <p className="mt-1 text-xs text-[var(--text-tertiary)]">
+                  在 {activeProject.name} 中随时委派任务或排查代码
+                </p>
+              )}
+            </div>
+
+            <div className="w-full">
+              <FloatingPillComposer centered compact onAfterSend={handleAfterSend} />
+            </div>
+
+            <div className="mt-3 flex flex-wrap items-center justify-center gap-1.5">
+              {COMPACT_QUICK_PROMPTS.map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  onClick={() => seedComposerDraft(prompt)}
+                  className="cursor-pointer rounded-full bg-[var(--surface-hover)] px-3 py-1 text-[11.5px] text-[var(--text-secondary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-active)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )
+    }
+
+    const quickPrompts = activeProject ? PROJECT_QUICK_PROMPTS : GENERAL_QUICK_PROMPTS
+    return (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center px-4 pb-[10vh]">
+        <div className="mb-6 flex flex-col items-center text-center">
+          <div className="mb-3 flex items-center justify-center gap-1.5">
+            <span className="text-xs text-[var(--text-tertiary)]">归属</span>
+            <ProjectScopePicker
+              activeProjectId={activeProject?.id ?? null}
+              onSelectProject={handleSelectProjectScope}
+              onAddProject={handleAddProjectForScope}
+              variant="pill"
+              side="bottom"
+              align="center"
+            />
+          </div>
+
+          <h1 className="text-2xl font-medium tracking-tight text-[var(--text-primary)]">
+            {activeProject
+              ? `今天想在 ${activeProject.name} 里做点什么？`
+              : '今天想聊点什么？'}
+          </h1>
+
+          {activeProject && gitStatus?.branch && (
+            <span className="mt-1.5 text-xs text-[var(--text-tertiary)]">
+              当前分支 {gitStatus.branch}
+              {gitStatus.changes.length > 0 ? ` · ${gitStatus.changes.length} 个未提交变更` : ''}
+            </span>
+          )}
+        </div>
+
+        {showZeroCliOnboarding && (
+          <div
+            data-zero-cli-onboarding
+            className="mb-4 flex w-full max-w-[44rem] flex-wrap items-center justify-between gap-3 border-y border-amber-500/20 bg-amber-500/[0.07] px-4 py-3 text-xs text-amber-900 dark:bg-amber-500/[0.12] dark:text-amber-200"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="font-medium">欢迎使用 · 检测到本机尚未安装 Agent CLI</div>
+              <div className="mt-0.5 text-[11.5px] opacity-85">
+                安装并登录任意一个本机 CLI（如 Claude Code、Codex、Cursor、OpenCode）即可开始对话与 /team 协同
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                disabled={probingCli}
+                onClick={async () => {
+                  setProbingCli(true)
+                  try {
+                    await refreshProviders()
+                    const ready = useWorkbenchStore
+                      .getState()
+                      .providers.filter((p) => p.installed).length
+                    showToast(
+                      ready > 0
+                        ? `已检测到 ${ready} 个本机 CLI 就绪！`
+                        : '仍未检测到已安装的 CLI，请先按安装指引完成安装',
+                      ready > 0 ? 'success' : 'info'
+                    )
+                  } finally {
+                    setProbingCli(false)
+                  }
+                }}
+                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium text-amber-800 transition-colors hover:bg-amber-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] dark:text-amber-200"
+              >
+                <RefreshCw className={cn('size-3', probingCli && 'animate-spin')} />
+                <span>重新检测</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openSettings('providers', 'claude')}
+                className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg bg-amber-600 px-3 text-xs font-medium text-white transition-colors hover:bg-amber-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] dark:bg-amber-500 dark:text-neutral-950 dark:hover:bg-amber-400"
+              >
+                <Download className="size-3.5" />
+                <span>安装本机 CLI</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        <FloatingPillComposer centered onAfterSend={handleAfterSend} />
+
+        <div className="mt-4 flex max-w-[48rem] flex-wrap items-center justify-center gap-2 px-4">
+          {quickPrompts.map((prompt) => (
+            <button
+              key={prompt}
+              type="button"
+              onClick={() => seedComposerDraft(prompt)}
+              className="cursor-pointer rounded-full bg-[var(--surface-hover)] px-3.5 py-1.5 text-xs text-[var(--text-secondary)] transition-[background-color,color] duration-150 hover:bg-[var(--surface-active)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+            >
+              {prompt === '/team ' ? '/team 多角色智能协同' : prompt}
+            </button>
+          ))}
+        </div>
+      </div>
+    )
+  }
+
+  // Active Conversation Thread Stage
+  const lastAssistantId =
+    [...activeTurns].reverse().find((t) => t.role === 'assistant')?.id ?? null
+
+  return (
+    <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+      {compactContextBanner}
+
+      <div
+        ref={scrollRef}
+        className={cn(
+          'thin-scroll min-h-0 flex-1 overflow-y-auto transition-opacity duration-150',
+          compact ? 'px-3.5 pt-3 pb-6' : 'px-6 pt-4 pb-10',
+          transcriptLoading && 'opacity-55'
+        )}
+      >
+        <div className="mx-auto flex w-full max-w-[48rem] flex-col gap-2">
+          {timelineEntries.map((entry) =>
+            entry.kind === 'team' ? (
+              <TeamPlanCard key={`team:${entry.run.id}`} run={entry.run} />
+            ) : (
+              <MessageTurnRow
+                key={entry.turn.id}
+                turn={entry.turn}
+                isLatestAssistant={entry.turn.id === lastAssistantId}
+                onCopyText={handleCopyText}
+                onReusePrompt={handleReusePrompt}
+                onRegenerate={handleRegenerate}
+                onResolveApproval={handleResolveApproval}
+                onStreamingResize={handleStreamingResize}
+              />
+            )
+          )}
+        </div>
+      </div>
+
+      {/* Floating circular jump-to-latest button */}
+      <div
+        className={cn(
+          'pointer-events-none absolute right-0 left-0 z-20 flex justify-center transition-[opacity,transform] duration-180 ease-[var(--motion-ease)]',
+          compact ? 'bottom-[116px]' : 'bottom-[132px]',
+          showJumpButton ? 'translate-y-0 opacity-100' : 'translate-y-2 opacity-0'
+        )}
+      >
+        <button
+          type="button"
+          aria-label="滚动到最新消息"
+          tabIndex={showJumpButton ? 0 : -1}
+          onClick={() => scrollToBottom('smooth')}
+          className={cn(
+            'inline-flex size-8 cursor-pointer items-center justify-center rounded-full bg-[var(--surface-elevated)] text-[var(--text-primary)] shadow-[var(--shadow-float-btn)] transition-[background-color,transform] duration-140 hover:bg-[var(--surface-pill)] active:scale-95',
+            showJumpButton ? 'pointer-events-auto' : 'pointer-events-none'
+          )}
+        >
+          <ArrowDown className="size-4" />
+        </button>
+      </div>
+
+      {/* Subtle bottom gradient curtain behind floating pill */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none -mt-6 h-6 shrink-0 bg-gradient-to-t from-[var(--surface-canvas)] to-transparent"
+      />
+
+      <FloatingPillComposer compact={compact} onAfterSend={handleAfterSend} />
+    </div>
+  )
+}

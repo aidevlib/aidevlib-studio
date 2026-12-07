@@ -1,0 +1,516 @@
+import {
+  Node,
+  NodeViewWrapper,
+  ReactNodeViewRenderer,
+  mergeAttributes,
+  type NodeViewProps
+} from '@tiptap/react'
+import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
+import { Command, Sparkles, Terminal, Users, X } from 'lucide-react'
+import { FileTypeIcon, FolderIcon } from '@/components/file-tree'
+import { cn } from '@/lib/cn'
+
+export type SlashCommandCategory = 'workbench' | 'skill' | 'agent'
+
+export type ComposerInlineNode =
+  | { type: 'text'; text: string }
+  | {
+      type: 'slashCommandChip'
+      attrs: { name: string; category: SlashCommandCategory }
+    }
+  | {
+      type: 'fileMentionChip'
+      attrs: { path: string; name: string; isDirectory: boolean }
+    }
+
+export interface ComposerTokenDoc {
+  type: 'doc'
+  content: Array<{
+    type: 'paragraph'
+    content?: ComposerInlineNode[]
+  }>
+}
+
+const KNOWN_FILE_EXTENSIONS = new Set([
+  'ts',
+  'tsx',
+  'js',
+  'jsx',
+  'mjs',
+  'cjs',
+  'json',
+  'jsonc',
+  'md',
+  'mdx',
+  'css',
+  'scss',
+  'less',
+  'html',
+  'htm',
+  'xml',
+  'svg',
+  'yaml',
+  'yml',
+  'toml',
+  'ini',
+  'env',
+  'sql',
+  'py',
+  'go',
+  'rs',
+  'java',
+  'kt',
+  'swift',
+  'c',
+  'cc',
+  'cpp',
+  'h',
+  'hpp',
+  'rb',
+  'php',
+  'sh',
+  'zsh',
+  'bash',
+  'vue',
+  'svelte',
+  'astro',
+  'prisma',
+  'graphql',
+  'gql',
+  'txt',
+  'csv',
+  'lock',
+  'conf',
+  'cfg',
+  'pdf',
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
+  'webp'
+])
+
+const KNOWN_ROOT_FILENAMES = new Set([
+  'dockerfile',
+  'makefile',
+  '.gitignore',
+  '.env',
+  '.env.local',
+  '.env.example',
+  '.npmrc',
+  '.prettierrc',
+  '.eslintrc'
+])
+
+const BUILTIN_SLASH_CHIP_CATEGORIES: Readonly<Record<string, SlashCommandCategory>> = {
+  team: 'workbench',
+  plan: 'agent',
+  goal: 'skill',
+  compact: 'agent',
+  'grill-me': 'skill',
+  boost: 'skill',
+  learn: 'skill',
+  schedule: 'skill',
+  browser: 'skill',
+  teamwork: 'skill',
+  review: 'skill',
+  commit: 'skill'
+}
+
+export function basenameOfPath(rawPath: string): string {
+  const trimmed = rawPath.replace(/\/+$/, '')
+  const parts = trimmed.split('/')
+  return parts[parts.length - 1] || trimmed || rawPath
+}
+
+export function isLikelyFileMentionPath(candidate: string): boolean {
+  const cleaned = candidate.trim()
+  if (!cleaned || cleaned.length > 260) return false
+  if (/^https?:\/\//i.test(cleaned)) return false
+  if (cleaned.includes('/')) {
+    return /^[a-zA-Z0-9._~@+-][a-zA-Z0-9._~@/+-]*$/.test(cleaned)
+  }
+  const lower = cleaned.toLowerCase()
+  if (KNOWN_ROOT_FILENAMES.has(lower)) return true
+  const dotIdx = lower.lastIndexOf('.')
+  if (dotIdx > 0 && dotIdx < lower.length - 1) {
+    const ext = lower.slice(dotIdx + 1)
+    return KNOWN_FILE_EXTENSIONS.has(ext)
+  }
+  return false
+}
+
+export function resolveSlashCommandCategory(
+  name: string,
+  knownCategories?: ReadonlyMap<string, SlashCommandCategory>
+): SlashCommandCategory | null {
+  const normalized = name.trim().toLowerCase()
+  if (!normalized) return null
+  const fromKnown = knownCategories?.get(normalized)
+  if (fromKnown) return fromKnown
+  return BUILTIN_SLASH_CHIP_CATEGORIES[normalized] ?? null
+}
+
+/**
+ * Converts persisted/seeded plain text (e.g. `/team 修复 @src/App.tsx 白屏`) into rich
+ * TipTap JSON with inline atomic `slashCommandChip` and `fileMentionChip` nodes.
+ */
+export function parsePlainTextToComposerContent(
+  text: string,
+  knownCategories?: ReadonlyMap<string, SlashCommandCategory>
+): ComposerTokenDoc {
+  if (!text) {
+    return { type: 'doc', content: [{ type: 'paragraph' }] }
+  }
+
+  const lines = text.split('\n')
+  const paragraphs = lines.map((line, lineIdx) => {
+    if (!line) {
+      return { type: 'paragraph' as const }
+    }
+
+    const nodes: ComposerInlineNode[] = []
+    let cursor = 0
+
+    // Parse leading /command token on line 0 when followed by whitespace or exact known command
+    if (lineIdx === 0) {
+      const cmdMatch = /^\/([a-zA-Z0-9:_-]+)(?:(\s+)|$)/.exec(line)
+      if (cmdMatch?.[1]) {
+        const cmdName = cmdMatch[1]
+        const category = resolveSlashCommandCategory(cmdName, knownCategories)
+        if (category) {
+          nodes.push({
+            type: 'slashCommandChip',
+            attrs: { name: cmdName, category }
+          })
+          if (cmdMatch[2]) {
+            nodes.push({ type: 'text', text: cmdMatch[2] })
+          }
+          cursor = cmdMatch[0].length
+        }
+      }
+    }
+
+    // Parse inline @file mentions (preceded by start-of-segment or whitespace, stopping before CJK/ASCII punctuation)
+    const rest = line.slice(cursor)
+    const mentionRegex = /(^|\s)@([^\s@,，。；：！？()（）[\]{}<>"'`]+)/g
+    let lastIdx = 0
+    let match: RegExpExecArray | null
+
+    while ((match = mentionRegex.exec(rest)) !== null) {
+      const prefixSpace = match[1] ?? ''
+      const rawToken = match[2] ?? ''
+      const trimmedPath = rawToken.replace(/[.;:!?]+$/, '')
+      const trailingPunct = rawToken.slice(trimmedPath.length)
+
+      if (!isLikelyFileMentionPath(trimmedPath)) {
+        continue
+      }
+
+      const tokenStart = match.index + prefixSpace.length
+      if (tokenStart > lastIdx) {
+        nodes.push({ type: 'text', text: rest.slice(lastIdx, tokenStart) })
+      }
+
+      const isDirectory = trimmedPath.endsWith('/')
+      nodes.push({
+        type: 'fileMentionChip',
+        attrs: {
+          path: trimmedPath,
+          name: basenameOfPath(trimmedPath),
+          isDirectory
+        }
+      })
+
+      if (trailingPunct) {
+        nodes.push({ type: 'text', text: trailingPunct })
+      }
+      lastIdx = match.index + match[0].length
+    }
+
+    if (lastIdx < rest.length) {
+      nodes.push({ type: 'text', text: rest.slice(lastIdx) })
+    }
+
+    // Merge consecutive text nodes cleanly
+    const merged: ComposerInlineNode[] = []
+    for (const node of nodes) {
+      const prev = merged[merged.length - 1]
+      if (node.type === 'text' && prev?.type === 'text') {
+        prev.text += node.text
+      } else {
+        merged.push(node)
+      }
+    }
+
+    return merged.length > 0
+      ? { type: 'paragraph' as const, content: merged }
+      : { type: 'paragraph' as const }
+  })
+
+  return { type: 'doc', content: paragraphs }
+}
+
+/**
+ * Extracts all currently present inline `fileMentionChip` nodes from a ProseMirror document
+ * so `handleSubmit` attaches exactly the active file references (zero stale orphans).
+ */
+export function extractFileMentionsFromDoc(
+  doc: ProseMirrorNode
+): Array<{ path: string; name: string }> {
+  const seen = new Set<string>()
+  const result: Array<{ path: string; name: string }> = []
+  doc.descendants((node) => {
+    if (node.type.name === 'fileMentionChip') {
+      const path = String(node.attrs.path ?? '').trim()
+      if (path && !seen.has(path)) {
+        seen.add(path)
+        result.push({
+          path,
+          name: String(node.attrs.name ?? '') || basenameOfPath(path)
+        })
+      }
+    }
+  })
+  return result
+}
+
+// ---------------------------------------------------------------------------
+// React NodeViews (Semantic Icon at rest -> Close X Icon on hover, zero width jump)
+// ---------------------------------------------------------------------------
+
+function SlashCommandChipView({
+  node,
+  getPos,
+  deleteNode,
+  editor,
+  selected
+}: NodeViewProps): React.JSX.Element {
+  const name = String(node.attrs.name ?? '')
+  const category = (node.attrs.category as SlashCommandCategory | undefined) ?? 'agent'
+  const isTeam = name.toLowerCase() === 'team'
+
+  const chipStyle = isTeam
+    ? 'bg-violet-500/12 text-violet-700 hover:bg-violet-500/18 dark:bg-violet-500/20 dark:text-violet-300 dark:hover:bg-violet-500/28'
+    : category === 'skill'
+      ? 'bg-sky-500/12 text-sky-700 hover:bg-sky-500/18 dark:bg-sky-500/20 dark:text-sky-300 dark:hover:bg-sky-500/28'
+      : 'bg-[var(--surface-pill)] text-[var(--text-primary)] hover:bg-[var(--surface-active)]'
+
+  const handleRemove = (e: React.MouseEvent): void => {
+    e.preventDefault()
+    e.stopPropagation()
+    const pos = typeof getPos === 'function' ? getPos() : undefined
+    if (typeof pos === 'number') {
+      const afterPos = pos + node.nodeSize
+      const nextChar = editor.state.doc.textBetween(
+        afterPos,
+        Math.min(afterPos + 1, editor.state.doc.content.size)
+      )
+      const deleteTo = nextChar === ' ' ? afterPos + 1 : afterPos
+      editor.chain().focus().deleteRange({ from: pos, to: deleteTo }).run()
+      return
+    }
+    deleteNode()
+    editor.commands.focus()
+  }
+
+  return (
+    <NodeViewWrapper as="span" className="inline-flex align-baseline">
+      <span
+        contentEditable={false}
+        data-composer-chip="slash"
+        data-command={name}
+        title={isTeam ? '/team 跨 CLI 智能协同（悬停点击 × 移除）' : `/${name} 指令（悬停点击 × 移除）`}
+        className={cn(
+          'group/chip relative mx-[1px] inline-flex h-[22px] -translate-y-[0.5px] items-center gap-1 rounded-md px-1.5 align-middle font-mono text-[12.5px] font-medium leading-none select-none transition-colors duration-120',
+          chipStyle,
+          selected && 'ring-2 ring-[var(--focus-ring)]'
+        )}
+      >
+        <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center">
+          <span className="inline-flex items-center justify-center transition-opacity duration-100 group-hover/chip:opacity-0">
+            {isTeam ? (
+              <Users className="size-3.5" strokeWidth={2.1} />
+            ) : category === 'skill' ? (
+              <Sparkles className="size-3.5" strokeWidth={2} />
+            ) : category === 'workbench' ? (
+              <Command className="size-3.5" strokeWidth={2} />
+            ) : (
+              <Terminal className="size-3.5" strokeWidth={2} />
+            )}
+          </span>
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label={`移除 /${name}`}
+            onMouseDown={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+            }}
+            onClick={handleRemove}
+            className="absolute -inset-0.5 flex cursor-pointer items-center justify-center rounded-sm opacity-0 transition-opacity duration-100 group-hover/chip:opacity-100 hover:bg-black/10 dark:hover:bg-white/15"
+          >
+            <X className="size-3" strokeWidth={2.4} />
+          </button>
+        </span>
+        <span>/{name}</span>
+      </span>
+    </NodeViewWrapper>
+  )
+}
+
+function FileMentionChipView({
+  node,
+  getPos,
+  deleteNode,
+  editor,
+  selected
+}: NodeViewProps): React.JSX.Element {
+  const path = String(node.attrs.path ?? '')
+  const displayName = String(node.attrs.name ?? '') || basenameOfPath(path)
+  const isDirectory = Boolean(node.attrs.isDirectory)
+
+  const handleRemove = (e: React.MouseEvent): void => {
+    e.preventDefault()
+    e.stopPropagation()
+    const pos = typeof getPos === 'function' ? getPos() : undefined
+    if (typeof pos === 'number') {
+      const afterPos = pos + node.nodeSize
+      const nextChar = editor.state.doc.textBetween(
+        afterPos,
+        Math.min(afterPos + 1, editor.state.doc.content.size)
+      )
+      const deleteTo = nextChar === ' ' ? afterPos + 1 : afterPos
+      editor.chain().focus().deleteRange({ from: pos, to: deleteTo }).run()
+      return
+    }
+    deleteNode()
+    editor.commands.focus()
+  }
+
+  return (
+    <NodeViewWrapper as="span" className="inline-flex align-baseline">
+      <span
+        contentEditable={false}
+        data-composer-chip="file"
+        data-file-path={path}
+        title={`${path}（悬停点击 × 移除引用）`}
+        className={cn(
+          'group/chip relative mx-[1px] inline-flex h-[22px] max-w-[240px] -translate-y-[0.5px] items-center gap-1 rounded-md bg-[var(--surface-pill)] px-1.5 align-middle text-[12.5px] font-medium leading-none text-[var(--text-primary)] select-none transition-colors duration-120 hover:bg-[var(--surface-active)]',
+          selected && 'ring-2 ring-[var(--focus-ring)]'
+        )}
+      >
+        <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center">
+          <span className="inline-flex items-center justify-center transition-opacity duration-100 group-hover/chip:opacity-0">
+            {isDirectory ? (
+              <FolderIcon name={displayName} className="size-3.5" />
+            ) : (
+              <FileTypeIcon name={displayName} className="size-3.5" />
+            )}
+          </span>
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label={`移除文件引用 ${displayName}`}
+            onMouseDown={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+            }}
+            onClick={handleRemove}
+            className="absolute -inset-0.5 flex cursor-pointer items-center justify-center rounded-sm text-[var(--text-secondary)] opacity-0 transition-opacity duration-100 group-hover/chip:opacity-100 hover:bg-black/10 hover:text-[var(--text-primary)] dark:hover:bg-white/15"
+          >
+            <X className="size-3" strokeWidth={2.4} />
+          </button>
+        </span>
+        <span className="truncate">{displayName}</span>
+      </span>
+    </NodeViewWrapper>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// TipTap Atomic Inline Node Extensions
+// ---------------------------------------------------------------------------
+
+export const SlashCommandChip = Node.create({
+  name: 'slashCommandChip',
+  group: 'inline',
+  inline: true,
+  atom: true,
+  selectable: true,
+
+  addAttributes() {
+    return {
+      name: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-command') ?? '',
+        renderHTML: (attrs) => ({ 'data-command': attrs.name })
+      },
+      category: {
+        default: 'agent',
+        parseHTML: (el) => el.getAttribute('data-category') ?? 'agent',
+        renderHTML: (attrs) => ({ 'data-category': attrs.category })
+      }
+    }
+  },
+
+  parseHTML() {
+    return [{ tag: 'span[data-composer-chip="slash"]' }]
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ['span', mergeAttributes({ 'data-composer-chip': 'slash' }, HTMLAttributes)]
+  },
+
+  renderText({ node }) {
+    return `/${String(node.attrs.name ?? '')}`
+  },
+
+  addNodeView() {
+    return ReactNodeViewRenderer(SlashCommandChipView)
+  }
+})
+
+export const FileMentionChip = Node.create({
+  name: 'fileMentionChip',
+  group: 'inline',
+  inline: true,
+  atom: true,
+  selectable: true,
+
+  addAttributes() {
+    return {
+      path: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-file-path') ?? '',
+        renderHTML: (attrs) => ({ 'data-file-path': attrs.path })
+      },
+      name: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-file-name') ?? '',
+        renderHTML: (attrs) => ({ 'data-file-name': attrs.name })
+      },
+      isDirectory: {
+        default: false,
+        parseHTML: (el) => el.getAttribute('data-is-dir') === 'true',
+        renderHTML: (attrs) => ({ 'data-is-dir': attrs.isDirectory ? 'true' : 'false' })
+      }
+    }
+  },
+
+  parseHTML() {
+    return [{ tag: 'span[data-composer-chip="file"]' }]
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ['span', mergeAttributes({ 'data-composer-chip': 'file' }, HTMLAttributes)]
+  },
+
+  renderText({ node }) {
+    return `@${String(node.attrs.path ?? '')}`
+  },
+
+  addNodeView() {
+    return ReactNodeViewRenderer(FileMentionChipView)
+  }
+})

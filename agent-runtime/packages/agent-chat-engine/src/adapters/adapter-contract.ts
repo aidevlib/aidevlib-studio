@@ -1,0 +1,238 @@
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import type {
+  ApprovalMeta,
+  ChatAttachment,
+  EffortLevel,
+  ModelOption,
+  ProviderId,
+  ProviderProbeInfo,
+  SlashCommandItem,
+  ToolCallMeta,
+  TurnUsage
+} from '../types.js'
+
+const execFileAsync = promisify(execFile)
+
+export interface ProviderMetadata {
+  id: ProviderId
+  name: string
+  command: string
+  altCommands?: readonly string[]
+  installHint: string
+  supportsImages: boolean
+}
+
+export const PROVIDER_METADATA: Readonly<Record<ProviderId, ProviderMetadata>> = {
+  antigravity: {
+    id: 'antigravity',
+    name: 'Antigravity',
+    command: 'agy',
+    installHint: '安装 Antigravity CLI（agy）并完成本机登录',
+    supportsImages: true
+  },
+  claude: {
+    id: 'claude',
+    name: 'Claude Code',
+    command: 'claude',
+    installHint: 'npm i -g @anthropic-ai/claude-code && claude login',
+    supportsImages: true
+  },
+  codex: {
+    id: 'codex',
+    name: 'Codex',
+    command: 'codex',
+    installHint: 'npm i -g @openai/codex && codex login',
+    supportsImages: true
+  },
+  cursor: {
+    id: 'cursor',
+    name: 'Cursor',
+    command: 'cursor-agent',
+    altCommands: ['agent'],
+    installHint: '安装 Cursor Agent CLI（cursor-agent）并登录',
+    supportsImages: true
+  },
+  opencode: {
+    id: 'opencode',
+    name: 'OpenCode',
+    command: 'opencode',
+    installHint: 'brew install opencode 或 npm i -g opencode-ai',
+    supportsImages: true
+  },
+  kimi: {
+    id: 'kimi',
+    name: 'Kimi',
+    command: 'kimi',
+    installHint: '安装 Kimi CLI（kimi）并完成登录',
+    supportsImages: false
+  }
+}
+
+export interface AdapterTurnCallbacks {
+  onSessionId?: (nativeSessionId: string) => void
+  onTextDelta: (delta: string) => void
+  onThinkingDelta: (delta: string) => void
+  onToolCall: (toolCall: ToolCallMeta & { status: 'running' | 'completed' | 'error' }) => void
+  onApprovalRequest: (
+    approval: ApprovalMeta,
+    reply: (optionId: string) => void
+  ) => void
+  onUsage?: (usage: TurnUsage) => void
+}
+
+export interface AdapterRunTurnRequest {
+  threadId: string
+  cwd: string
+  text: string
+  attachments: ChatAttachment[]
+  modelId: string | null
+  effort: EffortLevel | null
+  nativeSessionId: string | null
+  signal: AbortSignal
+  callbacks: AdapterTurnCallbacks
+}
+
+export interface StructuredAgentAdapter {
+  readonly providerId: ProviderId
+  probe(): Promise<ProviderProbeInfo>
+  listModels(cwd?: string): Promise<ModelOption[]>
+  listCommands?(cwd?: string): Promise<SlashCommandItem[]>
+  runTurn(request: AdapterRunTurnRequest): Promise<{
+    nativeSessionId: string | null
+    usage: TurnUsage | null
+    stopped: boolean
+  }>
+  disposeThread?(threadId: string): Promise<void>
+  disposeAll(): Promise<void>
+}
+
+export function buildAugmentedPath(baseEnv: NodeJS.ProcessEnv = process.env): string {
+  const home = homedir()
+  const sep = process.platform === 'win32' ? ';' : ':'
+  const extraDirs =
+    process.platform === 'win32'
+      ? [
+          join(home, '.local', 'bin'),
+          join(home, 'AppData', 'Local', 'Programs', 'agy'),
+          join(home, 'AppData', 'Roaming', 'npm'),
+          join(home, 'AppData', 'Local', 'pnpm'),
+          join(home, 'AppData', 'Local', 'Volta', 'bin'),
+          join(home, '.bun', 'bin'),
+          join(home, '.cargo', 'bin'),
+          'C:\\Program Files\\nodejs'
+        ]
+      : [
+          '/opt/homebrew/opt/node@24/bin',
+          '/opt/homebrew/bin',
+          '/usr/local/bin',
+          join(home, '.local', 'bin'),
+          join(home, '.npm-global', 'bin'),
+          join(home, '.volta', 'bin'),
+          join(home, '.bun', 'bin'),
+          join(home, '.cargo', 'bin')
+        ]
+  const current = baseEnv.PATH ?? ''
+  const seen = new Set(current.split(sep).filter(Boolean))
+  const prefix = extraDirs.filter((dir) => !seen.has(dir) && existsSync(dir))
+  return [...prefix, current].filter(Boolean).join(sep)
+}
+
+/**
+ * On Windows, Node.js (post CVE-2024-27980) rejects direct execFile/spawn of `.cmd`/`.bat` shims
+ * with EINVAL unless `shell: true` is enabled.
+ */
+export function needsWindowsCmdShell(
+  executablePath: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  return platform === 'win32' && /\.(cmd|bat)$/i.test(executablePath)
+}
+
+/**
+ * On Windows `where <cmd>` often outputs an extensionless Unix shim (e.g. `...\npm\codex`)
+ * BEFORE the actual `...\npm\codex.cmd`. Prefer runnable `.exe` > `.cmd` > `.bat` > other files.
+ */
+export function pickPreferredExecutable(
+  candidates: readonly string[],
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  if (candidates.length === 0) return null
+  if (platform !== 'win32') return candidates[0] ?? null
+  const rank = (filePath: string): number => {
+    const lower = filePath.toLowerCase()
+    if (lower.endsWith('.exe')) return 0
+    if (lower.endsWith('.cmd')) return 1
+    if (lower.endsWith('.bat')) return 2
+    if (lower.endsWith('.com')) return 3
+    return 4
+  }
+  const sorted = [...candidates].sort((a, b) => rank(a) - rank(b))
+  return sorted[0] ?? null
+}
+
+export async function resolveExecutablePath(commands: readonly string[]): Promise<string | null> {
+  const env = { ...process.env, PATH: buildAugmentedPath() }
+  const locator = process.platform === 'win32' ? 'where' : 'which'
+
+  for (const cmd of commands) {
+    try {
+      const { stdout } = await execFileAsync(locator, [cmd], {
+        env,
+        timeout: 3000,
+        windowsHide: true
+      })
+      const matches = stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && existsSync(s))
+      const preferred = pickPreferredExecutable(matches)
+      if (preferred) {
+        return preferred
+      }
+    } catch {
+      // Try next command alias
+    }
+  }
+  return null
+}
+
+export async function probeCliVersion(executablePath: string): Promise<string | null> {
+  const env = { ...process.env, PATH: buildAugmentedPath() }
+  try {
+    const { stdout, stderr } = await execFileAsync(executablePath, ['--version'], {
+      env,
+      timeout: 4000,
+      windowsHide: true,
+      shell: needsWindowsCmdShell(executablePath)
+    })
+    const line = (stdout || stderr)
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find(Boolean)
+    return line ? line.slice(0, 80) : null
+  } catch {
+    return null
+  }
+}
+
+export async function probeProviderBinary(providerId: ProviderId): Promise<ProviderProbeInfo> {
+  const meta = PROVIDER_METADATA[providerId]
+  const candidates = [meta.command, ...(meta.altCommands ?? [])]
+  const executablePath = await resolveExecutablePath(candidates)
+  const version = executablePath ? await probeCliVersion(executablePath) : null
+  return {
+    id: meta.id,
+    name: meta.name,
+    command: meta.command,
+    installed: executablePath !== null,
+    executablePath,
+    version,
+    installHint: meta.installHint,
+    supportsImages: meta.supportsImages,
+    probedAt: Date.now()
+  }
+}

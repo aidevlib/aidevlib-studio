@@ -1,0 +1,1 @@
+declare const __AIDEVLIB_ENABLE_PROTOTYPE_EXTENSION__: boolean

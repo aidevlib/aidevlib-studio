@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <linearGradient id="kf-bg" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#26262B" />
+      <stop offset="100%" stop-color="#141417" />
+    </linearGradient>
+    <linearGradient id="kf-rim" x1="512" y1="100" x2="512" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22" />
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.02" />
+    </linearGradient>
+    <linearGradient id="kf-orb" x1="650" y1="265" x2="765" y2="395" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C4B5FD" />
+      <stop offset="100%" stop-color="#8B5CF6" />
+    </linearGradient>
+    <filter id="kf-shadow" x="40" y="60" width="944" height="944" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#000000" flood-opacity="0.34" />
+    </filter>
+  </defs>
+
+  <!-- Apple macOS HIG 824x824 squircle centered on 1024x1024 transparent canvas -->
+  <g filter="url(#kf-shadow)">
+    <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#kf-bg)" />
+    <rect x="104" y="104" width="816" height="816" rx="182" stroke="url(#kf-rim)" stroke-width="8" />
+  </g>
+
+  <!-- Kanban Flow mark optically centered inside the squircle -->
+  <!-- Left lane -->
+  <rect x="256" y="280" width="128" height="464" rx="58" fill="#F4F4F5" />
+  <!-- Middle lane (active split cards) -->
+  <rect x="448" y="280" width="128" height="258" rx="58" fill="#F4F4F5" fill-opacity="0.90" />
+  <rect x="448" y="586" width="128" height="158" rx="58" fill="#F4F4F5" fill-opacity="0.34" />
+  <!-- Right lane (violet AI orb + delivery column) -->
+  <circle cx="704" cy="344" r="64" fill="url(#kf-orb)" />
+  <rect x="640" y="468" width="128" height="276" rx="58" fill="#F4F4F5" />
+</svg>

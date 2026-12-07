@@ -1,0 +1,888 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { tmpdir } from 'node:os'
+import type {
+  ApprovalMeta,
+  ApprovalOption,
+  EffortLevel,
+  EffortOption,
+  ModelOption,
+  ProviderId,
+  ProviderProbeInfo,
+  SlashCommandItem,
+  ToolCallMeta,
+  TurnUsage
+} from '../../types.js'
+import { discoverLocalSlashCommands } from '../../discovery/slash-command-scanner.js'
+import {
+  buildAugmentedPath,
+  needsWindowsCmdShell,
+  probeProviderBinary,
+  type AdapterRunTurnRequest,
+  type StructuredAgentAdapter
+} from '../adapter-contract.js'
+import { AcpJsonRpcPeer } from './acp-json-rpc-peer.js'
+
+const EFFORT_ORDER: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh']
+const EFFORT_LABELS: Readonly<Record<EffortLevel, string>> = {
+  low: 'Low',
+  medium: 'Med',
+  high: 'High',
+  xhigh: 'XHigh'
+}
+
+interface AcpProviderLaunchConfig {
+  providerId: Exclude<ProviderId, 'claude' | 'codex'>
+  args: readonly string[]
+  fallbackModels: readonly ModelOption[]
+}
+
+const ACP_LAUNCH_CONFIGS: Readonly<Record<AcpProviderLaunchConfig['providerId'], AcpProviderLaunchConfig>> = {
+  antigravity: {
+    providerId: 'antigravity',
+    args: ['acp'],
+    fallbackModels: [
+      {
+        id: 'gemini-4-neon',
+        label: 'Gemini 4 Neon',
+        provider: 'antigravity',
+        efforts: EFFORT_ORDER.map((v) => ({ value: v, label: EFFORT_LABELS[v] })),
+        defaultEffort: 'high'
+      },
+      {
+        id: 'gemini-4-carbon',
+        label: 'Gemini 4 Carbon',
+        provider: 'antigravity',
+        efforts: [
+          { value: 'low', label: 'Low' },
+          { value: 'medium', label: 'Med' },
+          { value: 'high', label: 'High' }
+        ],
+        defaultEffort: 'high'
+      },
+      {
+        id: 'claude-opus-5-5',
+        label: 'Claude Opus 5.5',
+        provider: 'antigravity',
+        efforts: EFFORT_ORDER.map((v) => ({ value: v, label: EFFORT_LABELS[v] })),
+        defaultEffort: 'high'
+      },
+      {
+        id: 'claude-sonnet-5-5',
+        label: 'Claude Sonnet 5.5',
+        provider: 'antigravity',
+        efforts: EFFORT_ORDER.map((v) => ({ value: v, label: EFFORT_LABELS[v] })),
+        defaultEffort: 'high'
+      }
+    ]
+  },
+  cursor: {
+    providerId: 'cursor',
+    args: ['acp'],
+    fallbackModels: [
+      { id: 'auto', label: 'Auto', provider: 'cursor', efforts: [] },
+      { id: 'claude-4.5-sonnet', label: 'Claude 4.5 Sonnet', provider: 'cursor', efforts: [] },
+      { id: 'gpt-5', label: 'GPT-5', provider: 'cursor', efforts: [] }
+    ]
+  },
+  opencode: {
+    providerId: 'opencode',
+    args: ['acp'],
+    fallbackModels: [
+      { id: 'default', label: 'OpenCode Default', provider: 'opencode', efforts: [] }
+    ]
+  },
+  kimi: {
+    providerId: 'kimi',
+    args: ['acp'],
+    fallbackModels: [
+      { id: 'kimi-k2', label: 'Kimi K2', provider: 'kimi', efforts: [] }
+    ]
+  }
+}
+
+interface RawConfigOption {
+  id?: string
+  category?: string
+  currentValue?: string
+  options?: Array<{ value?: string; name?: string }>
+}
+
+interface RawAvailableModel {
+  modelId?: string
+  name?: string
+}
+
+interface ActiveAcpSession {
+  child: ChildProcessWithoutNullStreams
+  peer: AcpJsonRpcPeer
+  sessionId: string
+  cwd: string
+  hasModelConfigOption: boolean
+  hasThoughtLevelOption: boolean
+  activeTurnCallbacks: AdapterRunTurnRequest['callbacks'] | null
+  activeUsage: TurnUsage | null
+  lastAppliedModel: string | null
+  lastAppliedEffort: EffortLevel | null
+  toolTitles: Map<string, ToolCallMeta>
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null
+}
+
+function normalizeEffortValue(raw: string): EffortLevel | null {
+  const lower = raw.trim().toLowerCase()
+  if (lower === 'low') return 'low'
+  if (lower === 'med' || lower === 'medium') return 'medium'
+  if (lower === 'high') return 'high'
+  if (lower === 'xhigh' || lower === 'extra' || lower === 'extra_high' || lower === 'max') return 'xhigh'
+  return null
+}
+
+function parseLevelSuffixedModelId(modelId: string): { family: string; effort: EffortLevel } | null {
+  const match = /^(.*?)[:-](low|medium|high|xhigh)$/i.exec(modelId)
+  if (!match || !match[1] || !match[2]) {
+    return null
+  }
+  const effort = normalizeEffortValue(match[2])
+  return effort ? { family: match[1], effort } : null
+}
+
+function parseModelsFromSessionResult(
+  providerId: ProviderId,
+  result: Record<string, unknown>
+): {
+  models: ModelOption[]
+  hasModelConfigOption: boolean
+  hasThoughtLevelOption: boolean
+} {
+  const configOptions = Array.isArray(result.configOptions)
+    ? (result.configOptions as RawConfigOption[])
+    : []
+  const modelConfig = configOptions.find(
+    (opt) => opt.id === 'model' || opt.category === 'model'
+  )
+  const thoughtConfig = configOptions.find(
+    (opt) => opt.id === 'thought_level' || opt.category === 'thought_level' || opt.id === 'reasoning_effort'
+  )
+
+  const rawModelsObj = asRecord(result.models)
+  const availableModels = Array.isArray(rawModelsObj?.availableModels)
+    ? (rawModelsObj.availableModels as RawAvailableModel[])
+    : []
+
+  // Build wireModelByEffort map from availableModels (e.g. gemini-4-neon-high -> family gemini-4-neon, effort high)
+  const familyWireMap = new Map<string, Partial<Record<EffortLevel, string>>>()
+  const familyNameMap = new Map<string, string>()
+
+  for (const entry of availableModels) {
+    if (!entry.modelId) continue
+    const parsed = parseLevelSuffixedModelId(entry.modelId)
+    if (parsed) {
+      const map = familyWireMap.get(parsed.family) ?? {}
+      map[parsed.effort] = entry.modelId
+      familyWireMap.set(parsed.family, map)
+      if (!familyNameMap.has(parsed.family) && entry.name) {
+        familyNameMap.set(parsed.family, entry.name.replace(/\s*\([^()]+\)$/, '').trim())
+      }
+    } else if (entry.name) {
+      familyNameMap.set(entry.modelId, entry.name)
+    }
+  }
+
+  const globalEfforts: EffortOption[] = []
+  if (thoughtConfig?.options) {
+    const seen = new Set<EffortLevel>()
+    for (const opt of thoughtConfig.options) {
+      if (!opt.value) continue
+      const level = normalizeEffortValue(opt.value)
+      if (level && !seen.has(level)) {
+        seen.add(level)
+        globalEfforts.push({ value: level, label: EFFORT_LABELS[level] })
+      }
+    }
+  }
+
+  const models: ModelOption[] = []
+
+  if (modelConfig?.options && modelConfig.options.length > 0) {
+    for (const opt of modelConfig.options) {
+      if (!opt.value) continue
+      const wireMap = familyWireMap.get(opt.value)
+      const efforts: EffortOption[] = wireMap
+        ? EFFORT_ORDER.filter((lvl) => wireMap[lvl]).map((lvl) => ({
+            value: lvl,
+            label: EFFORT_LABELS[lvl]
+          }))
+        : globalEfforts
+      models.push({
+        id: opt.value,
+        label: opt.name?.trim() || familyNameMap.get(opt.value) || opt.value,
+        provider: providerId,
+        efforts,
+        defaultEffort:
+          (thoughtConfig?.currentValue && normalizeEffortValue(thoughtConfig.currentValue)) ||
+          efforts.find((e) => e.value === 'high')?.value ||
+          efforts[0]?.value,
+        ...(wireMap ? { wireModelByEffort: wireMap } : {})
+      })
+    }
+  } else if (availableModels.length > 0) {
+    const seenFamilies = new Set<string>()
+    for (const entry of availableModels) {
+      if (!entry.modelId) continue
+      const parsed = parseLevelSuffixedModelId(entry.modelId)
+      const familyId = parsed ? parsed.family : entry.modelId
+      if (seenFamilies.has(familyId)) continue
+      seenFamilies.add(familyId)
+      const wireMap = familyWireMap.get(familyId)
+      const efforts: EffortOption[] = wireMap
+        ? EFFORT_ORDER.filter((lvl) => wireMap[lvl]).map((lvl) => ({
+            value: lvl,
+            label: EFFORT_LABELS[lvl]
+          }))
+        : []
+      models.push({
+        id: familyId,
+        label: familyNameMap.get(familyId) || entry.name || familyId,
+        provider: providerId,
+        efforts,
+        defaultEffort: efforts.find((e) => e.value === 'high')?.value || efforts[0]?.value,
+        ...(wireMap ? { wireModelByEffort: wireMap } : {})
+      })
+    }
+  }
+
+  return {
+    models,
+    hasModelConfigOption: Boolean(modelConfig),
+    hasThoughtLevelOption: Boolean(thoughtConfig)
+  }
+}
+
+function classifyToolKind(title: string, rawKind?: unknown): ToolCallMeta['kind'] {
+  if (typeof rawKind === 'string') {
+    const k = rawKind.toLowerCase()
+    if (k === 'read' || k === 'search' || k === 'edit' || k === 'execute') {
+      return k
+    }
+  }
+  const lower = title.toLowerCase()
+  if (/read|view|open|cat|list|stat/.test(lower)) return 'read'
+  if (/search|grep|find|glob/.test(lower)) return 'search'
+  if (/edit|write|patch|replace|create|delete/.test(lower)) return 'edit'
+  if (/run|exec|bash|shell|command|terminal/.test(lower)) return 'execute'
+  return 'other'
+}
+
+function extractCommandFields(rawInput: unknown): {
+  command?: string
+  cwd?: string
+  filePath?: string
+  inputSummary?: string
+} {
+  const input = asRecord(rawInput)
+  if (!input) {
+    return typeof rawInput === 'string' ? { inputSummary: rawInput.slice(0, 240) } : {}
+  }
+  const command =
+    (typeof input.command === 'string' && input.command) ||
+    (typeof input.CommandLine === 'string' && input.CommandLine) ||
+    (typeof input.command_line === 'string' && input.command_line) ||
+    (typeof input.commandLine === 'string' && input.commandLine) ||
+    undefined
+  const cwd =
+    (typeof input.cwd === 'string' && input.cwd) ||
+    (typeof input.Cwd === 'string' && input.Cwd) ||
+    (typeof input.WorkingDirectory === 'string' && input.WorkingDirectory) ||
+    (typeof input.working_dir === 'string' && input.working_dir) ||
+    undefined
+  const filePath =
+    (typeof input.path === 'string' && input.path) ||
+    (typeof input.file_path === 'string' && input.file_path) ||
+    (typeof input.TargetFile === 'string' && input.TargetFile) ||
+    (typeof input.AbsolutePath === 'string' && input.AbsolutePath) ||
+    undefined
+  const inputSummary = command || filePath || JSON.stringify(input).slice(0, 240)
+  return { command, cwd, filePath, inputSummary }
+}
+
+function extractToolOutput(rawOutput: unknown, content: unknown): string | undefined {
+  if (typeof rawOutput === 'string' && rawOutput.trim().length > 0) {
+    return rawOutput.slice(0, 12_000)
+  }
+  const outRec = asRecord(rawOutput)
+  if (outRec) {
+    const stdout = typeof outRec.stdout === 'string' ? outRec.stdout : ''
+    const stderr = typeof outRec.stderr === 'string' ? outRec.stderr : ''
+    const combined = [stdout, stderr].filter(Boolean).join('\n').trim()
+    if (combined) return combined.slice(0, 12_000)
+  }
+  if (Array.isArray(content)) {
+    const parts: string[] = []
+    for (const block of content) {
+      const b = asRecord(block)
+      const inner = asRecord(b?.content)
+      if (typeof inner?.text === 'string') {
+        parts.push(inner.text)
+      } else if (typeof b?.text === 'string') {
+        parts.push(b.text)
+      }
+    }
+    if (parts.length > 0) {
+      return parts.join('\n').slice(0, 12_000)
+    }
+  }
+  return undefined
+}
+
+export class AcpAgentAdapter implements StructuredAgentAdapter {
+  readonly providerId: AcpProviderLaunchConfig['providerId']
+  private readonly config: AcpProviderLaunchConfig
+  private cachedProbe: ProviderProbeInfo | null = null
+  private cachedModels: ModelOption[] | null = null
+  private cachedLiveCommands: SlashCommandItem[] = []
+  private readonly sessions = new Map<string, ActiveAcpSession>()
+
+  constructor(providerId: AcpProviderLaunchConfig['providerId']) {
+    this.providerId = providerId
+    this.config = ACP_LAUNCH_CONFIGS[providerId]
+  }
+
+  async probe(): Promise<ProviderProbeInfo> {
+    this.cachedProbe = await probeProviderBinary(this.providerId)
+    return this.cachedProbe
+  }
+
+  async listModels(cwd?: string): Promise<ModelOption[]> {
+    if (this.cachedModels && this.cachedModels.length > 0) {
+      return this.cachedModels
+    }
+    const probe = this.cachedProbe ?? (await this.probe())
+    if (!probe.installed || !probe.executablePath) {
+      return [...this.config.fallbackModels]
+    }
+    try {
+      const captured: SlashCommandItem[] = []
+      const { child, peer, sessionResult } = await this.spawnAndHandshake(
+        probe.executablePath,
+        cwd || tmpdir(),
+        null,
+        (method, params) => {
+          const parsedCmds = this.parseAvailableCommandsNotification(method, params)
+          if (parsedCmds.length > 0) {
+            captured.splice(0, captured.length, ...parsedCmds)
+          }
+        }
+      )
+      // Give CLI a tiny 180ms grace beat to emit available_commands_update right after session/new
+      if (captured.length === 0) {
+        await new Promise((r) => setTimeout(r, 180))
+      }
+      if (captured.length > 0) {
+        this.cachedLiveCommands = captured
+      }
+      const parsed = parseModelsFromSessionResult(this.providerId, sessionResult)
+      peer.close()
+      child.kill('SIGTERM')
+      if (parsed.models.length > 0) {
+        this.cachedModels = parsed.models
+        return parsed.models
+      }
+    } catch {
+      // Fall back to static defaults when offline or locked keyring
+    }
+    return [...this.config.fallbackModels]
+  }
+
+  async listCommands(cwd?: string): Promise<SlashCommandItem[]> {
+    return discoverLocalSlashCommands(this.providerId, cwd, this.cachedLiveCommands)
+  }
+
+  async runTurn(request: AdapterRunTurnRequest): Promise<{
+    nativeSessionId: string | null
+    usage: TurnUsage | null
+    stopped: boolean
+  }> {
+    const probe = this.cachedProbe ?? (await this.probe())
+    if (!probe.installed || !probe.executablePath) {
+      throw new Error(`${probe.name} CLI (${probe.command}) 未安装。${probe.installHint}`)
+    }
+
+    const session = await this.ensureSession(
+      request.threadId,
+      probe.executablePath,
+      request.cwd,
+      request.nativeSessionId
+    )
+    request.callbacks.onSessionId?.(session.sessionId)
+
+    await this.applyModelAndEffort(session, request.modelId, request.effort)
+
+    session.activeTurnCallbacks = request.callbacks
+    session.activeUsage = null
+
+    let aborted = false
+    const onAbort = (): void => {
+      aborted = true
+      session.peer.notify('session/cancel', { sessionId: session.sessionId })
+    }
+    request.signal.addEventListener('abort', onAbort, { once: true })
+
+    try {
+      const promptBlocks: Array<Record<string, unknown>> = []
+      const fileHints: string[] = []
+      for (const attachment of request.attachments) {
+        if (attachment.kind === 'image' && attachment.base64) {
+          promptBlocks.push({
+            type: 'image',
+            mimeType: attachment.mimeType || 'image/png',
+            data: attachment.base64
+          })
+        } else if (attachment.kind === 'file' && attachment.path) {
+          fileHints.push(attachment.path)
+        }
+      }
+      const promptText =
+        fileHints.length > 0
+          ? `${request.text}\n\n[Referenced files: ${fileHints.join(', ')}]`
+          : request.text
+      promptBlocks.push({ type: 'text', text: promptText })
+
+      const response = (await session.peer.request(
+        'session/prompt',
+        {
+          sessionId: session.sessionId,
+          prompt: promptBlocks
+        },
+        null
+      )) as Record<string, unknown> | undefined
+
+      const stopReason = typeof response?.stopReason === 'string' ? response.stopReason : ''
+      const usageRec = asRecord(response?.usage)
+      if (usageRec) {
+        session.activeUsage = {
+          inputTokens: typeof usageRec.inputTokens === 'number' ? usageRec.inputTokens : undefined,
+          outputTokens: typeof usageRec.outputTokens === 'number' ? usageRec.outputTokens : undefined
+        }
+      }
+
+      return {
+        nativeSessionId: session.sessionId,
+        usage: session.activeUsage,
+        stopped: aborted || stopReason === 'cancelled'
+      }
+    } catch (error) {
+      if (aborted || request.signal.aborted) {
+        return {
+          nativeSessionId: session.sessionId,
+          usage: session.activeUsage,
+          stopped: true
+        }
+      }
+      throw error
+    } finally {
+      request.signal.removeEventListener('abort', onAbort)
+      session.activeTurnCallbacks = null
+    }
+  }
+
+  async disposeThread(threadId: string): Promise<void> {
+    const existing = this.sessions.get(threadId)
+    if (!existing) return
+    this.sessions.delete(threadId)
+    existing.peer.close()
+    try {
+      existing.child.kill('SIGTERM')
+    } catch {
+      // Ignore already exited process
+    }
+  }
+
+  async disposeAll(): Promise<void> {
+    const ids = [...this.sessions.keys()]
+    await Promise.all(ids.map((id) => this.disposeThread(id)))
+  }
+
+  private async ensureSession(
+    threadId: string,
+    executablePath: string,
+    cwd: string,
+    nativeSessionId: string | null
+  ): Promise<ActiveAcpSession> {
+    const existing = this.sessions.get(threadId)
+    if (existing && !existing.peer.closed && existing.cwd === cwd) {
+      return existing
+    }
+    if (existing) {
+      await this.disposeThread(threadId)
+    }
+
+    const { child, peer, sessionId, sessionResult } = await this.spawnAndHandshake(
+      executablePath,
+      cwd,
+      nativeSessionId,
+      (method, params) => this.handleNotification(threadId, method, params),
+      (method, params) => this.handleIncomingRequest(threadId, method, params)
+    )
+
+    const parsed = parseModelsFromSessionResult(this.providerId, sessionResult)
+    if (parsed.models.length > 0) {
+      this.cachedModels = parsed.models
+    }
+
+    const session: ActiveAcpSession = {
+      child,
+      peer,
+      sessionId,
+      cwd,
+      hasModelConfigOption: parsed.hasModelConfigOption,
+      hasThoughtLevelOption: parsed.hasThoughtLevelOption,
+      activeTurnCallbacks: null,
+      activeUsage: null,
+      lastAppliedModel: null,
+      lastAppliedEffort: null,
+      toolTitles: new Map()
+    }
+    this.sessions.set(threadId, session)
+
+    child.once('exit', () => {
+      if (this.sessions.get(threadId) === session) {
+        this.sessions.delete(threadId)
+      }
+    })
+
+    return session
+  }
+
+  private async spawnAndHandshake(
+    executablePath: string,
+    cwd: string,
+    resumeSessionId: string | null,
+    onNotification?: (method: string, params: unknown) => void,
+    onRequest?: (method: string, params: unknown) => Promise<unknown>
+  ): Promise<{
+    child: ChildProcessWithoutNullStreams
+    peer: AcpJsonRpcPeer
+    sessionId: string
+    sessionResult: Record<string, unknown>
+  }> {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: buildAugmentedPath(),
+      AGY_CLI_DISABLE_AUTO_UPDATE: '1'
+    }
+    const child = spawn(executablePath, [...this.config.args], {
+      cwd,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      shell: needsWindowsCmdShell(executablePath)
+    })
+
+    let stderrTail = ''
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk: string) => {
+      stderrTail = (stderrTail + chunk).slice(-2000)
+    })
+
+    const peer = new AcpJsonRpcPeer(child.stdout, child.stdin, {
+      onNotification,
+      onRequest
+    })
+
+    try {
+      const initResult = (await peer.request(
+        'initialize',
+        {
+          protocolVersion: 1,
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false
+          },
+          clientInfo: { name: 'aidevlib-studio', version: '0.1.0' }
+        },
+        20_000
+      )) as Record<string, unknown>
+
+      const caps = asRecord(initResult?.agentCapabilities)
+      const sessionCaps = asRecord(caps?.sessionCapabilities)
+      let sessionResult: Record<string, unknown> | null = null
+      let sessionId: string | null = null
+
+      if (resumeSessionId) {
+        if (caps?.loadSession === true || sessionCaps?.load != null) {
+          try {
+            sessionResult = (await peer.request(
+              'session/load',
+              { cwd, sessionId: resumeSessionId, mcpServers: [] },
+              20_000
+            )) as Record<string, unknown>
+            sessionId = resumeSessionId
+          } catch {
+            // Fall through to create new session if old session expired
+          }
+        } else if (sessionCaps?.resume != null) {
+          try {
+            sessionResult = (await peer.request(
+              'session/resume',
+              { cwd, sessionId: resumeSessionId, mcpServers: [] },
+              20_000
+            )) as Record<string, unknown>
+            sessionId = resumeSessionId
+          } catch {
+            // Fall through
+          }
+        }
+      }
+
+      if (!sessionResult || !sessionId) {
+        sessionResult = (await peer.request(
+          'session/new',
+          { cwd, mcpServers: [] },
+          20_000
+        )) as Record<string, unknown>
+        sessionId =
+          typeof sessionResult?.sessionId === 'string' ? sessionResult.sessionId : randomUUID()
+      }
+
+      return { child, peer, sessionId, sessionResult }
+    } catch (err) {
+      peer.close()
+      child.kill('SIGTERM')
+      const detail = stderrTail.trim() ? ` (${stderrTail.trim().slice(0, 300)})` : ''
+      throw new Error(
+        `${this.providerId} ACP 启动失败: ${err instanceof Error ? err.message : String(err)}${detail}`
+      )
+    }
+  }
+
+  private async applyModelAndEffort(
+    session: ActiveAcpSession,
+    modelId: string | null,
+    effort: EffortLevel | null
+  ): Promise<void> {
+    if (!modelId && !effort) return
+    if (session.lastAppliedModel === modelId && session.lastAppliedEffort === effort) {
+      return
+    }
+
+    const catalog = this.cachedModels ?? this.config.fallbackModels
+    const modelEntry = modelId ? catalog.find((m) => m.id === modelId) : undefined
+
+    if (session.hasModelConfigOption && modelId) {
+      try {
+        await session.peer.request(
+          'session/set_config_option',
+          { sessionId: session.sessionId, configId: 'model', value: modelId },
+          10_000
+        )
+      } catch {
+        // Fallback to legacy session/set_model below
+        const wireModelId =
+          (effort && modelEntry?.wireModelByEffort?.[effort]) || modelId
+        await session.peer
+          .request('session/set_model', { sessionId: session.sessionId, modelId: wireModelId }, 10_000)
+          .catch(() => {})
+      }
+      if (session.hasThoughtLevelOption && effort) {
+        await session.peer
+          .request(
+            'session/set_config_option',
+            { sessionId: session.sessionId, configId: 'thought_level', value: effort },
+            10_000
+          )
+          .catch(() => {})
+      }
+    } else if (modelId) {
+      const wireModelId = (effort && modelEntry?.wireModelByEffort?.[effort]) || modelId
+      await session.peer
+        .request('session/set_model', { sessionId: session.sessionId, modelId: wireModelId }, 10_000)
+        .catch(() => {})
+    }
+
+    session.lastAppliedModel = modelId
+    session.lastAppliedEffort = effort
+  }
+
+  private parseAvailableCommandsNotification(method: string, params: unknown): SlashCommandItem[] {
+    if (method !== 'session/update') return []
+    const rec = asRecord(params)
+    const update = asRecord(rec?.update)
+    if (update?.sessionUpdate !== 'available_commands_update') return []
+    const raw = Array.isArray(update.availableCommands) ? update.availableCommands : []
+    const items: SlashCommandItem[] = []
+    for (const entry of raw) {
+      const e = asRecord(entry)
+      const name = typeof e?.name === 'string' ? e.name.trim() : ''
+      if (!name) continue
+      const description = typeof e?.description === 'string' ? e.description.trim() : ''
+      const inputRec = asRecord(e?.input)
+      const inputHint = typeof inputRec?.hint === 'string' ? inputRec.hint.trim() : undefined
+      // Classify CLI built-ins vs skills cleanly
+      const isBuiltinCli = ['goal', 'compact', 'schedule', 'browser', 'plan', 'grill-me', 'teamwork', 'learn', 'boost', 'init', 'review', 'model', 'clear'].includes(name)
+      items.push({
+        name,
+        description,
+        category: isBuiltinCli ? 'agent' : 'skill',
+        source: 'acp',
+        ...(inputHint ? { inputHint } : {})
+      })
+    }
+    return items
+  }
+
+  private handleNotification(threadId: string, method: string, params: unknown): void {
+    if (method !== 'session/update') return
+    const acpCmds = this.parseAvailableCommandsNotification(method, params)
+    if (acpCmds.length > 0) {
+      this.cachedLiveCommands = acpCmds
+      return
+    }
+    const session = this.sessions.get(threadId)
+    const callbacks = session?.activeTurnCallbacks
+    if (!session || !callbacks) return
+
+    const rec = asRecord(params)
+    const update = asRecord(rec?.update)
+    if (!update) return
+    const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
+
+    if (kind === 'agent_message_chunk') {
+      const content = asRecord(update.content)
+      if (content?.type === 'text' && typeof content.text === 'string' && content.text.length > 0) {
+        callbacks.onTextDelta(content.text)
+      }
+      return
+    }
+
+    if (kind === 'agent_thought_chunk') {
+      const content = asRecord(update.content)
+      if (content?.type === 'text' && typeof content.text === 'string' && content.text.length > 0) {
+        callbacks.onThinkingDelta(content.text)
+      }
+      return
+    }
+
+    if (kind === 'tool_call' || kind === 'tool_call_update') {
+      const toolCallId =
+        typeof update.toolCallId === 'string' ? update.toolCallId : randomUUID()
+      const existing = session.toolTitles.get(toolCallId)
+      const title =
+        (typeof update.title === 'string' && update.title.trim()) ||
+        existing?.title ||
+        'Tool call'
+      const rawStatus = typeof update.status === 'string' ? update.status : 'in_progress'
+      const status: 'running' | 'completed' | 'error' =
+        rawStatus === 'completed'
+          ? 'completed'
+          : rawStatus === 'failed' || rawStatus === 'error'
+            ? 'error'
+            : 'running'
+
+      const fields = extractCommandFields(update.rawInput)
+      const output = extractToolOutput(update.rawOutput, update.content)
+      const meta: ToolCallMeta = {
+        toolCallId,
+        toolName: existing?.toolName || title,
+        title,
+        kind: existing?.kind || classifyToolKind(title, update.kind),
+        command: fields.command ?? existing?.command,
+        cwd: fields.cwd ?? existing?.cwd,
+        filePath: fields.filePath ?? existing?.filePath,
+        inputSummary: fields.inputSummary ?? existing?.inputSummary,
+        output: output ?? existing?.output
+      }
+      session.toolTitles.set(toolCallId, meta)
+      callbacks.onToolCall({ ...meta, status })
+      return
+    }
+
+    if (kind === 'usage_update') {
+      const usage: TurnUsage = {
+        inputTokens: typeof update.used === 'number' ? update.used : undefined
+      }
+      session.activeUsage = { ...session.activeUsage, ...usage }
+      callbacks.onUsage?.(session.activeUsage)
+    }
+  }
+
+  private handleIncomingRequest(
+    threadId: string,
+    method: string,
+    params: unknown
+  ): Promise<unknown> {
+    const session = this.sessions.get(threadId)
+    const callbacks = session?.activeTurnCallbacks
+    if (!session || !callbacks) {
+      return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+    }
+
+    if (method === 'session/request_permission') {
+      const rec = asRecord(params)
+      const toolCall = asRecord(rec?.toolCall)
+      const rawOptions = Array.isArray(rec?.options) ? rec.options : []
+      const fields = extractCommandFields(toolCall?.rawInput)
+      const title =
+        (typeof toolCall?.title === 'string' && toolCall.title.trim()) || '请求执行工具'
+
+      let warning: string | undefined
+      const options: ApprovalOption[] = []
+      for (const rawOpt of rawOptions) {
+        const o = asRecord(rawOpt)
+        if (!o || typeof o.optionId !== 'string') continue
+        const metaRec = asRecord(o._meta)
+        const secWarn = asRecord(metaRec?.['agy.security.warning'])
+        if (!warning && secWarn) {
+          warning =
+            (typeof secWarn.message === 'string' && secWarn.message) ||
+            (typeof secWarn.title === 'string' && secWarn.title) ||
+            undefined
+        }
+        const kindRaw = typeof o.kind === 'string' ? o.kind : ''
+        const kind: ApprovalOption['kind'] =
+          kindRaw === 'allow_always'
+            ? 'allow_always'
+            : kindRaw === 'reject_once' || kindRaw === 'reject_always'
+              ? 'deny'
+              : 'allow_once'
+        options.push({
+          id: o.optionId,
+          label: typeof o.name === 'string' ? o.name : o.optionId,
+          kind
+        })
+      }
+
+      if (options.length === 0) {
+        options.push(
+          { id: 'allow', label: '允许', kind: 'allow_once' },
+          { id: 'deny', label: '拒绝', kind: 'deny' }
+        )
+      }
+
+      const requestId = randomUUID()
+      const approval: ApprovalMeta = {
+        requestId,
+        toolName: typeof toolCall?.toolCallId === 'string' ? toolCall.toolCallId : undefined,
+        title,
+        command: fields.command,
+        cwd: fields.cwd,
+        warning,
+        options
+      }
+
+      return new Promise<unknown>((resolve) => {
+        callbacks.onApprovalRequest(approval, (chosenOptionId: string) => {
+          if (chosenOptionId === '__cancelled__') {
+            resolve({ outcome: { outcome: 'cancelled' } })
+            return
+          }
+          resolve({ outcome: { outcome: 'selected', optionId: chosenOptionId } })
+        })
+      })
+    }
+
+    return Promise.resolve(null)
+  }
+}
