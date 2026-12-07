@@ -1,8 +1,5 @@
 import { create } from 'zustand'
-import {
-  getPrototypeExtension,
-  hasPrototypeExtension
-} from '@/extensions/studio-extension-registry'
+import { getPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { useAccountStore } from './account-store'
 import type {
   AppSettings,
@@ -243,12 +240,14 @@ const DEFAULT_SETTINGS: AppSettings = {
 }
 
 export function applyDocumentTheme(theme: AppSettings['theme']): void {
+  if (typeof document === 'undefined') return
   const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true
   const isDark = theme === 'dark' || (theme === 'system' && prefersDark)
   document.documentElement.classList.toggle('dark', isDark)
 }
 
 export function applyDocumentFontSize(fontSize: AppSettings['fontSize']): void {
+  if (typeof document === 'undefined') return
   document.documentElement.style.setProperty(
     '--wb-prose-size',
     fontSize === 'comfortable' ? '16px' : '15px'
@@ -629,36 +628,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       )
     }
 
-    const allPrototypes = Object.values(prototypesByProject)
-      .flat()
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-    const latestChatThread = data.threads.find((t) => t.threadKind !== 'prototype') ?? null
-    const topRawThread = data.threads[0] ?? null
-
-    // If the most recent record is a Prototype design, launch straight into PrototypeStudio
-    // (never dump raw TSX inside the plain chat view). Underlying chat stays on latestChatThread
-    // so clicking "← 返回" lands cleanly on regular chat.
-    let initialStudioProto: PrototypeRecord | null = null
-    if (topRawThread?.threadKind === 'prototype') {
-      const projProtos = topRawThread.projectId ? (prototypesByProject[topRawThread.projectId] ?? []) : []
-      initialStudioProto =
-        projProtos.find((p) => p.threadId === topRawThread.id) ??
-        projProtos[0] ??
-        allPrototypes[0] ??
-        null
-    } else if (
-      allPrototypes[0] &&
-      (!latestChatThread || allPrototypes[0].updatedAt > latestChatThread.updatedAt)
-    ) {
-      initialStudioProto = allPrototypes[0]
-    }
-
-    const initialProjectId = initialStudioProto
-      ? initialStudioProto.projectId
-      : latestChatThread
-        ? latestChatThread.projectId
-        : (data.projects[0]?.id ?? null)
-    const initialExpandedProjectId = initialProjectId ?? data.projects[0]?.id ?? null
+    // Always land on a clean New Chat home stage on app startup — never auto-open the first
+    // conversation or hijack the screen into PrototypeStudio. Keep the first project ready
+    // as the active workspace scope so the user can start chatting or pick any item freely.
+    const initialProjectId = data.projects[0]?.id ?? null
+    const initialExpandedProjectId = initialProjectId
 
     const validThreadIds = new Set(data.threads.map((t) => t.id))
     const currentDrafts = get().composerDraftsByKey
@@ -689,54 +663,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       providers: data.providers,
       settings: data.settings,
       activeProjectId: initialProjectId,
-      activeThreadId: latestChatThread?.id ?? null,
-      prototypeStudioOpen: hasPrototypeExtension() && Boolean(initialStudioProto),
-      activePrototypeIdForStudio: hasPrototypeExtension() ? (initialStudioProto?.id ?? null) : null,
+      activeThreadId: null,
+      activeTurns: [],
+      prototypeStudioOpen: false,
+      activePrototypeIdForStudio: null,
       onboardingOpen: shouldShowOnboarding,
       turnCountByThread: {},
       composerDraftsByKey: prunedDrafts,
       expandedProjects: initialExpandedProjectId ? { [initialExpandedProjectId]: true } : {}
     })
 
-    // Load underlying chat transcript without closing PrototypeStudio if it launched open
-    if (latestChatThread) {
-      if (initialStudioProto) {
-        void window.workbenchApi.getThreadTranscript(latestChatThread.id).then((transcript) => {
-          if (!transcript || get().activeThreadId !== latestChatThread.id) return
-          const entries: Array<[string, TurnItemRecord]> = []
-          const shells: TurnShell[] = transcript.turns.map((turn) => {
-            const itemIds: string[] = []
-            for (const item of turn.items) {
-              itemIds.push(item.id)
-              entries.push([item.id, item])
-            }
-            const { items: _items, ...rest } = turn
-            return { ...rest, itemIds }
-          })
-          turnItemStore.setMany(entries)
-          set((s) =>
-            s.activeThreadId === latestChatThread.id
-              ? {
-                  activeTurns: shells,
-                  turnCountByThread: {
-                    ...s.turnCountByThread,
-                    [latestChatThread.id]: transcript.turns.length
-                  }
-                }
-              : s
-          )
-        })
-      } else {
-        void get().selectThread(latestChatThread.id)
-      }
-    }
     for (const proj of data.projects) {
       void get().refreshGitStatus(proj.id)
     }
     // Pre-fetch models for the active/default provider
     const initialProvider =
-      (initialStudioProto ? prefMap[initialStudioProto.projectId]?.provider : undefined) ??
-      latestChatThread?.provider ??
       (initialProjectId ? prefMap[initialProjectId]?.provider : undefined) ??
       data.providers.find((p) => p.installed)?.id ??
       data.settings.defaultProvider

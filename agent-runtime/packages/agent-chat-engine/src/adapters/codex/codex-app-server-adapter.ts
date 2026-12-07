@@ -10,6 +10,7 @@ import {
   buildAugmentedPath,
   needsWindowsCmdShell,
   probeProviderBinary,
+  resolveSafeSpawnCwd,
   type AdapterRunTurnRequest,
   type StructuredAgentAdapter
 } from '../adapter-contract.js'
@@ -84,20 +85,27 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
       throw new Error(`${probe.name} CLI (${probe.command}) 未安装。${probe.installHint}`)
     }
 
+    const safeCwd = resolveSafeSpawnCwd(request.cwd)
     const child = spawn(probe.executablePath, ['app-server'], {
-      cwd: request.cwd,
+      cwd: safeCwd,
       env: { ...process.env, PATH: buildAugmentedPath() },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       shell: needsWindowsCmdShell(probe.executablePath)
     })
     this.activeChildren.set(request.threadId, child)
+    child.stdin.on('error', () => {
+      // Ignore EPIPE on early exit
+    })
 
     let turnDoneResolve!: () => void
     let turnDoneReject!: (err: Error) => void
     const turnDone = new Promise<void>((res, rej) => {
       turnDoneResolve = res
       turnDoneReject = rej
+    })
+    child.on('error', (err) => {
+      turnDoneReject(err)
     })
 
     let resolvedThreadId = request.nativeSessionId

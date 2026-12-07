@@ -450,4 +450,69 @@ describe('useWorkbenchStore.createThreadInProject empty-chat deduplication', () 
     await useWorkbenchStore.getState().deleteThread(threadB.id)
     expect(useWorkbenchStore.getState().composerDraftsByKey[threadB.id]).toBeUndefined()
   })
+
+  it('lands on a clean new-chat home stage on bootstrap without auto-opening first thread or prototype studio', async () => {
+    const project = makeProject('proj_home', 'HomeProject')
+    const protoThread = makeThread({
+      id: 'thr_proto_first',
+      projectId: project.id,
+      title: 'CRM 原型设计',
+      threadKind: 'prototype',
+      updatedAt: 2_000_000_000_000
+    })
+    const chatThread = makeThread({
+      id: 'thr_chat_second',
+      projectId: project.id,
+      title: '普通历史对话',
+      threadKind: 'chat',
+      updatedAt: 1_900_000_000_000
+    })
+
+    const api = (globalThis as unknown as { window: { workbenchApi: Record<string, unknown> } })
+      .window.workbenchApi
+    api.bootstrap = vi.fn(async () => ({
+      platform: 'darwin',
+      dataDir: '/tmp/aidevlib-test',
+      projects: [project],
+      preferences: [],
+      threads: [protoThread, chatThread],
+      providers: [],
+      settings: {
+        theme: 'dark',
+        defaultProvider: 'antigravity',
+        defaultModelId: null,
+        defaultEffort: 'high',
+        sendKey: 'enter',
+        fontSize: 'default',
+        showHiddenFiles: false,
+        codeWordWrap: true
+      }
+    }))
+    api.listPrototypes = vi.fn(async () => [
+      {
+        id: 'proto_1',
+        projectId: project.id,
+        workItemId: null,
+        threadId: protoThread.id,
+        title: 'CRM 原型设计',
+        specJson: '{}',
+        activeRevId: null,
+        convertedCommit: null,
+        linkedFilesJson: '[]',
+        createdAt: 2_000_000_000_000,
+        updatedAt: 2_000_000_000_000
+      }
+    ])
+
+    await useWorkbenchStore.getState().bootstrap()
+
+    const state = useWorkbenchStore.getState()
+    expect(state.bootstrapped).toBe(true)
+    expect(state.activeProjectId).toBe(project.id)
+    expect(state.activeThreadId).toBeNull()
+    expect(state.activeTurns).toEqual([])
+    expect(state.prototypeStudioOpen).toBe(false)
+    expect(state.activePrototypeIdForStudio).toBeNull()
+    expect(getThreadTranscriptMock).not.toHaveBeenCalled()
+  })
 })

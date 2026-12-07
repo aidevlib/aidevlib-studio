@@ -18,6 +18,7 @@ import {
   buildAugmentedPath,
   needsWindowsCmdShell,
   probeProviderBinary,
+  resolveSafeSpawnCwd,
   type AdapterRunTurnRequest,
   type StructuredAgentAdapter
 } from '../adapter-contract.js'
@@ -568,23 +569,28 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     sessionId: string
     sessionResult: Record<string, unknown>
   }> {
+    const safeCwd = resolveSafeSpawnCwd(cwd)
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       PATH: buildAugmentedPath(),
       AGY_CLI_DISABLE_AUTO_UPDATE: '1'
     }
     const child = spawn(executablePath, [...this.config.args], {
-      cwd,
+      cwd: safeCwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       shell: needsWindowsCmdShell(executablePath)
     })
 
+    let spawnError: Error | null = null
     let stderrTail = ''
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', (chunk: string) => {
       stderrTail = (stderrTail + chunk).slice(-2000)
+    })
+    child.stdin.on('error', () => {
+      // Ignore EPIPE when child exits before stdin flush
     })
 
     const peer = new AcpJsonRpcPeer(child.stdout, child.stdin, {
@@ -592,7 +598,13 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       onRequest
     })
 
+    child.on('error', (err) => {
+      spawnError = err
+      peer.close()
+    })
+
     try {
+      if (spawnError) throw spawnError
       const initResult = (await peer.request(
         'initialize',
         {
@@ -616,7 +628,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
           try {
             sessionResult = (await peer.request(
               'session/load',
-              { cwd, sessionId: resumeSessionId, mcpServers: [] },
+              { cwd: safeCwd, sessionId: resumeSessionId, mcpServers: [] },
               20_000
             )) as Record<string, unknown>
             sessionId = resumeSessionId
@@ -627,7 +639,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
           try {
             sessionResult = (await peer.request(
               'session/resume',
-              { cwd, sessionId: resumeSessionId, mcpServers: [] },
+              { cwd: safeCwd, sessionId: resumeSessionId, mcpServers: [] },
               20_000
             )) as Record<string, unknown>
             sessionId = resumeSessionId
@@ -640,7 +652,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       if (!sessionResult || !sessionId) {
         sessionResult = (await peer.request(
           'session/new',
-          { cwd, mcpServers: [] },
+          { cwd: safeCwd, mcpServers: [] },
           20_000
         )) as Record<string, unknown>
         sessionId =
@@ -650,10 +662,15 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       return { child, peer, sessionId, sessionResult }
     } catch (err) {
       peer.close()
-      child.kill('SIGTERM')
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // Ignore if child failed to spawn
+      }
+      const rootErr = spawnError ?? err
       const detail = stderrTail.trim() ? ` (${stderrTail.trim().slice(0, 300)})` : ''
       throw new Error(
-        `${this.providerId} ACP 启动失败: ${err instanceof Error ? err.message : String(err)}${detail}`
+        `${this.providerId} ACP 启动失败: ${rootErr instanceof Error ? rootErr.message : String(rootErr)}${detail}`
       )
     }
   }

@@ -27,10 +27,13 @@ import { TeamCollabStore } from './services/team-collab-store'
 import { TeamOrchestratorService } from './services/team-orchestrator-service'
 import { WorkbenchTerminalService } from './services/terminal-service'
 
-// Isolate user data cleanly from dev-app / orca
+// Isolate user data cleanly from dev-app / orca (while honoring explicit --user-data-dir in tests)
 const appDataName = 'aidevlib-studio'
 app.setName('AiDevLib')
-app.setPath('userData', join(app.getPath('appData'), appDataName))
+const explicitUserDataArg = process.argv.find((arg) => arg.startsWith('--user-data-dir='))
+if (!explicitUserDataArg) {
+  app.setPath('userData', join(app.getPath('appData'), appDataName))
+}
 
 let mainWindow: BrowserWindow | null = null
 let engine: AgentChatEngine | null = null

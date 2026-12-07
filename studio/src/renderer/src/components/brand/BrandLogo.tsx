@@ -6,70 +6,65 @@ export interface BrandLogoProps {
   size?: BrandLogoSize
   /**
    * Optional explicit contrast surface for previewing how the logo renders
-   * on light or dark backgrounds inside Settings -> 品牌与关于.
+   * on light or dark backgrounds.
    */
   surface?: 'auto' | 'light' | 'dark'
   className?: string
 }
 
-const SIZE_CLASSES: Readonly<Record<BrandLogoSize, { box: string; pad: string }>> = {
-  xs: { box: 'size-5 rounded-[6px]', pad: 'p-[2px]' },
-  sm: { box: 'size-8 rounded-[9px]', pad: 'p-[3.5px]' },
-  md: { box: 'size-9 rounded-[10px]', pad: 'p-[4px]' },
-  lg: { box: 'size-14 rounded-2xl', pad: 'p-[6px]' }
+const SIZE_CLASSES: Readonly<Record<BrandLogoSize, string>> = {
+  xs: 'size-5 rounded-[5px]',
+  sm: 'size-8 rounded-[8px]',
+  md: 'size-9 rounded-[9px]',
+  lg: 'size-14 rounded-[14px]'
+}
+
+const DARK_GLOW_BY_SIZE: Readonly<Record<BrandLogoSize, string>> = {
+  xs: 'ring-1 ring-white/[0.10] shadow-[0_0_4px_rgba(255,255,255,0.05)]',
+  sm: 'ring-1 ring-white/[0.11] shadow-[0_0_5px_rgba(255,255,255,0.06)]',
+  md: 'ring-1 ring-white/[0.11] shadow-[0_0_6px_rgba(255,255,255,0.06)]',
+  lg: 'ring-1 ring-white/[0.12] shadow-[0_0_9px_rgba(255,255,255,0.07)]'
+}
+
+const AUTO_DARK_GLOW_BY_SIZE: Readonly<Record<BrandLogoSize, string>> = {
+  xs: 'ring-1 ring-black/[0.08] shadow-[0_1px_2px_rgba(0,0,0,0.10)] dark:ring-white/[0.10] dark:shadow-[0_0_4px_rgba(255,255,255,0.05)]',
+  sm: 'ring-1 ring-black/[0.08] shadow-[0_1px_2px_rgba(0,0,0,0.12)] dark:ring-white/[0.11] dark:shadow-[0_0_5px_rgba(255,255,255,0.06)]',
+  md: 'ring-1 ring-black/[0.08] shadow-[0_1px_2px_rgba(0,0,0,0.12)] dark:ring-white/[0.11] dark:shadow-[0_0_6px_rgba(255,255,255,0.06)]',
+  lg: 'ring-1 ring-black/[0.08] shadow-[0_2px_4px_rgba(0,0,0,0.14)] dark:ring-white/[0.12] dark:shadow-[0_0_9px_rgba(255,255,255,0.07)]'
 }
 
 /**
- * 统一品牌标识：Kanban Flow（泳道流转）
- *
- * 三列看板泳道（规划底座 -> 并行实施 -> 交付收束）与右上紫靛 AI 协同节点。
- * 修改本组件即可同步更新：
- * 1) 左侧边栏底部「AiDevLib」品牌角标
- * 2) 设置弹窗左侧导航顶部品牌标识
- * 3) 设置 -> 品牌与关于 中的浅色 / 深色双底色预览区
+ * 统一品牌标识：AiDevLib Geometric "A" Mark (`aidevlib-logo.svg`)
+ * 深色模式下外层附带极轻微的边缘柔光与细描边，避免深黑底色与暗色背景融合。
  */
 export function BrandLogo({
   size = 'sm',
   surface = 'auto',
   className
 }: BrandLogoProps): React.JSX.Element {
-  const dims = SIZE_CLASSES[size]
-
   const surfaceClasses =
     surface === 'light'
-      ? 'border border-black/[0.08] bg-white text-[#171717] shadow-[0_1px_2px_rgba(0,0,0,0.04)]'
+      ? 'ring-1 ring-black/[0.08] shadow-[0_1px_2px_rgba(0,0,0,0.12)]'
       : surface === 'dark'
-        ? 'border border-white/[0.10] bg-[#232326] text-[#f4f4f5]'
-        : 'border border-[var(--border-subtle)] bg-[var(--surface-elevated)] text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.04)]'
-
-  const accentFill =
-    surface === 'light'
-      ? 'fill-[#7C3AED]'
-      : surface === 'dark'
-        ? 'fill-[#A78BFA]'
-        : 'fill-[#7C3AED] dark:fill-[#A78BFA]'
+        ? DARK_GLOW_BY_SIZE[size]
+        : AUTO_DARK_GLOW_BY_SIZE[size]
 
   return (
     <span
       data-brand-logo-slot={size}
       aria-label={WORKBENCH_BRAND_NAME}
       className={cn(
-        'relative inline-flex shrink-0 items-center justify-center overflow-hidden select-none',
-        dims.box,
-        dims.pad,
+        'relative inline-flex shrink-0 items-center justify-center overflow-hidden bg-[#111113] select-none',
+        SIZE_CLASSES[size],
         surfaceClasses,
         className
       )}
     >
-      <svg viewBox="0 0 64 64" fill="none" className="size-full" aria-hidden="true">
-        {/* Left lane: local workbench & planning anchor */}
-        <rect x="12" y="14" width="10" height="36" rx="4.5" fill="currentColor" />
-        {/* Middle lane: active multi-agent task flow */}
-        <rect x="27" y="14" width="10" height="20" rx="4.5" fill="currentColor" fillOpacity="0.88" />
-        <rect x="27" y="38" width="10" height="12" rx="4.5" fill="currentColor" fillOpacity="0.32" />
-        {/* Right lane: AI spark orb + delivery column */}
-        <circle cx="47" cy="19" r="5" className={accentFill} />
-        <rect x="42" y="29" width="10" height="21" rx="4.5" fill="currentColor" />
+      <svg viewBox="0 0 32 32" fill="none" className="size-full" aria-hidden="true">
+        <rect width="32" height="32" fill="#111113" />
+        <path d="M6.2 25.5L13.8 6.5H18.4L10.8 25.5H6.2Z" fill="#FFFFFF" />
+        <rect x="18.2" y="13.5" width="7.4" height="4.4" rx="1.3" fill="#FFFFFF" fillOpacity="0.48" />
+        <rect x="15.2" y="20.5" width="10.4" height="5" rx="1.4" fill="#FFFFFF" />
       </svg>
     </span>
   )

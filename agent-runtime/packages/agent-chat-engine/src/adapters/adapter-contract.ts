@@ -236,3 +236,16 @@ export async function probeProviderBinary(providerId: ProviderId): Promise<Provi
     probedAt: Date.now()
   }
 }
+
+/**
+ * Ensures `cwd` exists on disk before spawning a CLI child process.
+ * On Node.js, passing a deleted/missing `cwd` to `spawn()` emits a misleading
+ * `ENOENT` naming the executable and crashes Electron if unhandled.
+ */
+export function resolveSafeSpawnCwd(rawCwd?: string | null): string {
+  const candidate = typeof rawCwd === 'string' ? rawCwd.trim() : ''
+  if (candidate && existsSync(candidate)) {
+    return candidate
+  }
+  return homedir()
+}
