@@ -20,6 +20,17 @@
    git push origin v0.1.0
    ```
 
+### 首次安装说明（macOS / Windows 安全提示处理）
+当前开源安装包尚未进行 Apple Developer 公证与 Windows EV 代码签名，首次打开若触发系统拦截，按以下方式放行即可：
+
+- **macOS 提示「“AiDevLib”已损坏，无法打开」**：
+  先将 `AiDevLib.app` 拖入「应用程序（Applications）」文件夹，再打开终端执行：
+  ```bash
+  xattr -cr /Applications/AiDevLib.app
+  ```
+  （若提示权限不足，改用 `sudo xattr -rd com.apple.quarantine /Applications/AiDevLib.app`），完成后即可双击打开。
+- **Windows 提示「Windows 已保护你的电脑」**：点击 SmartScreen 弹窗中的 **「更多信息」→「仍要运行」** 即可继续安装。
+
 ### 首次安装后
 - 双击安装并打开软件后，会自动初始化本地数据库并弹出 3 步首次使用引导。
 - 若本机尚未安装任何 Agent CLI，可在引导页或 **设置 → Agent CLI** 中点击 **「安装本机 CLI」** 一键在终端安装并登录，完成后点击 **「重新检测」** 即可开始使用。

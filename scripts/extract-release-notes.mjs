@@ -23,6 +23,24 @@ for (const section of sections) {
   }
 }
 
-if (matchedBody) {
-  process.stdout.write(`${matchedBody}\n`)
-}
+const INSTALL_TROUBLESHOOTING_MD = `### 安装说明（首次打开必读）
+
+> 当前开源安装包尚未配置 Apple Developer 公证与 Windows EV 代码签名，系统安全机制可能会在首次打开时拦截，按以下方式放行即可：
+
+#### macOS（Apple Silicon）提示「“AiDevLib”已损坏，无法打开」
+1. 打开 \`.dmg\` 后，先将 **AiDevLib.app** 拖入 **应用程序（Applications）** 文件夹。
+2. 打开「终端（Terminal）」，执行以下命令清除下载隔离属性：
+   \`\`\`bash
+   xattr -cr /Applications/AiDevLib.app
+   \`\`\`
+   > 若提示权限不足，改用：
+   > \`\`\`bash
+   > sudo xattr -rd com.apple.quarantine /Applications/AiDevLib.app
+   > \`\`\`
+3. 完成后直接双击 **AiDevLib** 即可正常打开。
+
+#### Windows（x64）提示「Windows 已保护你的电脑」
+点击 SmartScreen 蓝色提示框中的 **「更多信息」→「仍要运行」** 即可继续安装。`
+
+const output = [matchedBody, INSTALL_TROUBLESHOOTING_MD].filter(Boolean).join('\n\n---\n\n')
+process.stdout.write(`${output}\n`)
