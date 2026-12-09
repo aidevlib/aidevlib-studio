@@ -282,6 +282,10 @@ void app.whenReady().then(() => {
     currentVersion: app.getVersion() || __AIDEVLIB_APP_VERSION__,
     isPackaged: app.isPackaged,
     platform: process.platform,
+    arch: process.arch,
+    execPath: process.execPath,
+    quitApp: () => app.quit(),
+    revealPath: (targetPath) => shell.showItemInFolder(targetPath),
     onStateChanged: emitUpdateState
   })
 

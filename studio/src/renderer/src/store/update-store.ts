@@ -7,6 +7,7 @@ import {
   type AppUpdateState,
   type ReleaseNoteEntry
 } from '@shared/update-contract'
+import { showToast } from '@/components/ui/toast'
 
 const INITIAL_UPDATE_STATE: AppUpdateState = {
   currentVersion: typeof __AIDEVLIB_APP_VERSION__ !== 'undefined' ? __AIDEVLIB_APP_VERSION__ : '0.1.0',
@@ -69,9 +70,16 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
     void get().loadReleaseNotes(false)
 
     return api.onUpdateState((next) => {
+      const prevStatus = get().state.status
       set({ state: next })
       if (next.status === 'available' || next.status === 'downloaded') {
         void get().loadReleaseNotes(false)
+      }
+      if (prevStatus !== 'downloaded' && next.status === 'downloaded') {
+        showToast(
+          `新版本 v${next.latestVersion ?? ''} 已下载就绪，请点击「立即重启并更新」`,
+          'success'
+        )
       }
     })
   },

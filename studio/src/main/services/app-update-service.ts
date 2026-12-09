@@ -1,6 +1,17 @@
-import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { createWriteStream, existsSync, readFileSync } from 'node:fs'
+import { mkdir, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
+import {
+  canReplaceMacAppBundle,
+  extractMacZipApp,
+  launchMacAppSwapper,
+  parseLatestMacYml,
+  pickMacZipAsset,
+  resolveMacAppBundlePath,
+  type GithubReleaseAsset,
+  type LaunchMacAppSwapperArgs
+} from './mac-direct-updater'
 import {
   APP_GITHUB_OWNER,
   APP_GITHUB_REPO,
@@ -24,6 +35,12 @@ interface PersistedUpdatePrefs {
   ignoredVersion: string | null
 }
 
+interface GithubReleaseApiAsset {
+  name?: string
+  browser_download_url?: string
+  size?: number
+}
+
 interface GithubReleaseApiItem {
   tag_name?: string
   name?: string | null
@@ -32,6 +49,22 @@ interface GithubReleaseApiItem {
   prerelease?: boolean
   published_at?: string | null
   html_url?: string
+  assets?: GithubReleaseApiAsset[]
+}
+
+interface PendingMacRelease {
+  version: string
+  zipUrl: string
+  zipName: string
+  zipSize: number
+  latestMacYmlUrl: string | null
+}
+
+interface PendingMacInstall {
+  version: string
+  zipPath: string
+  extractedAppPath: string
+  extractDir: string
 }
 
 interface AutoUpdaterLike {
@@ -49,8 +82,14 @@ export interface AppUpdateServiceOptions {
   currentVersion?: string
   isPackaged?: boolean
   platform?: NodeJS.Platform
+  arch?: string
+  execPath?: string
   changelogPath?: string
   fetchImpl?: typeof fetch
+  quitApp?: () => void
+  revealPath?: (targetPath: string) => void
+  extractMacZipImpl?: (zipPath: string, extractDir: string) => Promise<string>
+  launchMacSwapperImpl?: (args: LaunchMacAppSwapperArgs) => Promise<void>
   onStateChanged?: (state: AppUpdateState) => void
 }
 
@@ -60,10 +99,17 @@ const STARTUP_CHECK_DELAY_MS = 5_000
 
 export class AppUpdateService {
   private readonly prefsPath: string
+  private readonly updatesDir: string
   private readonly isPackaged: boolean
   private readonly platform: NodeJS.Platform
+  private readonly arch: string
+  private readonly execPath: string
   private readonly explicitChangelogPath?: string
   private readonly fetchImpl: typeof fetch
+  private readonly quitApp?: () => void
+  private readonly revealPath?: (targetPath: string) => void
+  private readonly extractMacZipImpl: (zipPath: string, extractDir: string) => Promise<string>
+  private readonly launchMacSwapperImpl: (args: LaunchMacAppSwapperArgs) => Promise<void>
   private readonly onStateChanged?: (state: AppUpdateState) => void
 
   private state: AppUpdateState
@@ -71,14 +117,24 @@ export class AppUpdateService {
   private autoUpdaterInitPromise: Promise<AutoUpdaterLike | null> | null = null
   private startupTimer: ReturnType<typeof setTimeout> | null = null
   private githubReleasesCache: { fetchedAt: number; entries: ReleaseNoteEntry[] } | null = null
+  private githubReleaseAssetsByVersion = new Map<string, GithubReleaseAsset[]>()
+  private pendingMacRelease: PendingMacRelease | null = null
+  private pendingMacInstall: PendingMacInstall | null = null
   private bundledNotesCache: ReleaseNoteEntry[] | null = null
 
   constructor(options: AppUpdateServiceOptions) {
     this.prefsPath = join(options.dataDir, 'updater-prefs.json')
+    this.updatesDir = join(options.dataDir, 'updates')
     this.isPackaged = options.isPackaged ?? false
     this.platform = options.platform ?? process.platform
+    this.arch = options.arch ?? process.arch
+    this.execPath = options.execPath ?? process.execPath
     this.explicitChangelogPath = options.changelogPath
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
+    this.quitApp = options.quitApp
+    this.revealPath = options.revealPath
+    this.extractMacZipImpl = options.extractMacZipImpl ?? extractMacZipApp
+    this.launchMacSwapperImpl = options.launchMacSwapperImpl ?? launchMacAppSwapper
     this.onStateChanged = options.onStateChanged
 
     const currentVersion = normalizeVersion(options.currentVersion ?? '0.1.0')
@@ -103,6 +159,10 @@ export class AppUpdateService {
       autoCheckEnabled: prefs.autoCheckEnabled,
       ignoredVersion: prefs.ignoredVersion
     }
+  }
+
+  private usesMacDirectUpdater(): boolean {
+    return this.isPackaged && this.platform === 'darwin'
   }
 
   private resolveAutoInstallCapability(): { canAutoInstall: boolean; hint: string | null } {
@@ -225,12 +285,26 @@ export class AppUpdateService {
       }
 
       const entries: ReleaseNoteEntry[] = []
+      this.githubReleaseAssetsByVersion.clear()
       for (const item of raw as GithubReleaseApiItem[]) {
         if (!item || item.draft) continue
         const tag = typeof item.tag_name === 'string' ? item.tag_name.trim() : ''
         if (!tag) continue
         const version = normalizeVersion(tag)
         if (!/^\d+\.\d+\.\d+/.test(version)) continue
+        const assets: GithubReleaseAsset[] = Array.isArray(item.assets)
+          ? item.assets
+              .filter(
+                (a): a is { name: string; browser_download_url: string; size?: number } =>
+                  Boolean(a && typeof a.name === 'string' && typeof a.browser_download_url === 'string')
+              )
+              .map((a) => ({
+                name: a.name,
+                downloadUrl: a.browser_download_url,
+                size: typeof a.size === 'number' && Number.isFinite(a.size) ? a.size : 0
+              }))
+          : []
+        this.githubReleaseAssetsByVersion.set(version, assets)
         entries.push({
           version,
           tagName: tag,
@@ -392,7 +466,31 @@ export class AppUpdateService {
       errorMessage: null
     })
 
-    // Try native electron-updater first in packaged production builds
+    // Packaged macOS uses direct ZIP + SHA-512 + app-bundle swap (Squirrel.Mac rejects unsigned builds)
+    if (this.usesMacDirectUpdater()) {
+      if (this.state.status === 'downloaded' && this.pendingMacInstall) {
+        return this.state
+      }
+      try {
+        await this.checkViaGithubReleasesApi(true)
+        return this.state
+      } catch (err) {
+        if (options?.silent) {
+          return this.setState({
+            status: 'idle',
+            checkedAt: Date.now(),
+            errorMessage: null
+          })
+        }
+        return this.setState({
+          status: 'error',
+          checkedAt: Date.now(),
+          errorMessage: err instanceof Error ? err.message : '检查更新失败，请检查网络连接'
+        })
+      }
+    }
+
+    // Try native electron-updater first in packaged production builds (Windows)
     if (this.state.canAutoInstall) {
       try {
         const updater = await this.ensureAutoUpdater()
@@ -475,8 +573,33 @@ export class AppUpdateService {
         const merged = mergeReleaseNotes([newest], bundled).find(
           (item) => normalizeVersion(item.version) === normalizeVersion(newest.version)
         )
+        let nextCanAutoInstall = this.state.canAutoInstall
+        let nextHint = this.state.autoInstallHint
+
+        if (this.usesMacDirectUpdater()) {
+          const assets = this.githubReleaseAssetsByVersion.get(newest.version) ?? []
+          const selection = pickMacZipAsset(assets, this.arch)
+          if (selection.zipAsset) {
+            this.pendingMacRelease = {
+              version: newest.version,
+              zipUrl: selection.zipAsset.downloadUrl,
+              zipName: selection.zipAsset.name,
+              zipSize: selection.zipAsset.size,
+              latestMacYmlUrl: selection.latestMacYmlUrl
+            }
+            nextCanAutoInstall = true
+            nextHint = null
+          } else {
+            this.pendingMacRelease = null
+            nextCanAutoInstall = false
+            nextHint = '当前发布版本未包含 macOS 自动更新压缩包，请点击「前往下载」获取最新 DMG 安装包。'
+          }
+        }
+
         this.setState({
           status: 'available',
+          canAutoInstall: nextCanAutoInstall,
+          autoInstallHint: nextHint,
           latestVersion: newest.version,
           latestReleaseUrl: newest.releaseUrl,
           latestReleaseNotes: merged?.notesMarkdown || newest.notesMarkdown || null,
@@ -485,6 +608,10 @@ export class AppUpdateService {
           errorMessage: null
         })
         return true
+      }
+
+      if (this.usesMacDirectUpdater()) {
+        this.pendingMacRelease = null
       }
 
       this.setState({
@@ -504,8 +631,14 @@ export class AppUpdateService {
   }
 
   async downloadUpdate(): Promise<AppUpdateState> {
+    if (this.state.status === 'downloading') {
+      return this.state
+    }
     if (!this.state.canAutoInstall) {
       return this.state
+    }
+    if (this.usesMacDirectUpdater()) {
+      return this.downloadMacDirectUpdate()
     }
     const updater = await this.ensureAutoUpdater()
     if (!updater) {
@@ -523,6 +656,209 @@ export class AppUpdateService {
       await updater.downloadUpdate()
       return this.state
     } catch (err) {
+      // Preserve graceful fallback if updater.on('error') downgraded canAutoInstall
+      if (!this.state.canAutoInstall) {
+        return this.state
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      return this.setState({
+        status: 'error',
+        progress: null,
+        errorMessage: msg
+      })
+    }
+  }
+
+  private async fetchExpectedMacSha512(
+    latestMacYmlUrl: string | null,
+    zipName: string
+  ): Promise<{ sha512: string | null; size: number | null }> {
+    if (!latestMacYmlUrl) return { sha512: null, size: null }
+    try {
+      const res = await this.fetchImpl(latestMacYmlUrl, {
+        headers: { 'User-Agent': `AiDevLib-Studio/${this.state.currentVersion}` }
+      })
+      if (!res.ok) return { sha512: null, size: null }
+      const yml = parseLatestMacYml(await res.text())
+      const matched = yml.files.find((f) => f.url === zipName)
+      if (matched) {
+        return { sha512: matched.sha512, size: matched.size }
+      }
+      if (yml.path === zipName) {
+        return { sha512: yml.sha512, size: null }
+      }
+    } catch {
+      // Proceed without yml metadata if fetch fails
+    }
+    return { sha512: null, size: null }
+  }
+
+  private async cleanupOldUpdateDirs(keepVersion: string): Promise<void> {
+    try {
+      if (!existsSync(this.updatesDir)) return
+      const keepName = `v${keepVersion}`
+      const entries = await readdir(this.updatesDir, { withFileTypes: true })
+      await Promise.all(
+        entries
+          .filter((entry) => entry.isDirectory() && entry.name.startsWith('v') && entry.name !== keepName)
+          .map((entry) => rm(join(this.updatesDir, entry.name), { recursive: true, force: true }))
+      )
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+
+  private async downloadMacDirectUpdate(): Promise<AppUpdateState> {
+    let target = this.pendingMacRelease
+    if (!target || (this.state.latestVersion && target.version !== this.state.latestVersion)) {
+      await this.checkForUpdates({ silent: false })
+      target = this.pendingMacRelease
+    }
+    if (!target) {
+      if (!this.state.canAutoInstall) {
+        return this.state
+      }
+      return this.setState({
+        status: 'error',
+        progress: null,
+        errorMessage: '未找到可用的 macOS 更新包，请前往 GitHub Releases 手动下载。'
+      })
+    }
+
+    const versionDir = join(this.updatesDir, `v${target.version}`)
+    const zipPath = join(versionDir, target.zipName)
+    const partPath = `${zipPath}.part`
+    const extractDir = join(versionDir, 'extracted')
+
+    try {
+      this.setState({
+        status: 'downloading',
+        progress: {
+          percent: 0,
+          transferredBytes: 0,
+          totalBytes: target.zipSize,
+          bytesPerSecond: 0
+        },
+        errorMessage: null
+      })
+
+      const expectedMeta = await this.fetchExpectedMacSha512(target.latestMacYmlUrl, target.zipName)
+      const response = await this.fetchImpl(target.zipUrl, {
+        redirect: 'follow',
+        headers: { 'User-Agent': `AiDevLib-Studio/${this.state.currentVersion}` }
+      })
+      if (!response.ok || !response.body) {
+        throw new Error(`下载更新包失败 (HTTP ${response.status})`)
+      }
+
+      const contentLength = Number.parseInt(response.headers.get('content-length') ?? '', 10)
+      const totalBytes =
+        (Number.isFinite(contentLength) && contentLength > 0 ? contentLength : 0) ||
+        expectedMeta.size ||
+        target.zipSize ||
+        0
+
+      await mkdir(versionDir, { recursive: true })
+      await unlink(partPath).catch(() => {})
+
+      const hasher = createHash('sha512')
+      const fileStream = createWriteStream(partPath)
+      const reader = response.body.getReader()
+      let transferredBytes = 0
+      const startedAt = Date.now()
+      let lastEmitAt = 0
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (!value || value.byteLength === 0) continue
+
+          hasher.update(value)
+          transferredBytes += value.byteLength
+          const canContinue = fileStream.write(value)
+          if (!canContinue) {
+            await new Promise<void>((res, rej) => {
+              fileStream.once('drain', res)
+              fileStream.once('error', rej)
+            })
+          }
+
+          const now = Date.now()
+          if (now - lastEmitAt >= 120) {
+            lastEmitAt = now
+            const elapsedSec = Math.max(0.1, (now - startedAt) / 1000)
+            const percent =
+              totalBytes > 0 ? Math.min(96, (transferredBytes / totalBytes) * 96) : 0
+            this.setState({
+              status: 'downloading',
+              progress: {
+                percent,
+                transferredBytes,
+                totalBytes: totalBytes || transferredBytes,
+                bytesPerSecond: Math.round(transferredBytes / elapsedSec)
+              },
+              errorMessage: null
+            })
+          }
+        }
+        await new Promise<void>((res, rej) => {
+          fileStream.end(() => res())
+          fileStream.once('error', rej)
+        })
+      } catch (streamErr) {
+        fileStream.destroy()
+        await unlink(partPath).catch(() => {})
+        throw streamErr
+      }
+
+      if (expectedMeta.sha512) {
+        const actualDigest = hasher.digest('base64')
+        if (actualDigest !== expectedMeta.sha512) {
+          await unlink(partPath).catch(() => {})
+          throw new Error('更新包完整性校验失败（SHA-512 不匹配），请重试')
+        }
+      }
+
+      await rename(partPath, zipPath)
+
+      const finalTotal = totalBytes || transferredBytes
+      this.setState({
+        status: 'downloading',
+        progress: {
+          percent: 97,
+          transferredBytes: finalTotal,
+          totalBytes: finalTotal,
+          bytesPerSecond: 0
+        },
+        errorMessage: null
+      })
+
+      const extractedAppPath = await this.extractMacZipImpl(zipPath, extractDir)
+      await unlink(zipPath).catch(() => {})
+
+      this.pendingMacInstall = {
+        version: target.version,
+        zipPath,
+        extractedAppPath,
+        extractDir
+      }
+
+      void this.cleanupOldUpdateDirs(target.version)
+
+      return this.setState({
+        status: 'downloaded',
+        latestVersion: target.version,
+        progress: {
+          percent: 100,
+          transferredBytes: finalTotal,
+          totalBytes: finalTotal,
+          bytesPerSecond: 0
+        },
+        errorMessage: null
+      })
+    } catch (err) {
+      await unlink(partPath).catch(() => {})
       const msg = err instanceof Error ? err.message : String(err)
       return this.setState({
         status: 'error',
@@ -535,6 +871,41 @@ export class AppUpdateService {
   async quitAndInstall(): Promise<{ ok: boolean; error?: string }> {
     if (this.state.status !== 'downloaded') {
       return { ok: false, error: '更新包尚未下载完成' }
+    }
+    if (this.usesMacDirectUpdater()) {
+      const pending = this.pendingMacInstall
+      if (!pending || !existsSync(pending.extractedAppPath)) {
+        return { ok: false, error: '未找到已解压的更新应用包，请重新下载更新' }
+      }
+      const targetAppPath = resolveMacAppBundlePath(this.execPath)
+      if (!targetAppPath) {
+        this.revealPath?.(pending.extractedAppPath)
+        return { ok: false, error: '无法定位当前应用安装位置，已在访达中打开新版安装包。' }
+      }
+      const writability = canReplaceMacAppBundle(targetAppPath)
+      if (!writability.writable) {
+        this.revealPath?.(pending.extractedAppPath)
+        return {
+          ok: false,
+          error: `${writability.reason ?? '当前应用目录不可写入'}，已在访达中打开新版安装包，请手动拖入「应用程序」替换。`
+        }
+      }
+      try {
+        const scriptPath = join(this.updatesDir, 'install-update.sh')
+        await this.launchMacSwapperImpl({
+          scriptPath,
+          pid: process.pid,
+          targetAppPath,
+          newAppPath: pending.extractedAppPath,
+          cleanupDir: pending.extractDir
+        })
+        setTimeout(() => {
+          this.quitApp?.()
+        }, 120)
+        return { ok: true }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
     }
     const updater = await this.ensureAutoUpdater()
     if (!updater) {

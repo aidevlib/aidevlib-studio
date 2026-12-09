@@ -1,7 +1,8 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   compareSemver,
   mergeReleaseNotes,
@@ -9,6 +10,12 @@ import {
   parseChangelogMarkdown
 } from '../../shared/changelog-utils'
 import { AppUpdateService } from '../services/app-update-service'
+import {
+  canReplaceMacAppBundle,
+  parseLatestMacYml,
+  pickMacZipAsset,
+  resolveMacAppBundlePath
+} from '../services/mac-direct-updater'
 
 const SAMPLE_CHANGELOG = `# 更新日志
 
@@ -181,5 +188,243 @@ describe('changelog-utils & AppUpdateService', () => {
 
     service.dispose()
     serviceReloaded.dispose()
+  })
+
+  it('parses latest-mac.yml, picks matching arch zip, and resolves macOS .app bundle path', () => {
+    const sampleYml = `version: 0.2.3
+files:
+  - url: AiDevLib-0.2.3-arm64.zip
+    sha512: ABC123==
+    size: 314490097
+  - url: AiDevLib-0.2.3-arm64.dmg
+    sha512: DEF456==
+    size: 324186547
+path: AiDevLib-0.2.3-arm64.zip
+sha512: ABC123==
+releaseDate: '2026-12-09T07:48:11.406Z'
+`
+    const parsed = parseLatestMacYml(sampleYml)
+    expect(parsed.version).toBe('0.2.3')
+    expect(parsed.path).toBe('AiDevLib-0.2.3-arm64.zip')
+    expect(parsed.sha512).toBe('ABC123==')
+    expect(parsed.releaseDate).toBe('2026-12-09T07:48:11.406Z')
+    expect(parsed.files).toEqual([
+      { url: 'AiDevLib-0.2.3-arm64.zip', sha512: 'ABC123==', size: 314490097 },
+      { url: 'AiDevLib-0.2.3-arm64.dmg', sha512: 'DEF456==', size: 324186547 }
+    ])
+
+    const pickedArm64 = pickMacZipAsset(
+      [
+        { name: 'latest-mac.yml', downloadUrl: 'https://example.com/latest-mac.yml', size: 300 },
+        { name: 'AiDevLib-0.2.3-x64.zip', downloadUrl: 'https://example.com/x64.zip', size: 100 },
+        { name: 'AiDevLib-0.2.3-arm64.zip', downloadUrl: 'https://example.com/arm64.zip', size: 200 }
+      ],
+      'arm64'
+    )
+    expect(pickedArm64.zipAsset?.name).toBe('AiDevLib-0.2.3-arm64.zip')
+    expect(pickedArm64.latestMacYmlUrl).toBe('https://example.com/latest-mac.yml')
+
+    const pickedX64 = pickMacZipAsset(
+      [
+        { name: 'AiDevLib-0.2.3-x64.zip', downloadUrl: 'https://example.com/x64.zip', size: 100 },
+        { name: 'AiDevLib-0.2.3-arm64.zip', downloadUrl: 'https://example.com/arm64.zip', size: 200 }
+      ],
+      'x64'
+    )
+    expect(pickedX64.zipAsset?.name).toBe('AiDevLib-0.2.3-x64.zip')
+
+    expect(resolveMacAppBundlePath('/Applications/AiDevLib.app/Contents/MacOS/AiDevLib')).toBe(
+      '/Applications/AiDevLib.app'
+    )
+    expect(resolveMacAppBundlePath('/usr/local/bin/node')).toBeNull()
+    expect(canReplaceMacAppBundle('/Volumes/AiDevLib/AiDevLib.app').writable).toBe(false)
+    expect(
+      canReplaceMacAppBundle('/private/var/folders/xx/AppTranslocation/abc/d/AiDevLib.app').writable
+    ).toBe(false)
+  })
+
+  it('completes packaged macOS direct download, verifies SHA-512, transitions to downloaded, and swaps app', async () => {
+    const zipBytes = Buffer.from('mock-macos-zip-archive-payload')
+    const validSha512 = createHash('sha512').update(zipBytes).digest('base64')
+    const ymlBody = `version: 0.2.4
+files:
+  - url: AiDevLib-0.2.4-arm64.zip
+    sha512: ${validSha512}
+    size: ${zipBytes.length}
+path: AiDevLib-0.2.4-arm64.zip
+sha512: ${validSha512}
+`
+    const targetAppDir = join(tempDir, 'Applications', 'AiDevLib.app')
+    await mkdir(join(targetAppDir, 'Contents', 'MacOS'), { recursive: true })
+    const fakeExecPath = join(targetAppDir, 'Contents', 'MacOS', 'AiDevLib')
+    await writeFile(fakeExecPath, 'binary', 'utf8')
+
+    let serveCorruptedZip = false
+    const mockFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url.includes('/releases')) {
+        return new Response(
+          JSON.stringify([
+            {
+              tag_name: 'v0.2.4',
+              name: 'AiDevLib v0.2.4',
+              body: '### 新增\n- macOS 免公证直连更新',
+              draft: false,
+              prerelease: false,
+              published_at: '2026-12-09T08:00:00Z',
+              html_url: 'https://github.com/aidevlib/aidevlib-studio/releases/tag/v0.2.4',
+              assets: [
+                {
+                  name: 'latest-mac.yml',
+                  browser_download_url: 'https://downloads.example.com/latest-mac.yml',
+                  size: ymlBody.length
+                },
+                {
+                  name: 'AiDevLib-0.2.4-arm64.zip',
+                  browser_download_url: 'https://downloads.example.com/AiDevLib-0.2.4-arm64.zip',
+                  size: zipBytes.length
+                }
+              ]
+            }
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      if (url.endsWith('latest-mac.yml')) {
+        return new Response(ymlBody, { status: 200 })
+      }
+      if (url.endsWith('.zip')) {
+        const body = serveCorruptedZip ? Buffer.from('corrupted-zip') : zipBytes
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Length': String(body.length) }
+        })
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const extractCalls: Array<{ zipPath: string; extractDir: string }> = []
+    const swapCalls: Array<{ targetAppPath: string; newAppPath: string }> = []
+    const quitApp = vi.fn()
+    const revealPath = vi.fn()
+
+    const service = new AppUpdateService({
+      dataDir: tempDir,
+      currentVersion: '0.2.3',
+      isPackaged: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      execPath: fakeExecPath,
+      fetchImpl: mockFetch,
+      quitApp,
+      revealPath,
+      extractMacZipImpl: async (zipPath, extractDir) => {
+        extractCalls.push({ zipPath, extractDir })
+        const appPath = join(extractDir, 'AiDevLib.app')
+        await mkdir(join(appPath, 'Contents'), { recursive: true })
+        await writeFile(join(appPath, 'Contents', 'Info.plist'), '<plist/>', 'utf8')
+        return appPath
+      },
+      launchMacSwapperImpl: async (args) => {
+        swapCalls.push({ targetAppPath: args.targetAppPath, newAppPath: args.newAppPath })
+      }
+    })
+
+    const checked = await service.checkForUpdates()
+    expect(checked.status).toBe('available')
+    expect(checked.canAutoInstall).toBe(true)
+    expect(checked.latestVersion).toBe('0.2.4')
+
+    // 1. Corrupted download must fail SHA-512 check and never enter 'downloaded'
+    serveCorruptedZip = true
+    const failedDownload = await service.downloadUpdate()
+    expect(failedDownload.status).toBe('error')
+    expect(failedDownload.errorMessage).toContain('SHA-512')
+
+    // 2. Valid download reaches 'downloaded' at 100% and swaps cleanly on quitAndInstall
+    serveCorruptedZip = false
+    const downloaded = await service.downloadUpdate()
+    expect(downloaded.status).toBe('downloaded')
+    expect(downloaded.progress?.percent).toBe(100)
+    expect(extractCalls).toHaveLength(1)
+
+    const installResult = await service.quitAndInstall()
+    expect(installResult).toEqual({ ok: true })
+    expect(swapCalls).toHaveLength(1)
+    expect(swapCalls[0]?.targetAppPath).toBe(targetAppDir)
+    await new Promise((r) => setTimeout(r, 160))
+    expect(quitApp).toHaveBeenCalledTimes(1)
+    expect(revealPath).not.toHaveBeenCalled()
+
+    service.dispose()
+  })
+
+  it('reveals extracted app in Finder when running macOS build from read-only DMG volume', async () => {
+    const zipBytes = Buffer.from('dmg-run-zip')
+    const validSha512 = createHash('sha512').update(zipBytes).digest('base64')
+    const revealPath = vi.fn()
+    const launchSwapper = vi.fn()
+
+    const service = new AppUpdateService({
+      dataDir: tempDir,
+      currentVersion: '0.2.3',
+      isPackaged: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      execPath: '/Volumes/AiDevLib 0.2.3/AiDevLib.app/Contents/MacOS/AiDevLib',
+      revealPath,
+      launchMacSwapperImpl: launchSwapper,
+      extractMacZipImpl: async (_zipPath, extractDir) => {
+        const appPath = join(extractDir, 'AiDevLib.app')
+        await mkdir(join(appPath, 'Contents'), { recursive: true })
+        await writeFile(join(appPath, 'Contents', 'Info.plist'), '<plist/>', 'utf8')
+        return appPath
+      },
+      fetchImpl: async (input) => {
+        const url = typeof input === 'string' ? input : input.toString()
+        if (url.includes('/releases')) {
+          return new Response(
+            JSON.stringify([
+              {
+                tag_name: 'v0.2.4',
+                draft: false,
+                prerelease: false,
+                assets: [
+                  {
+                    name: 'AiDevLib-0.2.4-arm64.zip',
+                    browser_download_url: 'https://downloads.example.com/app.zip',
+                    size: zipBytes.length
+                  },
+                  {
+                    name: 'latest-mac.yml',
+                    browser_download_url: 'https://downloads.example.com/latest-mac.yml',
+                    size: 100
+                  }
+                ]
+              }
+            ]),
+            { status: 200 }
+          )
+        }
+        if (url.endsWith('latest-mac.yml')) {
+          return new Response(
+            `version: 0.2.4\npath: AiDevLib-0.2.4-arm64.zip\nsha512: ${validSha512}\n`,
+            { status: 200 }
+          )
+        }
+        return new Response(zipBytes, { status: 200 })
+      }
+    })
+
+    await service.checkForUpdates()
+    const downloaded = await service.downloadUpdate()
+    expect(downloaded.status).toBe('downloaded')
+
+    const res = await service.quitAndInstall()
+    expect(res.ok).toBe(false)
+    expect(res.error).toContain('应用程序')
+    expect(revealPath).toHaveBeenCalledTimes(1)
+    expect(launchSwapper).not.toHaveBeenCalled()
+    service.dispose()
   })
 })
