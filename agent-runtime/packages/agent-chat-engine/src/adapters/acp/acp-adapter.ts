@@ -7,6 +7,7 @@ import type {
   EffortLevel,
   EffortOption,
   ModelOption,
+  PermissionMode,
   ProviderId,
   ProviderProbeInfo,
   QuestionAnswer,
@@ -21,6 +22,7 @@ import { parseAcpFormElicitation } from './acp-form-elicitation.js'
 import { discoverLocalSlashCommands } from '../../discovery/slash-command-scanner.js'
 import {
   buildAugmentedPath,
+  isHighRiskShellCommand,
   needsWindowsCmdShell,
   probeProviderBinary,
   resolveSafeSpawnCwd,
@@ -140,6 +142,7 @@ interface ActiveAcpSession {
   planModeValue: string | null
   defaultModeValue: string | null
   lastAppliedExecutionMode: TurnExecutionMode | null
+  currentPermissionMode: PermissionMode
   activeTurnCallbacks: AdapterRunTurnRequest['callbacks'] | null
   activeUsage: TurnUsage | null
   lastAppliedModel: string | null
@@ -149,6 +152,55 @@ interface ActiveAcpSession {
 
 const ACP_PLAN_PROMPT_PREFIX =
   '[PLAN MODE · STRICTLY READ-ONLY] Inspect files and dependencies only. Do NOT modify files or run mutating commands. Output your concrete plan or structured blockers.'
+
+export function resolveAcpEffectivePermissionMode(
+  executionMode?: TurnExecutionMode,
+  permissionMode?: PermissionMode
+): PermissionMode {
+  return executionMode === 'plan' ? 'read_only' : (permissionMode ?? 'auto')
+}
+
+export function decideAcpPermissionRequest(input: {
+  permissionMode: PermissionMode
+  toolKind: ToolCallMeta['kind']
+  title: string
+  command?: string
+  warning?: string
+  options: readonly ApprovalOption[]
+}): { action: 'auto_select'; optionId: string } | { action: 'prompt' } {
+  const allowOnce = input.options.find((o) => o.kind === 'allow_once')
+  const allowAlways = input.options.find((o) => o.kind === 'allow_always')
+  const firstNonDeny = input.options.find((o) => o.kind !== 'deny')
+  const denyOption = input.options.find((o) => o.kind === 'deny')
+
+  if (input.permissionMode === 'read_only') {
+    if ((input.toolKind === 'read' || input.toolKind === 'search') && !input.warning) {
+      if (allowOnce) {
+        return { action: 'auto_select', optionId: allowOnce.id }
+      }
+      return { action: 'prompt' }
+    }
+    return { action: 'auto_select', optionId: denyOption?.id ?? '__cancelled__' }
+  }
+
+  if (input.permissionMode === 'full_access') {
+    const preferred = allowAlways ?? allowOnce ?? firstNonDeny
+    if (preferred) {
+      return { action: 'auto_select', optionId: preferred.id }
+    }
+    return { action: 'prompt' }
+  }
+
+  // 'auto' mode: prompt on explicit security warning or high-risk shell commands; auto-allow safe calls
+  if ((input.warning && input.warning.trim().length > 0) || isHighRiskShellCommand(input.command)) {
+    return { action: 'prompt' }
+  }
+  const safeAllow = allowOnce ?? allowAlways
+  if (safeAllow) {
+    return { action: 'auto_select', optionId: safeAllow.id }
+  }
+  return { action: 'prompt' }
+}
 
 export function applyAcpPlanPromptPrefix(text: string, executionMode?: TurnExecutionMode): string {
   if (executionMode !== 'plan') return text
@@ -514,10 +566,14 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     request.callbacks.onSessionId?.(session.sessionId)
 
     await this.applyModelAndEffort(session, request.modelId, request.effort)
-    const appliedModeOverRpc = await this.applyExecutionMode(
-      session,
-      request.executionMode ?? 'default'
+    const effectivePermissionMode = resolveAcpEffectivePermissionMode(
+      request.executionMode,
+      request.permissionMode
     )
+    session.currentPermissionMode = effectivePermissionMode
+    const effectiveExecMode: TurnExecutionMode =
+      effectivePermissionMode === 'read_only' ? 'plan' : 'default'
+    const appliedModeOverRpc = await this.applyExecutionMode(session, effectiveExecMode)
 
     session.activeTurnCallbacks = request.callbacks
     session.activeUsage = null
@@ -549,7 +605,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
           : request.text
       const promptText = appliedModeOverRpc
         ? rawPromptText
-        : applyAcpPlanPromptPrefix(rawPromptText, request.executionMode)
+        : applyAcpPlanPromptPrefix(rawPromptText, effectiveExecMode)
       promptBlocks.push({ type: 'text', text: promptText })
 
       const response = (await session.peer.request(
@@ -643,6 +699,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       planModeValue: parsed.planModeValue,
       defaultModeValue: parsed.defaultModeValue,
       lastAppliedExecutionMode: null,
+      currentPermissionMode: 'auto',
       activeTurnCallbacks: null,
       activeUsage: null,
       lastAppliedModel: null,
@@ -1131,6 +1188,22 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
           { id: 'allow', label: '允许', kind: 'allow_once' },
           { id: 'deny', label: '拒绝', kind: 'deny' }
         )
+      }
+
+      const toolKind = classifyToolKind(title, toolCall?.kind)
+      const decision = decideAcpPermissionRequest({
+        permissionMode: session.currentPermissionMode,
+        toolKind,
+        title,
+        command: fields.command,
+        warning,
+        options
+      })
+      if (decision.action === 'auto_select') {
+        if (decision.optionId === '__cancelled__') {
+          return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+        }
+        return Promise.resolve({ outcome: { outcome: 'selected', optionId: decision.optionId } })
       }
 
       const requestId = randomUUID()

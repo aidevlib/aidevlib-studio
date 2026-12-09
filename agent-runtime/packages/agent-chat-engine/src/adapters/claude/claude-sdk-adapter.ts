@@ -6,6 +6,7 @@ import type {
   ApprovalMeta,
   EffortLevel,
   ModelOption,
+  PermissionMode,
   ProviderProbeInfo,
   QuestionAnswer,
   QuestionField,
@@ -17,10 +18,13 @@ import type {
 } from '../../types.js'
 import {
   buildAugmentedPath,
+  isHighRiskShellCommand,
   probeProviderBinary,
   type AdapterRunTurnRequest,
   type StructuredAgentAdapter
 } from '../adapter-contract.js'
+
+export { isHighRiskShellCommand }
 
 const CLAUDE_MUTATING_TOOLS: ReadonlySet<string> = new Set([
   'Edit',
@@ -29,8 +33,42 @@ const CLAUDE_MUTATING_TOOLS: ReadonlySet<string> = new Set([
   'NotebookEdit'
 ])
 
-export function resolveClaudePermissionMode(executionMode?: TurnExecutionMode): 'plan' | 'default' {
-  return executionMode === 'plan' ? 'plan' : 'default'
+export function resolveClaudePermissionConfig(input: {
+  executionMode?: TurnExecutionMode
+  permissionMode?: PermissionMode
+}): {
+  effectiveMode: PermissionMode
+  sdkPermissionMode: 'plan' | 'acceptEdits' | 'bypassPermissions'
+  allowDangerouslySkipPermissions: boolean
+} {
+  const effectiveMode: PermissionMode =
+    input.executionMode === 'plan' ? 'read_only' : (input.permissionMode ?? 'auto')
+  if (effectiveMode === 'read_only') {
+    return {
+      effectiveMode,
+      sdkPermissionMode: 'plan',
+      allowDangerouslySkipPermissions: false
+    }
+  }
+  if (effectiveMode === 'full_access') {
+    return {
+      effectiveMode,
+      sdkPermissionMode: 'bypassPermissions',
+      allowDangerouslySkipPermissions: true
+    }
+  }
+  return {
+    effectiveMode,
+    sdkPermissionMode: 'acceptEdits',
+    allowDangerouslySkipPermissions: false
+  }
+}
+
+export function resolveClaudePermissionMode(
+  executionMode?: TurnExecutionMode,
+  permissionMode?: PermissionMode
+): 'plan' | 'acceptEdits' | 'bypassPermissions' {
+  return resolveClaudePermissionConfig({ executionMode, permissionMode }).sdkPermissionMode
 }
 
 export function isClaudeMutatingTool(toolName: string): boolean {
@@ -616,6 +654,10 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
 
     const allowedForThread = this.sessionAlwaysAllowedTools.get(request.threadId) ?? new Set<string>()
     this.sessionAlwaysAllowedTools.set(request.threadId, allowedForThread)
+    const claudePerm = resolveClaudePermissionConfig({
+      executionMode: request.executionMode,
+      permissionMode: request.permissionMode
+    })
 
     const options: Record<string, unknown> = {
       cwd: request.cwd,
@@ -623,7 +665,8 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
       pathToClaudeCodeExecutable: probe.executablePath,
       includePartialMessages: true,
       abortController,
-      permissionMode: resolveClaudePermissionMode(request.executionMode),
+      permissionMode: claudePerm.sdkPermissionMode,
+      ...(claudePerm.allowDangerouslySkipPermissions ? { allowDangerouslySkipPermissions: true } : {}),
       canUseTool: async (
         toolName: string,
         toolInput: Record<string, unknown>
@@ -674,14 +717,24 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
             }
           }
         }
-        if (request.executionMode === 'plan' && isClaudeMutatingTool(toolName)) {
-          return {
-            behavior: 'deny',
-            message:
-              'Plan mode is strictly read-only. Do not modify files; summarize your plan or blockers instead.'
+        if (claudePerm.effectiveMode === 'read_only') {
+          if (isClaudeMutatingTool(toolName) || toolName === 'Bash') {
+            return {
+              behavior: 'deny',
+              message:
+                'Read-only mode is active. Do not modify files or execute commands; summarize your analysis or plan instead.'
+            }
           }
+          return { behavior: 'allow', updatedInput: toolInput }
+        }
+        if (claudePerm.effectiveMode === 'full_access') {
+          return { behavior: 'allow', updatedInput: toolInput }
         }
         if (allowedForThread.has(toolName)) {
+          return { behavior: 'allow', updatedInput: toolInput }
+        }
+        const command = typeof toolInput.command === 'string' ? toolInput.command : undefined
+        if (toolName !== 'Bash' || !isHighRiskShellCommand(command)) {
           return { behavior: 'allow', updatedInput: toolInput }
         }
         const summary = summarizeClaudeToolInput(toolName, toolInput)

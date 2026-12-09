@@ -11,6 +11,9 @@ export type ProviderId = (typeof CORE_PROVIDER_IDS)[number]
 
 export type EffortLevel = 'low' | 'medium' | 'high' | 'xhigh'
 
+export const PERMISSION_MODES = ['read_only', 'auto', 'full_access'] as const
+export type PermissionMode = (typeof PERMISSION_MODES)[number]
+
 export interface EffortOption {
   value: EffortLevel
   label: string
@@ -86,6 +89,7 @@ export interface ProjectPreference {
   provider: ProviderId
   modelId: string | null
   effort: EffortLevel | null
+  permissionMode?: PermissionMode
   updatedAt: number
 }
 
@@ -97,6 +101,7 @@ export interface ThreadRecord {
   provider: ProviderId
   modelId: string | null
   effort: EffortLevel | null
+  permissionMode?: PermissionMode
   nativeSessionId: string | null
   pinned: boolean
   archived: boolean
@@ -954,6 +959,7 @@ export interface AppSettings {
   defaultProvider: ProviderId
   defaultModelId: string | null
   defaultEffort: EffortLevel | null
+  defaultPermissionMode?: PermissionMode
   sendKey: 'enter' | 'mod-enter'
   fontSize: 'default' | 'comfortable'
   chatWidth: ChatWidthPreset
@@ -996,6 +1002,7 @@ export interface SendTurnInput {
   provider?: ProviderId
   modelId?: string | null
   effort?: EffortLevel | null
+  permissionMode?: PermissionMode
   executionMode?: TurnExecutionMode
 }
 

@@ -224,7 +224,7 @@ describe('WorkbenchDb Schema v4 (PM + Multi-BOT Command Center)', () => {
       // Inspect SQLite schema, version, indexes, columns, and FK integrity
       const inspect = new DatabaseSync(dbPath)
       const version = inspect.prepare('PRAGMA user_version;').get() as { user_version: number }
-      expect(version.user_version).toBe(4)
+      expect(version.user_version).toBe(5)
 
       const tables = (
         inspect

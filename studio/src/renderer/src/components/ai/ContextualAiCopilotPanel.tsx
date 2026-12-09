@@ -17,6 +17,7 @@ import {
 } from 'lucide-react'
 import type {
   EffortLevel,
+  PermissionMode,
   ProviderId,
   ResolveQuestionInput,
   ThreadKind,
@@ -40,6 +41,7 @@ import {
   EffortSlider,
   STANDARD_EFFORT_OPTIONS
 } from '@/components/composer/EffortSlider'
+import { PermissionModePicker } from '@/components/composer/PermissionModePicker'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Tooltip } from '@/components/ui/tooltip'
 import { showToast } from '@/components/ui/toast'
@@ -494,6 +496,9 @@ export function ContextualAiCopilotPanel<TPatch>({
   const [effort, setEffort] = useState<EffortLevel | null>(
     projectPref?.effort ?? settings.defaultEffort
   )
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>(
+    projectPref?.permissionMode ?? settings.defaultPermissionMode ?? 'auto'
+  )
 
   const scopeSyncKey = `${entityKey}::${existingThreadId ?? ''}`
   const [threadOverride, setThreadOverride] = useState<{
@@ -592,6 +597,7 @@ export function ContextualAiCopilotPanel<TPatch>({
         setProvider(transcript.thread.provider)
         setModelId(transcript.thread.modelId)
         setEffort(transcript.thread.effort)
+        setPermissionMode(transcript.thread.permissionMode ?? 'auto')
         const hasStreaming = shells.some((t) => t.status === 'streaming')
         setRunningThreadId(hasStreaming ? targetThreadId : null)
       })
@@ -754,6 +760,24 @@ export function ContextualAiCopilotPanel<TPatch>({
     []
   )
 
+  const handlePermissionModeChange = useCallback(
+    (nextMode: PermissionMode) => {
+      setPermissionMode(nextMode)
+      if (activeThreadIdRef.current) {
+        void window.workbenchApi.updateThreadSelection(activeThreadIdRef.current, {
+          provider,
+          modelId,
+          effort,
+          permissionMode: nextMode
+        })
+      }
+      if (nextMode === 'full_access') {
+        showToast('已切换为「全部权限」（仅当前对话生效）', 'info')
+      }
+    },
+    [effort, modelId, provider]
+  )
+
   const resolvedThreadKind: ThreadKind = threadKind ?? DEFAULT_THREAD_KIND[scope]
 
   const handleSend = useCallback(
@@ -777,6 +801,7 @@ export function ContextualAiCopilotPanel<TPatch>({
             provider,
             modelId,
             effort,
+            permissionMode,
             threadKind: resolvedThreadKind
           })
           threadId = created.id
@@ -805,7 +830,8 @@ export function ContextualAiCopilotPanel<TPatch>({
           text: compiledPrompt,
           provider,
           modelId,
-          effort
+          effort,
+          permissionMode
         })
       } catch (err) {
         const currentTid = activeThreadIdRef.current
@@ -826,6 +852,7 @@ export function ContextualAiCopilotPanel<TPatch>({
       inputText,
       isRunning,
       modelId,
+      permissionMode,
       projectId,
       provider,
       resolvedThreadKind,
@@ -1210,6 +1237,15 @@ export function ContextualAiCopilotPanel<TPatch>({
                     />
                   </PopoverContent>
                 </Popover>
+
+                <PermissionModePicker
+                  value={permissionMode}
+                  provider={provider}
+                  hasProject={Boolean(projectId)}
+                  compact
+                  disabled={isRunning}
+                  onChange={handlePermissionModeChange}
+                />
               </div>
 
               {isRunning ? (

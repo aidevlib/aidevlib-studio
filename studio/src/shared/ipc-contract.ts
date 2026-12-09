@@ -24,6 +24,8 @@ import type {
   EntityLinkFilter,
   EntityLinkRecord,
   ModelOption,
+  PERMISSION_MODES,
+  PermissionMode,
   PlanRecord,
   ProjectMilestoneRecord,
   ProjectPortfolioSummary,
@@ -77,8 +79,10 @@ export type {
   AppUpdateState,
   AppUpdateStatus,
   ClearThreadContextResult,
+  PermissionMode,
   ReleaseNoteEntry
 }
+export { PERMISSION_MODES }
 
 export const CORE_PROVIDER_IDS = [
   'antigravity',
@@ -923,6 +927,7 @@ export interface WorkbenchApi {
     provider: ProviderId
     modelId: string | null
     effort: EffortLevel | null
+    permissionMode?: PermissionMode
   }): Promise<ProjectPreference>
   updateProjectSettings(projectId: string, settingsJson: string): Promise<ProjectRecord | null>
 
@@ -934,13 +939,19 @@ export interface WorkbenchApi {
     provider?: ProviderId
     modelId?: string | null
     effort?: EffortLevel | null
+    permissionMode?: PermissionMode
     workItemId?: string | null
     threadKind?: ThreadKind
   }): Promise<ThreadRecord>
   moveThreadToProject(threadId: string, projectId: string | null): Promise<ThreadRecord | null>
   updateThreadSelection(
     threadId: string,
-    selection: { provider: ProviderId; modelId: string | null; effort: EffortLevel | null }
+    selection: {
+      provider: ProviderId
+      modelId: string | null
+      effort: EffortLevel | null
+      permissionMode?: PermissionMode
+    }
   ): Promise<ThreadRecord | null>
   renameThread(threadId: string, title: string): Promise<ThreadRecord | null>
   pinThread(threadId: string, pinned: boolean): Promise<ThreadRecord | null>

@@ -25,6 +25,7 @@ import {
 import type {
   ChatAttachment,
   EffortLevel,
+  PermissionMode,
   ProviderId,
   SlashCommandItem
 } from '@aidevlib/agent-chat-engine'
@@ -35,6 +36,7 @@ import { useWorkStore } from '@/store/work-store'
 import { hasPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { ModelPickerPopover } from './ModelPickerPopover'
 import { EffortSlider } from './EffortSlider'
+import { PermissionModePicker } from './PermissionModePicker'
 import { ContextUsageBadge } from './ContextUsageBadge'
 import { computeActiveContextUsage } from './context-usage'
 import { ImageLightbox } from '@/components/chat/ImageLightbox'
@@ -255,6 +257,7 @@ export function FloatingPillComposer({
   const threads = useWorkbenchStore((s) => s.threads)
   const activeTurns = useWorkbenchStore((s) => s.activeTurns)
   const preferencesByProject = useWorkbenchStore((s) => s.preferencesByProject)
+  const draftPermissionModeByScope = useWorkbenchStore((s) => s.draftPermissionModeByScope)
   const modelsByProvider = useWorkbenchStore((s) => s.modelsByProvider)
   const settings = useWorkbenchStore((s) => s.settings)
   const runningThreads = useWorkbenchStore((s) => s.runningThreads)
@@ -266,6 +269,7 @@ export function FloatingPillComposer({
   const stopActiveTurn = useWorkbenchStore((s) => s.stopActiveTurn)
   const clearActiveThreadContext = useWorkbenchStore((s) => s.clearActiveThreadContext)
   const updateActiveSelection = useWorkbenchStore((s) => s.updateActiveSelection)
+  const updateActivePermissionMode = useWorkbenchStore((s) => s.updateActivePermissionMode)
   const createThreadInProject = useWorkbenchStore((s) => s.createThreadInProject)
   const openCreatePrototypeDialog = useWorkbenchStore((s) => s.openCreatePrototypeDialog)
   const addProjectByDialog = useWorkbenchStore((s) => s.addProjectByDialog)
@@ -286,6 +290,13 @@ export function FloatingPillComposer({
     activeThread?.modelId ?? projectPref?.modelId ?? settings.defaultModelId
   const effort: EffortLevel | null =
     activeThread?.effort ?? projectPref?.effort ?? settings.defaultEffort
+  const scopeKey = activeProjectId ?? '__general__'
+  const permissionMode: PermissionMode =
+    activeThread?.permissionMode ??
+    draftPermissionModeByScope[scopeKey] ??
+    projectPref?.permissionMode ??
+    settings.defaultPermissionMode ??
+    'auto'
 
   const isRunning = activeThreadId ? Boolean(runningThreads[activeThreadId]) : false
   const attachments = currentDraft?.attachments ?? EMPTY_ATTACHMENTS
@@ -1767,6 +1778,20 @@ export function FloatingPillComposer({
                 </PopoverContent>
               </Popover>
             )}
+
+            <PermissionModePicker
+              value={permissionMode}
+              provider={provider}
+              hasProject={Boolean(activeProject)}
+              compact={compact}
+              disabled={isRunning}
+              onChange={(next) => {
+                void updateActivePermissionMode(next)
+                if (next === 'full_access') {
+                  showToast('已切换为「全部权限」（仅当前对话生效）', 'info')
+                }
+              }}
+            />
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">

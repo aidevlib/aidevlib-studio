@@ -20,7 +20,12 @@ import {
   Sparkles,
   Terminal
 } from 'lucide-react'
-import type { AppSettings, EffortLevel, ProviderId } from '@aidevlib/agent-chat-engine'
+import type {
+  AppSettings,
+  EffortLevel,
+  PermissionMode,
+  ProviderId
+} from '@aidevlib/agent-chat-engine'
 import { CORE_PROVIDER_IDS } from '@shared/ipc-contract'
 import {
   compareSemver,
@@ -635,6 +640,28 @@ export function SettingsDialog(): React.JSX.Element {
                       label="默认推理强度"
                       value={settings.defaultEffort ?? 'high'}
                       onChange={(defaultEffort: EffortLevel) => void updateSettings({ defaultEffort })}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4 pt-1.5">
+                    <div>
+                      <div className="text-sm font-medium text-[var(--text-primary)]">
+                        默认执行权限
+                      </div>
+                      <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                        新工程与通用对话的初始权限档位；聊天栏切换「全部权限」仅作用于当前对话
+                      </div>
+                    </div>
+                    <SegmentedOption<PermissionMode>
+                      value={settings.defaultPermissionMode ?? 'auto'}
+                      options={[
+                        { value: 'read_only', label: '只读' },
+                        { value: 'auto', label: '自动' },
+                        { value: 'full_access', label: '全部权限' }
+                      ]}
+                      onChange={(defaultPermissionMode) =>
+                        void updateSettings({ defaultPermissionMode })
+                      }
                     />
                   </div>
                 </div>

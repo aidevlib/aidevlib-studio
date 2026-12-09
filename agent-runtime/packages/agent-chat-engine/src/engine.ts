@@ -29,6 +29,7 @@ import type {
   EntityLinkRecord,
   InitialWorkItemStepInput,
   ModelOption,
+  PermissionMode,
   PlanRecord,
   ProjectMilestoneRecord,
   ProjectPortfolioSummary,
@@ -179,22 +180,26 @@ export class AgentChatEngine {
     provider: ProviderId
     modelId: string | null
     effort: EffortLevel | null
+    permissionMode: PermissionMode
   } {
+    const settings = this.db.getAppSettings()
+    const fallbackPerm: PermissionMode = settings.defaultPermissionMode ?? 'auto'
     if (projectId !== null) {
       const saved = this.db.getProjectPreference(projectId)
       if (saved) {
         return {
           provider: saved.provider,
           modelId: saved.modelId,
-          effort: saved.effort
+          effort: saved.effort,
+          permissionMode: saved.permissionMode ?? fallbackPerm
         }
       }
     }
-    const settings = this.db.getAppSettings()
     return {
       provider: settings.defaultProvider,
       modelId: settings.defaultModelId,
-      effort: settings.defaultEffort
+      effort: settings.defaultEffort,
+      permissionMode: fallbackPerm
     }
   }
 
@@ -203,6 +208,7 @@ export class AgentChatEngine {
     provider: ProviderId
     modelId: string | null
     effort: EffortLevel | null
+    permissionMode?: PermissionMode
   }): ProjectPreference {
     const saved = this.db.setProjectPreference(input)
     this.emit({ type: 'preference.updated', preference: saved })
@@ -230,6 +236,7 @@ export class AgentChatEngine {
       provider?: ProviderId
       modelId?: string | null
       effort?: EffortLevel | null
+      permissionMode?: PermissionMode
       workItemId?: string | null
       threadKind?: ThreadKind
     } = {}
@@ -246,6 +253,7 @@ export class AgentChatEngine {
     const provider = input.provider ?? pref.provider
     const modelId = input.modelId !== undefined ? input.modelId : pref.modelId
     const effort = input.effort !== undefined ? input.effort : pref.effort
+    const permissionMode = input.permissionMode ?? pref.permissionMode
 
     const thread = this.db.createThread({
       projectId,
@@ -253,6 +261,7 @@ export class AgentChatEngine {
       provider,
       modelId,
       effort,
+      permissionMode,
       workItemId,
       threadKind: input.threadKind ?? 'chat'
     })
@@ -302,7 +311,8 @@ export class AgentChatEngine {
         ? {
             provider: adoptedPref.provider,
             modelId: adoptedPref.modelId,
-            effort: adoptedPref.effort
+            effort: adoptedPref.effort,
+            permissionMode: adoptedPref.permissionMode
           }
         : {})
     })
@@ -315,7 +325,12 @@ export class AgentChatEngine {
 
   updateThreadSelection(
     threadId: string,
-    selection: { provider: ProviderId; modelId: string | null; effort: EffortLevel | null }
+    selection: {
+      provider: ProviderId
+      modelId: string | null
+      effort: EffortLevel | null
+      permissionMode?: PermissionMode
+    }
   ): ThreadRecord | null {
     const existing = this.db.getThread(threadId)
     if (!existing) return null
@@ -326,22 +341,30 @@ export class AgentChatEngine {
       provider: selection.provider,
       modelId: selection.modelId,
       effort: selection.effort,
+      ...(selection.permissionMode !== undefined ? { permissionMode: selection.permissionMode } : {}),
       ...(providerChanged ? { nativeSessionId: null } : {})
     })
 
     if (updated) {
+      // Never promote full_access to project/global default when switching in a thread
+      const persistPerm =
+        selection.permissionMode !== undefined && selection.permissionMode !== 'full_access'
+          ? selection.permissionMode
+          : undefined
       if (updated.projectId !== null) {
         this.setProjectPreference({
           projectId: updated.projectId,
           provider: selection.provider,
           modelId: selection.modelId,
-          effort: selection.effort
+          effort: selection.effort,
+          ...(persistPerm !== undefined ? { permissionMode: persistPerm } : {})
         })
       } else {
         this.db.updateAppSettings({
           defaultProvider: selection.provider,
           defaultModelId: selection.modelId,
-          defaultEffort: selection.effort
+          defaultEffort: selection.effort,
+          ...(persistPerm !== undefined ? { defaultPermissionMode: persistPerm } : {})
         })
       }
       this.emit({ type: 'thread.updated', thread: updated })
@@ -736,6 +759,10 @@ export class AgentChatEngine {
     const provider = input.provider ?? thread.provider
     const modelId = input.modelId !== undefined ? input.modelId : thread.modelId
     const effort = input.effort !== undefined ? input.effort : thread.effort
+    const threadPermissionMode: PermissionMode =
+      input.permissionMode ?? thread.permissionMode ?? 'auto'
+    const effectivePermissionMode: PermissionMode =
+      input.executionMode === 'plan' ? 'read_only' : threadPermissionMode
     const providerChanged = provider !== thread.provider
 
     // Auto-title on first user message & persist preference immediately
@@ -745,22 +772,29 @@ export class AgentChatEngine {
         provider,
         modelId,
         effort,
+        ...(input.executionMode !== 'plan' ? { permissionMode: threadPermissionMode } : {}),
         ...(providerChanged ? { nativeSessionId: null } : {}),
         ...(shouldAutoTitle ? { title: deriveInitialThreadTitle(input.text) } : {})
       }) ?? thread
 
+    const persistPerm =
+      input.executionMode !== 'plan' && threadPermissionMode !== 'full_access'
+        ? threadPermissionMode
+        : undefined
     if (project) {
       this.setProjectPreference({
         projectId: project.id,
         provider,
         modelId,
-        effort
+        effort,
+        ...(persistPerm !== undefined ? { permissionMode: persistPerm } : {})
       })
     } else {
       this.db.updateAppSettings({
         defaultProvider: provider,
         defaultModelId: modelId,
-        defaultEffort: effort
+        defaultEffort: effort,
+        ...(persistPerm !== undefined ? { defaultPermissionMode: persistPerm } : {})
       })
     }
     this.emit({ type: 'thread.updated', thread: updatedThread })
@@ -814,6 +848,7 @@ export class AgentChatEngine {
       provider,
       modelId,
       effort,
+      permissionMode: effectivePermissionMode,
       executionMode: input.executionMode ?? 'default',
       abortController,
       startedAt
@@ -934,6 +969,7 @@ export class AgentChatEngine {
     provider: ProviderId
     modelId: string | null
     effort: EffortLevel | null
+    permissionMode: PermissionMode
     executionMode: TurnExecutionMode
     abortController: AbortController
     startedAt: number
@@ -945,6 +981,7 @@ export class AgentChatEngine {
       provider,
       modelId,
       effort,
+      permissionMode,
       executionMode,
       abortController,
       startedAt
@@ -1064,6 +1101,7 @@ export class AgentChatEngine {
         attachments: args.attachments ?? [],
         modelId,
         effort,
+        permissionMode,
         executionMode,
         nativeSessionId: thread.nativeSessionId,
         signal: abortController.signal,

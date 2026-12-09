@@ -8,6 +8,7 @@ import type {
   EffortLevel,
   EngineStreamEvent,
   ModelOption,
+  PermissionMode,
   ProjectPreference,
   ProjectRecord,
   PrototypeRecord,
@@ -137,6 +138,7 @@ interface WorkbenchState {
   explorerFocusFile: string | null
   composerDraftsByKey: Record<string, ComposerDraftEntry>
   composerDraftSeed: { text: string; nonce: number } | null
+  draftPermissionModeByScope: Record<string, PermissionMode>
   previewTarget: PreviewTarget | null
 
   // Actions
@@ -146,14 +148,19 @@ interface WorkbenchState {
   selectProject: (projectId: string) => Promise<void>
   setActiveProjectScope: (projectId: string | null) => void
   selectThread: (threadId: string) => Promise<void>
-  createThreadInProject: (projectId: string | null) => Promise<ThreadRecord>
+  createThreadInProject: (
+    projectId: string | null,
+    options?: { permissionMode?: PermissionMode }
+  ) => Promise<ThreadRecord>
   upsertThreadRecord: (thread: ThreadRecord) => void
   moveThreadToProject: (threadId: string, projectId: string | null) => Promise<ThreadRecord | null>
   updateActiveSelection: (selection: {
     provider: ProviderId
     modelId: string | null
     effort: EffortLevel | null
+    permissionMode?: PermissionMode
   }) => Promise<void>
+  updateActivePermissionMode: (permissionMode: PermissionMode) => Promise<void>
   renameThread: (threadId: string, title: string) => Promise<void>
   pinThread: (threadId: string, pinned: boolean) => Promise<void>
   deleteThread: (threadId: string) => Promise<void>
@@ -239,6 +246,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   defaultProvider: 'antigravity',
   defaultModelId: null,
   defaultEffort: 'high',
+  defaultPermissionMode: 'auto',
   sendKey: 'enter',
   fontSize: 'default',
   chatWidth: 'wide',
@@ -632,6 +640,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   explorerFocusFile: null,
   composerDraftsByKey: loadPersistedComposerDrafts(),
   composerDraftSeed: null,
+  draftPermissionModeByScope: {},
   previewTarget: null,
 
   bootstrap: async () => {
@@ -868,7 +877,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     })
   },
 
-  createThreadInProject: async (projectId) => {
+  createThreadInProject: async (projectId, options) => {
     const normalizedProjectId = projectId ?? null
     const scopeKey = normalizedProjectId ?? '__general__'
     const inflight = inflightCreateThreadByScope.get(scopeKey)
@@ -912,7 +921,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         return get().threads.find((t) => t.id === existingEmpty.id) ?? existingEmpty
       }
 
-      const thread = await window.workbenchApi.createThread({ projectId: normalizedProjectId })
+      const thread = await window.workbenchApi.createThread({
+        projectId: normalizedProjectId,
+        ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {})
+      })
       set((s) => ({
         threads: sortThreads([thread, ...s.threads.filter((t) => t.id !== thread.id)]),
         turnCountByThread: { ...s.turnCountByThread, [thread.id]: 0 },
@@ -980,6 +992,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   updateActiveSelection: async (selection) => {
     const state = get()
     void get().ensureProviderModels(selection.provider)
+    const persistPerm =
+      selection.permissionMode !== undefined && selection.permissionMode !== 'full_access'
+        ? selection.permissionMode
+        : undefined
     if (state.activeThreadId) {
       const updated = await window.workbenchApi.updateThreadSelection(
         state.activeThreadId,
@@ -991,20 +1007,64 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         }))
       }
     } else if (state.activeProjectId) {
+      if (selection.permissionMode) {
+        const scopeKey = state.activeProjectId
+        set((s) => ({
+          draftPermissionModeByScope: {
+            ...s.draftPermissionModeByScope,
+            [scopeKey]: selection.permissionMode!
+          }
+        }))
+      }
       const pref = await window.workbenchApi.setProjectPreference({
         projectId: state.activeProjectId,
-        ...selection
+        provider: selection.provider,
+        modelId: selection.modelId,
+        effort: selection.effort,
+        ...(persistPerm !== undefined ? { permissionMode: persistPerm } : {})
       })
       set((s) => ({
         preferencesByProject: { ...s.preferencesByProject, [pref.projectId]: pref }
       }))
     } else {
+      if (selection.permissionMode) {
+        set((s) => ({
+          draftPermissionModeByScope: {
+            ...s.draftPermissionModeByScope,
+            __general__: selection.permissionMode!
+          }
+        }))
+      }
       await get().updateSettings({
         defaultProvider: selection.provider,
         defaultModelId: selection.modelId,
-        defaultEffort: selection.effort ?? state.settings.defaultEffort
+        defaultEffort: selection.effort ?? state.settings.defaultEffort,
+        ...(persistPerm !== undefined ? { defaultPermissionMode: persistPerm } : {})
       })
     }
+  },
+
+  updateActivePermissionMode: async (permissionMode) => {
+    const state = get()
+    const activeThread = state.activeThreadId
+      ? state.threads.find((t) => t.id === state.activeThreadId) ?? null
+      : null
+    const projectPref = state.activeProjectId
+      ? state.preferencesByProject[state.activeProjectId]
+      : undefined
+    const provider: ProviderId =
+      activeThread?.provider ?? projectPref?.provider ?? state.settings.defaultProvider
+    const modelId: string | null =
+      activeThread?.modelId ?? projectPref?.modelId ?? state.settings.defaultModelId
+    const effort: EffortLevel | null =
+      activeThread?.effort ?? projectPref?.effort ?? state.settings.defaultEffort
+
+    await get().updateActiveSelection({
+      provider,
+      modelId,
+      effort,
+      permissionMode
+    })
   },
 
   renameThread: async (threadId, title) => {
@@ -1067,21 +1127,40 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (!trimmed && attachments.length === 0) return
 
     let { activeThreadId } = get()
-    const { activeProjectId } = get()
+    const { activeProjectId, draftPermissionModeByScope, preferencesByProject, settings } = get()
+    const scopeKey = activeProjectId ?? '__general__'
+    const draftPerm = draftPermissionModeByScope[scopeKey]
     const preSendDraftKey = getComposerDraftKey(activeThreadId, activeProjectId)
     if (!activeThreadId) {
-      const created = await get().createThreadInProject(activeProjectId)
+      const projectPref = activeProjectId ? preferencesByProject[activeProjectId] : undefined
+      const initialPerm: PermissionMode =
+        draftPerm ?? projectPref?.permissionMode ?? settings.defaultPermissionMode ?? 'auto'
+      const created = await get().createThreadInProject(activeProjectId, {
+        permissionMode: initialPerm
+      })
       activeThreadId = created.id
+      if (draftPerm) {
+        set((s) => {
+          const next = { ...s.draftPermissionModeByScope }
+          delete next[scopeKey]
+          return { draftPermissionModeByScope: next }
+        })
+      }
     }
 
     const thread = get().threads.find((t) => t.id === activeThreadId)
+    const projectPref = activeProjectId ? preferencesByProject[activeProjectId] : undefined
+    const effectivePermissionMode: PermissionMode =
+      thread?.permissionMode ?? draftPerm ?? projectPref?.permissionMode ?? settings.defaultPermissionMode ?? 'auto'
+
     await window.workbenchApi.sendTurn({
       threadId: activeThreadId,
       text: trimmed,
       attachments,
       provider: thread?.provider,
       modelId: thread?.modelId,
-      effort: thread?.effort
+      effort: thread?.effort,
+      permissionMode: effectivePermissionMode
     })
     const sentThreadId = activeThreadId
     set((s) => {

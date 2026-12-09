@@ -8,6 +8,7 @@ import type {
   ChatAttachment,
   EffortLevel,
   ModelOption,
+  PermissionMode,
   ProviderId,
   ProviderProbeInfo,
   QuestionAnswer,
@@ -98,6 +99,7 @@ export interface AdapterRunTurnRequest {
   attachments: ChatAttachment[]
   modelId: string | null
   effort: EffortLevel | null
+  permissionMode?: PermissionMode
   executionMode?: TurnExecutionMode
   nativeSessionId: string | null
   signal: AbortSignal
@@ -256,4 +258,25 @@ export function resolveSafeSpawnCwd(rawCwd?: string | null): string {
     return candidate
   }
   return homedir()
+}
+
+const HIGH_RISK_SHELL_PATTERNS: readonly RegExp[] = [
+  /(?:^|\s|;|&&|\|\|)sudo\b/i,
+  /\brm\s+-[a-z]*[rf][a-z]*\s+(?:\/(?:\*|\s|$)|~(?:\/|\s|$)|\$HOME\b)/i,
+  /\b(?:mkfs(?:\.[a-z0-9]+)?|dd\s+if=|shutdown|reboot|halt|poweroff)\b/i,
+  /\bchmod\s+-R\s+777\b/i,
+  /\bgit\s+push\s+(?:--force|-f)\b/i,
+  /\bgit\s+reset\s+--hard\b/i,
+  /\b(?:curl|wget)\b[^|\n]*\|\s*(?:ba|z)?sh\b/i
+]
+
+/**
+ * Identifies destructive or privilege-escalating shell commands that should still
+ * prompt the user in `auto` mode instead of executing silently.
+ */
+export function isHighRiskShellCommand(command?: string): boolean {
+  if (!command || typeof command !== 'string') return false
+  const trimmed = command.trim()
+  if (!trimmed) return false
+  return HIGH_RISK_SHELL_PATTERNS.some((pattern) => pattern.test(trimmed))
 }

@@ -552,7 +552,7 @@ describe('WorkbenchDb (node:sqlite WAL)', () => {
 
       const inspect = new DatabaseSync(dbPath)
       const version = inspect.prepare('PRAGMA user_version;').get() as { user_version: number }
-      expect(version.user_version).toBe(4)
+      expect(version.user_version).toBe(5)
 
       const tables = (
         inspect
@@ -1193,7 +1193,7 @@ describe('WorkbenchDb (node:sqlite WAL)', () => {
 
       const inspect = new DatabaseSync(dbPath)
       const version = inspect.prepare('PRAGMA user_version;').get() as { user_version: number }
-      expect(version.user_version).toBe(4)
+      expect(version.user_version).toBe(5)
       const tables = (
         inspect
           .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
@@ -1444,6 +1444,107 @@ describe('WorkbenchDb (node:sqlite WAL)', () => {
       expect(transcript?.turns[2]?.userText).toBe('context_cleared')
       expect(transcript?.turns[2]?.usage?.contextTokens).toBe(5200)
       await reloaded.dispose()
+    } finally {
+      vi.restoreAllMocks()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('persists 3-tier permissionMode across threads, preferences, and plan overrides without leaking full_access', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'workbench-permission-mode-'))
+    const dbPath = join(dir, 'workbench.db')
+    const seenPermissions: Array<string | undefined> = []
+
+    const fakeAdapter: StructuredAgentAdapter = {
+      providerId: 'claude',
+      probe: async () => ({
+        id: 'claude',
+        name: 'Claude Code',
+        command: 'claude',
+        installed: true,
+        executablePath: '/usr/local/bin/claude',
+        version: '1.0.0',
+        installHint: '',
+        supportsImages: true,
+        probedAt: Date.now()
+      }),
+      listModels: async () => [],
+      runTurn: async (req) => {
+        seenPermissions.push(req.permissionMode)
+        req.callbacks.onTextDelta('ok')
+        return { stopped: false, nativeSessionId: 'sess-perm-1', usage: null }
+      },
+      disposeAll: async () => {}
+    }
+
+    try {
+      const spy = vi.spyOn(ProviderRegistry.prototype, 'get').mockReturnValue(fakeAdapter)
+      const engine = new AgentChatEngine({ dbPath })
+
+      const project = engine.addProject('/tmp/perm-proj', 'PermProj')
+      engine.updateAppSettings({ defaultPermissionMode: 'read_only' })
+      expect(engine.getAppSettings().defaultPermissionMode).toBe('read_only')
+
+      // New thread in project inherits app default when project preference has not been set
+      const thread1 = engine.createThread({ projectId: project.id })
+      expect(thread1.permissionMode).toBe('read_only')
+
+      // Switching to auto updates both thread and project preference
+      const updatedAuto = engine.updateThreadSelection(thread1.id, {
+        provider: 'claude',
+        modelId: 'sonnet',
+        effort: 'high',
+        permissionMode: 'auto'
+      })
+      expect(updatedAuto?.permissionMode).toBe('auto')
+      expect(engine.getEffectiveProjectPreference(project.id).permissionMode).toBe('auto')
+
+      // Switching to full_access updates ONLY the thread, NOT project preference or app settings
+      const updatedFull = engine.updateThreadSelection(thread1.id, {
+        provider: 'claude',
+        modelId: 'sonnet',
+        effort: 'high',
+        permissionMode: 'full_access'
+      })
+      expect(updatedFull?.permissionMode).toBe('full_access')
+      expect(engine.getEffectiveProjectPreference(project.id).permissionMode).toBe('auto')
+      expect(engine.getAppSettings().defaultPermissionMode).toBe('read_only')
+
+      // Sending a turn with executionMode: 'plan' enforces read_only for that turn
+      // without downgrading thread1.permissionMode from full_access
+      const waitTurn = (): Promise<void> =>
+        new Promise((resolve, reject) => {
+          const off = engine.onEvent((ev) => {
+            if (ev.type === 'turn.completed' && ev.threadId === thread1.id) {
+              off()
+              resolve()
+            } else if (ev.type === 'turn.failed' && ev.threadId === thread1.id) {
+              off()
+              reject(new Error(ev.message))
+            }
+          })
+        })
+
+      const p1 = waitTurn()
+      await engine.sendTurn({ threadId: thread1.id, text: 'plan check', executionMode: 'plan' })
+      await p1
+      expect(seenPermissions[0]).toBe('read_only')
+      expect(engine.getThread(thread1.id)?.permissionMode).toBe('full_access')
+
+      const p2 = waitTurn()
+      await engine.sendTurn({ threadId: thread1.id, text: 'normal run' })
+      await p2
+      expect(seenPermissions[1]).toBe('full_access')
+
+      await engine.dispose()
+      spy.mockRestore()
+
+      // Reopen DB and verify thread & preference persistence survived reload
+      const reopened = new AgentChatEngine({ dbPath })
+      expect(reopened.getThread(thread1.id)?.permissionMode).toBe('full_access')
+      expect(reopened.getEffectiveProjectPreference(project.id).permissionMode).toBe('auto')
+      expect(reopened.getAppSettings().defaultPermissionMode).toBe('read_only')
+      await reopened.dispose()
     } finally {
       vi.restoreAllMocks()
       rmSync(dir, { recursive: true, force: true })

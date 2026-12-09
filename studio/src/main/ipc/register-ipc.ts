@@ -24,6 +24,7 @@ import type {
   CreateWorkItemStepInput,
   EffortLevel,
   EntityLinkFilter,
+  PermissionMode,
   PlanRecord,
   ProviderId,
   ReorderWorkItemEntry,
@@ -262,6 +263,7 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
         provider: ProviderId
         modelId: string | null
         effort: EffortLevel | null
+        permissionMode?: PermissionMode
       }
     ) => {
       return engine.setProjectPreference(input)
@@ -284,6 +286,7 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
         provider?: ProviderId
         modelId?: string | null
         effort?: EffortLevel | null
+        permissionMode?: PermissionMode
         workItemId?: string | null
         threadKind?: ThreadKind
       }
@@ -299,7 +302,12 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
     (
       _e,
       threadId: string,
-      selection: { provider: ProviderId; modelId: string | null; effort: EffortLevel | null }
+      selection: {
+        provider: ProviderId
+        modelId: string | null
+        effort: EffortLevel | null
+        permissionMode?: PermissionMode
+      }
     ) => engine.updateThreadSelection(threadId, selection)
   )
   ipcMain.handle('threads:rename', (_e, threadId: string, title: string) =>

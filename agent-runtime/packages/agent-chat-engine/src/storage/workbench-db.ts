@@ -35,6 +35,7 @@ import type {
   EntityLinkRecord,
   InitialWorkItemStepInput,
   MilestoneStatus,
+  PermissionMode,
   PlanRecord,
   PlanStatus,
   ProjectMilestoneRecord,
@@ -595,11 +596,20 @@ const VALID_WORK_ITEM_PRIORITIES: ReadonlySet<string> = new Set(['p0', 'p1', 'p2
 
 const VALID_STEP_MARKERS: ReadonlySet<string> = new Set(['manual', 'file_sync', 'agent_mcp'])
 
+const VALID_PERMISSION_MODES: ReadonlySet<string> = new Set(['read_only', 'auto', 'full_access'])
+
+function normalizePermissionMode(raw: unknown, fallback: PermissionMode = 'auto'): PermissionMode {
+  return typeof raw === 'string' && VALID_PERMISSION_MODES.has(raw)
+    ? (raw as PermissionMode)
+    : fallback
+}
+
 const DEFAULT_APP_SETTINGS: AppSettings = {
   theme: 'dark',
   defaultProvider: 'antigravity',
   defaultModelId: null,
   defaultEffort: 'high',
+  defaultPermissionMode: 'auto',
   sendKey: 'enter',
   fontSize: 'default',
   chatWidth: 'wide',
@@ -636,6 +646,7 @@ export class WorkbenchDb {
     this.migrateSchemaV2()
     this.migrateSchemaV3()
     this.migrateSchemaV4()
+    this.migrateSchemaV5()
   }
 
   private withTransaction<T>(fn: () => T): T {
@@ -746,6 +757,28 @@ export class WorkbenchDb {
         | undefined
       if (Number(versionRow?.user_version ?? 0) < 4) {
         this.db.exec('PRAGMA user_version = 4;')
+      }
+    })
+  }
+
+  private migrateSchemaV5(): void {
+    this.withTransaction(() => {
+      if (!this.hasColumn('project_preferences', 'permission_mode')) {
+        this.db.exec(
+          `ALTER TABLE project_preferences ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'auto';`
+        )
+      }
+      if (!this.hasColumn('threads', 'permission_mode')) {
+        this.db.exec(
+          `ALTER TABLE threads ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'auto';`
+        )
+      }
+
+      const versionRow = this.db.prepare('PRAGMA user_version;').get() as
+        | { user_version?: number }
+        | undefined
+      if (Number(versionRow?.user_version ?? 0) < 5) {
+        this.db.exec('PRAGMA user_version = 5;')
       }
     })
   }
@@ -971,7 +1004,7 @@ export class WorkbenchDb {
   getProjectPreference(projectId: string): ProjectPreference | null {
     const row = this.db
       .prepare(
-        `SELECT project_id, provider, model_id, effort, updated_at
+        `SELECT project_id, provider, model_id, effort, permission_mode, updated_at
          FROM project_preferences WHERE project_id = ?`
       )
       .get(projectId) as Record<string, unknown> | undefined
@@ -983,6 +1016,7 @@ export class WorkbenchDb {
       provider: row.provider as ProviderId,
       modelId: typeof row.model_id === 'string' ? row.model_id : null,
       effort: typeof row.effort === 'string' ? (row.effort as EffortLevel) : null,
+      permissionMode: normalizePermissionMode(row.permission_mode),
       updatedAt: Number(row.updated_at)
     }
   }
@@ -990,7 +1024,7 @@ export class WorkbenchDb {
   listProjectPreferences(): ProjectPreference[] {
     const rows = this.db
       .prepare(
-        `SELECT project_id, provider, model_id, effort, updated_at FROM project_preferences`
+        `SELECT project_id, provider, model_id, effort, permission_mode, updated_at FROM project_preferences`
       )
       .all() as Array<Record<string, unknown>>
     return rows.map((row) => ({
@@ -998,6 +1032,7 @@ export class WorkbenchDb {
       provider: row.provider as ProviderId,
       modelId: typeof row.model_id === 'string' ? row.model_id : null,
       effort: typeof row.effort === 'string' ? (row.effort as EffortLevel) : null,
+      permissionMode: normalizePermissionMode(row.permission_mode),
       updatedAt: Number(row.updated_at)
     }))
   }
@@ -1007,24 +1042,32 @@ export class WorkbenchDb {
     provider: ProviderId
     modelId: string | null
     effort: EffortLevel | null
+    permissionMode?: PermissionMode
   }): ProjectPreference {
     const updatedAt = Date.now()
+    const existing = input.permissionMode === undefined ? this.getProjectPreference(input.projectId) : null
+    const permissionMode = normalizePermissionMode(
+      input.permissionMode ?? existing?.permissionMode,
+      'auto'
+    )
     this.db
       .prepare(
-        `INSERT INTO project_preferences (project_id, provider, model_id, effort, updated_at)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO project_preferences (project_id, provider, model_id, effort, permission_mode, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(project_id) DO UPDATE SET
            provider = excluded.provider,
            model_id = excluded.model_id,
            effort = excluded.effort,
+           permission_mode = excluded.permission_mode,
            updated_at = excluded.updated_at`
       )
-      .run(input.projectId, input.provider, input.modelId, input.effort, updatedAt)
+      .run(input.projectId, input.provider, input.modelId, input.effort, permissionMode, updatedAt)
     return {
       projectId: input.projectId,
       provider: input.provider,
       modelId: input.modelId,
       effort: input.effort,
+      permissionMode,
       updatedAt
     }
   }
@@ -1081,20 +1124,22 @@ export class WorkbenchDb {
     provider: ProviderId
     modelId: string | null
     effort: EffortLevel | null
+    permissionMode?: PermissionMode
     workItemId?: string | null
     threadKind?: ThreadKind
   }): ThreadRecord {
     const id = randomUUID()
     const now = Date.now()
     const title = input.title?.trim() || '新对话'
+    const permissionMode = normalizePermissionMode(input.permissionMode, 'auto')
     const workItemId = input.workItemId ?? null
     const threadKind: ThreadKind = input.threadKind ?? 'chat'
     this.db
       .prepare(
         `INSERT INTO threads (
-           id, project_id, title, title_source, provider, model_id, effort,
+           id, project_id, title, title_source, provider, model_id, effort, permission_mode,
            native_session_id, pinned, archived, work_item_id, thread_kind, created_at, updated_at
-         ) VALUES (?, ?, ?, 'auto', ?, ?, ?, NULL, 0, 0, ?, ?, ?, ?)`
+         ) VALUES (?, ?, ?, 'auto', ?, ?, ?, ?, NULL, 0, 0, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -1103,6 +1148,7 @@ export class WorkbenchDb {
         input.provider,
         input.modelId,
         input.effort,
+        permissionMode,
         workItemId,
         threadKind,
         now,
@@ -1116,6 +1162,7 @@ export class WorkbenchDb {
       provider: input.provider,
       modelId: input.modelId,
       effort: input.effort,
+      permissionMode,
       nativeSessionId: null,
       pinned: false,
       archived: false,
@@ -1135,6 +1182,7 @@ export class WorkbenchDb {
       provider: ProviderId
       modelId: string | null
       effort: EffortLevel | null
+      permissionMode: PermissionMode
       nativeSessionId: string | null
       pinned: boolean
       archived: boolean
@@ -1155,6 +1203,9 @@ export class WorkbenchDb {
       ...(patch.provider !== undefined ? { provider: patch.provider } : {}),
       ...(patch.modelId !== undefined ? { modelId: patch.modelId } : {}),
       ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+      ...(patch.permissionMode !== undefined
+        ? { permissionMode: normalizePermissionMode(patch.permissionMode, current.permissionMode ?? 'auto') }
+        : {}),
       ...(patch.nativeSessionId !== undefined ? { nativeSessionId: patch.nativeSessionId } : {}),
       ...(patch.pinned !== undefined ? { pinned: patch.pinned } : {}),
       ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
@@ -1166,7 +1217,7 @@ export class WorkbenchDb {
       .prepare(
         `UPDATE threads
          SET project_id = ?, title = ?, title_source = ?, provider = ?, model_id = ?, effort = ?,
-             native_session_id = ?, pinned = ?, archived = ?, work_item_id = ?, thread_kind = ?,
+             permission_mode = ?, native_session_id = ?, pinned = ?, archived = ?, work_item_id = ?, thread_kind = ?,
              updated_at = ?
          WHERE id = ?`
       )
@@ -1177,6 +1228,7 @@ export class WorkbenchDb {
         next.provider,
         next.modelId,
         next.effort,
+        normalizePermissionMode(next.permissionMode, 'auto'),
         next.nativeSessionId,
         next.pinned ? 1 : 0,
         next.archived ? 1 : 0,
@@ -3639,16 +3691,23 @@ export class WorkbenchDb {
     if (!row) {
       return { ...DEFAULT_APP_SETTINGS }
     }
+    const parsed = parseJson<Partial<AppSettings>>(row.value_json, {})
     return {
       ...DEFAULT_APP_SETTINGS,
-      ...parseJson<Partial<AppSettings>>(row.value_json, {})
+      ...parsed,
+      defaultPermissionMode: normalizePermissionMode(parsed.defaultPermissionMode, 'auto')
     }
   }
 
   updateAppSettings(patch: Partial<AppSettings>): AppSettings {
+    const current = this.getAppSettings()
     const next: AppSettings = {
-      ...this.getAppSettings(),
-      ...patch
+      ...current,
+      ...patch,
+      defaultPermissionMode: normalizePermissionMode(
+        patch.defaultPermissionMode ?? current.defaultPermissionMode,
+        'auto'
+      )
     }
     const now = Date.now()
     this.db
@@ -3685,6 +3744,7 @@ export class WorkbenchDb {
       provider: row.provider as ProviderId,
       modelId: typeof row.model_id === 'string' ? row.model_id : null,
       effort: typeof row.effort === 'string' ? (row.effort as EffortLevel) : null,
+      permissionMode: normalizePermissionMode(row.permission_mode),
       nativeSessionId: typeof row.native_session_id === 'string' ? row.native_session_id : null,
       pinned: Number(row.pinned) === 1,
       archived: Number(row.archived) === 1,

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import type {
   ApprovalMeta,
   ModelOption,
+  PermissionMode,
   ProviderProbeInfo,
   QuestionAnswer,
   QuestionField,
@@ -140,15 +141,37 @@ export function parseCodexUsageNotification(
 const CODEX_PLAN_PROMPT_PREFIX =
   '[PLAN MODE · STRICTLY READ-ONLY] Analyze the codebase and formulate a concrete plan or structured blockers. Do NOT edit files or run mutating commands.'
 
+export function resolveCodexPermissionConfig(input: {
+  executionMode?: TurnExecutionMode
+  permissionMode?: PermissionMode
+}): {
+  effectiveMode: PermissionMode
+  sandbox: 'read-only' | 'workspace-write' | 'danger-full-access'
+  approvalPolicy: 'on-request' | 'never'
+} {
+  const effectiveMode: PermissionMode =
+    input.executionMode === 'plan' ? 'read_only' : (input.permissionMode ?? 'auto')
+  if (effectiveMode === 'read_only') {
+    return { effectiveMode, sandbox: 'read-only', approvalPolicy: 'on-request' }
+  }
+  if (effectiveMode === 'full_access') {
+    return { effectiveMode, sandbox: 'danger-full-access', approvalPolicy: 'never' }
+  }
+  return { effectiveMode, sandbox: 'workspace-write', approvalPolicy: 'never' }
+}
+
 export function buildCodexThreadStartParams(input: {
   cwd: string
   modelId?: string | null
   executionMode?: TurnExecutionMode
+  permissionMode?: PermissionMode
 }): Record<string, unknown> {
+  const perm = resolveCodexPermissionConfig(input)
   return {
     cwd: input.cwd,
     ...(input.modelId ? { model: input.modelId } : {}),
-    ...(input.executionMode === 'plan' ? { sandbox: 'read-only' } : {})
+    sandbox: perm.sandbox,
+    approvalPolicy: perm.approvalPolicy
   }
 }
 
@@ -158,9 +181,11 @@ export function buildCodexTurnStartParams(input: {
   modelId?: string | null
   effort?: string | null
   executionMode?: TurnExecutionMode
+  permissionMode?: PermissionMode
 }): Record<string, unknown> {
+  const perm = resolveCodexPermissionConfig(input)
   const effectiveText =
-    input.executionMode === 'plan'
+    perm.effectiveMode === 'read_only'
       ? `${CODEX_PLAN_PROMPT_PREFIX}\n\n${input.text}`
       : input.text
   return {
@@ -168,7 +193,8 @@ export function buildCodexTurnStartParams(input: {
     input: [{ type: 'text', text: effectiveText }],
     ...(input.modelId ? { model: input.modelId } : {}),
     ...(input.effort ? { effort: input.effort } : {}),
-    ...(input.executionMode === 'plan' ? { sandbox: 'read-only' } : {})
+    sandbox: perm.sandbox,
+    approvalPolicy: perm.approvalPolicy
   }
 }
 
@@ -227,6 +253,11 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
     let activeTurnId: string | null = null
     let stopped = false
     let latestUsage: TurnUsage | null = null
+
+    const codexPerm = resolveCodexPermissionConfig({
+      executionMode: request.executionMode,
+      permissionMode: request.permissionMode
+    })
 
     const peer = new AcpJsonRpcPeer(child.stdout, child.stdin, {
       onNotification: (method, params) => {
@@ -359,8 +390,11 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
           return { action: 'decline', content: null, _meta: null }
         }
         if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
-          if (request.executionMode === 'plan' && method === 'item/fileChange/requestApproval') {
+          if (codexPerm.effectiveMode === 'read_only' && method === 'item/fileChange/requestApproval') {
             return { decision: 'decline' }
+          }
+          if (codexPerm.effectiveMode === 'full_access') {
+            return { decision: 'acceptForSession' }
           }
           const rec = asRecord(params)
           const requestId = randomUUID()
@@ -407,7 +441,16 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
 
       if (resolvedThreadId) {
         const resumed = asRecord(
-          await peer.request('thread/resume', { threadId: resolvedThreadId, cwd: request.cwd }, 15_000)
+          await peer.request(
+            'thread/resume',
+            {
+              threadId: resolvedThreadId,
+              cwd: request.cwd,
+              sandbox: codexPerm.sandbox,
+              approvalPolicy: codexPerm.approvalPolicy
+            },
+            15_000
+          )
         )
         const threadObj = asRecord(resumed?.thread)
         if (typeof threadObj?.id === 'string') {
@@ -420,7 +463,8 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
             buildCodexThreadStartParams({
               cwd: request.cwd,
               modelId: request.modelId,
-              executionMode: request.executionMode
+              executionMode: request.executionMode,
+              permissionMode: request.permissionMode
             }),
             15_000
           )
@@ -439,7 +483,8 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
             text: request.text,
             modelId: request.modelId,
             effort: request.effort,
-            executionMode: request.executionMode
+            executionMode: request.executionMode,
+            permissionMode: request.permissionMode
           }),
           15_000
         )
