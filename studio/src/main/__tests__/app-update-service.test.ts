@@ -91,6 +91,39 @@ describe('changelog-utils & AppUpdateService', () => {
     ).toContain('### v0.2.0\nAdded updater')
   })
 
+  it('converts GitHub/electron-updater HTML release notes to clean Markdown while preserving native Markdown', () => {
+    const htmlNotes = [
+      '<h3>新增</h3>',
+      '<ul>',
+      '<li><strong>交互式 Agent 提问</strong>：在 <code>agent-chat-engine</code> 中新增 <code>QuestionInlineCard</code>，支持 <em>多选</em> &amp; 自定义。</li>',
+      '<li>支持 <a href="https://github.com/aidevlib/aidevlib-studio">查看仓库</a> &lt;br&gt; 自动换行</li>',
+      '</ul>',
+      '<hr />',
+      '<ol><li>第一步</li><li>第二步</li></ol>',
+      '<blockquote><p>注意事项：<code>v0.2.0</code></p></blockquote>',
+      '<pre><code>xattr -cr /Applications/AiDevLib.app</code></pre>'
+    ].join('\n')
+
+    const converted = normalizeReleaseNotesBody(htmlNotes)
+    expect(converted).not.toMatch(/<\/?(?:h3|ul|ol|li|strong|code|blockquote|pre|a|em)\b/i)
+    expect(converted).toContain('### 新增')
+    expect(converted).toContain(
+      '- **交互式 Agent 提问**：在 `agent-chat-engine` 中新增 `QuestionInlineCard`，支持 *多选* & 自定义。'
+    )
+    expect(converted).toContain('- 支持 [查看仓库](https://github.com/aidevlib/aidevlib-studio) <br> 自动换行')
+    expect(converted).toContain('1. 第一步\n2. 第二步')
+    expect(converted).toContain('> 注意事项：`v0.2.0`')
+    expect(converted).toContain('```\nxattr -cr /Applications/AiDevLib.app\n```')
+
+    const arrayHtml = normalizeReleaseNotesBody([
+      { version: 'v0.2.0', note: '<h3>优化与修复</h3><ul><li>修复 <code>&lt;br&gt;</code> 外露</li></ul>' }
+    ])
+    expect(arrayHtml).toBe('### v0.2.0\n### 优化与修复\n\n- 修复 `<br>` 外露')
+
+    const nativeMarkdown = '### 新增\n- 修复 `<br>` 与 `<div>` 原样外露问题'
+    expect(normalizeReleaseNotesBody(nativeMarkdown)).toBe(nativeMarkdown)
+  })
+
   it('detects newer GitHub Releases, merges bundled changelog, and persists preferences', async () => {
     const changelogPath = join(tempDir, 'CHANGELOG.md')
     await writeFile(changelogPath, SAMPLE_CHANGELOG, 'utf8')

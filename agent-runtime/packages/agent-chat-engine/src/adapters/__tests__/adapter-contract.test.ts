@@ -14,7 +14,10 @@ import {
   isClaudeMutatingTool,
   parseClaudeAssistantUsage,
   parseClaudeResultUsage,
-  resolveClaudePermissionMode
+  parseContextWindowFromModelSpec,
+  readLocalClaudeModels,
+  resolveClaudePermissionMode,
+  resolveConfiguredClaudeContextWindow
 } from '../claude/claude-sdk-adapter.js'
 import {
   buildCodexThreadStartParams,
@@ -117,6 +120,89 @@ describe('Adapter usage & contextWindow parsing', () => {
       contextTokens: 21_000,
       contextWindow: 200_000
     })
+  })
+
+  it('parses [1M]/[1m]/[500k] model specs and resolves 1M Claude API configs without regressing normal names', () => {
+    expect(parseContextWindowFromModelSpec('claude-sonnet-5-5[1M]')).toBe(1_000_000)
+    expect(parseContextWindowFromModelSpec('claude-opus-4-6[1m]')).toBe(1_000_000)
+    expect(parseContextWindowFromModelSpec('claude-custom-5-0[2M]')).toBe(2_000_000)
+    expect(parseContextWindowFromModelSpec('claude-sonnet[500k]')).toBe(500_000)
+    expect(parseContextWindowFromModelSpec('claude-sonnet-4-5-1m')).toBe(1_000_000)
+    expect(parseContextWindowFromModelSpec('kimi-k2')).toBeNull()
+    expect(parseContextWindowFromModelSpec('gemini-2.5-pro')).toBeNull()
+    expect(parseContextWindowFromModelSpec('claude-sonnet-4-5')).toBeNull()
+
+    const customEnv = {
+      ANTHROPIC_BASE_URL: 'https://api.example.com',
+      ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-5-5[1M]',
+      ANTHROPIC_DEFAULT_SONNET_MODEL_NAME: 'claude-sonnet-5-5',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-5-5[1M]',
+      ANTHROPIC_DEFAULT_OPUS_MODEL_NAME: 'claude-opus-5-5',
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-5-5[1M]',
+      ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME: 'claude-haiku-5-5',
+      ANTHROPIC_DEFAULT_FABLE_MODEL: 'claude-fable-5-2[1M]',
+      ANTHROPIC_DEFAULT_FABLE_MODEL_NAME: 'claude-fable-5-2'
+    }
+
+    expect(resolveConfiguredClaudeContextWindow('sonnet', customEnv, null)).toBe(1_000_000)
+    expect(resolveConfiguredClaudeContextWindow('opus', customEnv, null)).toBe(1_000_000)
+    expect(resolveConfiguredClaudeContextWindow('default', customEnv, 'opus')).toBe(1_000_000)
+    expect(resolveConfiguredClaudeContextWindow('claude-sonnet-5-5', customEnv, null)).toBe(1_000_000)
+
+    const models = readLocalClaudeModels({ env: customEnv, defaultSettingModel: null, skipDisk: true })
+    expect(models.find((m) => m.id === 'default')?.contextWindow).toBe(1_000_000)
+    expect(models.find((m) => m.id === 'sonnet')?.contextWindow).toBe(1_000_000)
+    expect(models.find((m) => m.id === 'opus')?.contextWindow).toBe(1_000_000)
+    expect(models.find((m) => m.id === 'haiku')?.contextWindow).toBe(1_000_000)
+    expect(models.find((m) => m.id === 'claude-fable-5-2[1M]')?.contextWindow).toBe(1_000_000)
+  })
+
+  it('prefers primary 1M model over auxiliary Haiku 200K in modelUsage and honors 1M configured window', () => {
+    const step1 = parseClaudeAssistantUsage(
+      {
+        input_tokens: 12_000,
+        output_tokens: 300,
+        cache_read_input_tokens: 48_000
+      },
+      null
+    )
+
+    // Case A: Haiku auxiliary entry appears first with 200K while primary Sonnet/Opus is 1M
+    const multiModelUsage = parseClaudeResultUsage(
+      {
+        usage: { input_tokens: 12_000, output_tokens: 300, cache_read_input_tokens: 48_000 },
+        modelUsage: {
+          'claude-haiku-4-5': {
+            contextWindow: 200_000,
+            inputTokens: 400
+          },
+          'claude-sonnet-5-5[1M]': {
+            contextWindow: 200_000,
+            inputTokens: 12_000,
+            cacheReadInputTokens: 48_000
+          }
+        }
+      },
+      step1,
+      { primaryModel: 'claude-sonnet-5-5[1M]' }
+    )
+    expect(multiModelUsage?.contextWindow).toBe(1_000_000)
+
+    // Case B: API proxy strips [1M] suffix so CLI reports 200K, while local config has 1M
+    const strippedProxyUsage = parseClaudeResultUsage(
+      {
+        usage: { input_tokens: 12_000, output_tokens: 300, cache_read_input_tokens: 48_000 },
+        modelUsage: {
+          'claude-sonnet-5-5': {
+            contextWindow: 200_000,
+            inputTokens: 60_000
+          }
+        }
+      },
+      { ...step1, contextWindow: 1_000_000 },
+      { primaryModel: 'claude-sonnet-5-5', configuredContextWindow: 1_000_000 }
+    )
+    expect(strippedProxyUsage?.contextWindow).toBe(1_000_000)
   })
 
   it('extracts Codex tokenUsage & modelContextWindow notifications', () => {

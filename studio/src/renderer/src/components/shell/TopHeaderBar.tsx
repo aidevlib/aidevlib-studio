@@ -139,14 +139,17 @@ export function TopHeaderBar(): React.JSX.Element {
     setRightDrawerOpen(!rightDrawerOpen)
   }
 
-  const handleNewPrototype = (): void => {
+  const handleNewPrototype = async (): Promise<void> => {
     const resolvedId = activeProjectId ?? projects[0]?.id
-    if (!resolvedId) {
-      showToast('请先添加一个本地工程后再新建原型设计', 'info')
-      void addProjectByDialog({ createThread: false })
+    if (resolvedId) {
+      openCreatePrototypeDialog(resolvedId)
       return
     }
-    openCreatePrototypeDialog(resolvedId)
+    showToast('请先添加一个本地工程后再新建原型设计', 'info')
+    const added = await addProjectByDialog({ createThread: false })
+    if (added) {
+      openCreatePrototypeDialog(added.id)
+    }
   }
 
   const rightPaneTooltip = activeProject
@@ -203,7 +206,7 @@ export function TopHeaderBar(): React.JSX.Element {
                 <button
                   type="button"
                   aria-label="新建原型设计"
-                  onClick={handleNewPrototype}
+                  onClick={() => void handleNewPrototype()}
                   className="inline-flex size-8 cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition-[background-color,color] duration-140 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
                 >
                   <Palette className="size-4" />

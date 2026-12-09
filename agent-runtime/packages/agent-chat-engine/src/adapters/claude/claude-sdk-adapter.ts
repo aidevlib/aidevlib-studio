@@ -44,19 +44,50 @@ const STANDARD_CLAUDE_EFFORTS = [
   { value: 'xhigh' as const, label: 'XHigh' }
 ]
 
+const CLAUDE_DEFAULT_CONTEXT_WINDOW = 200_000
+
+function stripModelWindowSuffix(raw: string): string {
+  return raw.replace(/\[[^\]]+\]$/, '').trim()
+}
+
 function prettyClaudeModelName(raw: string): string {
-  const cleaned = raw
-    .replace(/\[[^\]]+\]$/, '')
-    .trim()
-    .replace(/(\d+)-(\d+)/g, '$1.$2')
+  const cleaned = stripModelWindowSuffix(raw).replace(/(\d+)-(\d+)/g, '$1.$2')
   return cleaned
     .split(/[-_]/)
     .map((part) => (part ? part[0]!.toUpperCase() + part.slice(1) : ''))
     .join(' ')
 }
 
-function readLocalClaudeModels(): ModelOption[] {
-  let settingsEnv: Record<string, string> = {}
+/**
+ * Parses an explicit context window suffix or token from a model spec string,
+ * such as `claude-sonnet-4-5[1m]`, `claude-opus-5-5[1M]`, or `claude-sonnet-4-5-1m`.
+ */
+export function parseContextWindowFromModelSpec(spec?: string | null): number | null {
+  if (!spec || typeof spec !== 'string') return null
+  const bracketMatch = /\[(\d+(?:\.\d+)?)\s*([km])\]/i.exec(spec)
+  if (bracketMatch) {
+    const num = Number.parseFloat(bracketMatch[1]!)
+    const unit = bracketMatch[2]!.toLowerCase()
+    if (Number.isFinite(num) && num > 0) {
+      return Math.round(num * (unit === 'm' ? 1_000_000 : 1_000))
+    }
+  }
+  const delimiterMatch = /(?:^|[\s(/_-])(\d+(?:\.\d+)?)\s*m(?:\)|$|[\s/_-])/i.exec(spec)
+  if (delimiterMatch) {
+    const num = Number.parseFloat(delimiterMatch[1]!)
+    const tokens = Math.round(num * 1_000_000)
+    if (Number.isFinite(tokens) && tokens >= 100_000) {
+      return tokens
+    }
+  }
+  return null
+}
+
+function readClaudeLocalConfig(): {
+  defaultSettingModel: string | null
+  env: Record<string, string | undefined>
+} {
+  const mergedEnv: Record<string, string | undefined> = { ...process.env }
   let defaultSettingModel: string | null = null
   try {
     const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
@@ -70,31 +101,154 @@ function readLocalClaudeModels(): ModelOption[] {
         defaultSettingModel = parsed.model.trim()
       }
       if (parsed.env && typeof parsed.env === 'object') {
-        settingsEnv = parsed.env
+        for (const [k, v] of Object.entries(parsed.env)) {
+          if (typeof v === 'string') {
+            mergedEnv[k] = v
+          }
+        }
       }
     }
   } catch {
-    // Fall back to standard Claude aliases
+    // Fall back to process.env only
+  }
+  return { defaultSettingModel, env: mergedEnv }
+}
+
+/**
+ * Resolves a configured context window (e.g. 1_000_000) from the model id,
+ * `~/.claude/settings.json` (`model`, `ANTHROPIC_DEFAULT_*_MODEL`), and Claude env vars.
+ */
+export function resolveConfiguredClaudeContextWindow(
+  modelId?: string | null,
+  env: Record<string, string | undefined> = {},
+  defaultSettingModel?: string | null
+): number | null {
+  const direct = parseContextWindowFromModelSpec(modelId)
+  if (direct) return direct
+
+  const resolveAliasModel = (alias: string): string | null => {
+    switch (alias) {
+      case 'sonnet':
+        return env.ANTHROPIC_DEFAULT_SONNET_MODEL?.trim() || null
+      case 'opus':
+        return env.ANTHROPIC_DEFAULT_OPUS_MODEL?.trim() || null
+      case 'haiku':
+        return env.ANTHROPIC_DEFAULT_HAIKU_MODEL?.trim() || null
+      case 'fable':
+        return env.ANTHROPIC_DEFAULT_FABLE_MODEL?.trim() || null
+      default:
+        return null
+    }
+  }
+
+  const trimmed = (modelId ?? '').trim()
+  const lower = trimmed.toLowerCase()
+  let mappedSpec: string | null = null
+
+  if (!lower || lower === 'default') {
+    const settingTrimmed = defaultSettingModel?.trim() || ''
+    if (settingTrimmed) {
+      mappedSpec = resolveAliasModel(settingTrimmed.toLowerCase()) ?? settingTrimmed
+    }
+    if (!mappedSpec) {
+      mappedSpec =
+        env.ANTHROPIC_MODEL?.trim() ||
+        env.ANTHROPIC_DEFAULT_SONNET_MODEL?.trim() ||
+        env.ANTHROPIC_DEFAULT_OPUS_MODEL?.trim() ||
+        null
+    }
+  } else {
+    mappedSpec = resolveAliasModel(lower)
+    if (!mappedSpec) {
+      const pairs: Array<[string | undefined, string | undefined]> = [
+        [env.ANTHROPIC_DEFAULT_SONNET_MODEL, env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME],
+        [env.ANTHROPIC_DEFAULT_OPUS_MODEL, env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME],
+        [env.ANTHROPIC_DEFAULT_HAIKU_MODEL, env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME],
+        [env.ANTHROPIC_DEFAULT_FABLE_MODEL, env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME],
+        [env.ANTHROPIC_MODEL, undefined]
+      ]
+      for (const [modelStr, modelName] of pairs) {
+        const cleanModel = modelStr?.trim()
+        if (!cleanModel) continue
+        const cleanName = modelName?.trim().toLowerCase()
+        const strippedModel = stripModelWindowSuffix(cleanModel).toLowerCase()
+        if (lower === cleanModel.toLowerCase() || lower === strippedModel || (cleanName && lower === cleanName)) {
+          mappedSpec = cleanModel
+          break
+        }
+      }
+    }
+  }
+
+  if (mappedSpec) {
+    const fromMapped = parseContextWindowFromModelSpec(mappedSpec)
+    if (fromMapped) return fromMapped
+  }
+
+  const rawMaxContext =
+    env.CLAUDE_CODE_MAX_CONTEXT?.trim() || env.ANTHROPIC_CONTEXT_WINDOW?.trim() || ''
+  if (rawMaxContext) {
+    const numeric = Number.parseInt(rawMaxContext, 10)
+    if (Number.isFinite(numeric) && numeric >= 10_000) {
+      return numeric
+    }
+  }
+
+  const betaText = `${env.ANTHROPIC_BETA ?? ''} ${env.ANTHROPIC_BETAS ?? ''} ${env.ANTHROPIC_CUSTOM_HEADERS ?? ''}`
+  if (/context-1m/i.test(betaText)) {
+    return 1_000_000
+  }
+
+  return null
+}
+
+export function readLocalClaudeModels(options?: {
+  env?: Record<string, string | undefined>
+  defaultSettingModel?: string | null
+  skipDisk?: boolean
+}): ModelOption[] {
+  let settingsEnv: Record<string, string | undefined>
+  let defaultSettingModel: string | null
+
+  if (options?.skipDisk) {
+    settingsEnv = options.env ?? {}
+    defaultSettingModel = options.defaultSettingModel ?? null
+  } else {
+    const disk = readClaudeLocalConfig()
+    settingsEnv = { ...disk.env, ...(options?.env ?? {}) }
+    defaultSettingModel = options?.defaultSettingModel ?? disk.defaultSettingModel
   }
 
   const sonnetLabel = settingsEnv.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME
     ? prettyClaudeModelName(settingsEnv.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME)
-    : 'Claude Sonnet'
+    : settingsEnv.ANTHROPIC_DEFAULT_SONNET_MODEL
+      ? prettyClaudeModelName(settingsEnv.ANTHROPIC_DEFAULT_SONNET_MODEL)
+      : 'Claude Sonnet'
   const opusLabel = settingsEnv.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME
     ? prettyClaudeModelName(settingsEnv.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME)
-    : 'Claude Opus'
+    : settingsEnv.ANTHROPIC_DEFAULT_OPUS_MODEL
+      ? prettyClaudeModelName(settingsEnv.ANTHROPIC_DEFAULT_OPUS_MODEL)
+      : 'Claude Opus'
   const haikuLabel = settingsEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME
     ? prettyClaudeModelName(settingsEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME)
-    : 'Claude Haiku'
+    : settingsEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL
+      ? prettyClaudeModelName(settingsEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL)
+      : 'Claude Haiku'
+
+  const windowFor = (id: string): number =>
+    resolveConfiguredClaudeContextWindow(id, settingsEnv, defaultSettingModel) ??
+    CLAUDE_DEFAULT_CONTEXT_WINDOW
 
   const models: ModelOption[] = [
     {
       id: 'default',
-      label: defaultSettingModel ? `Default (${prettyClaudeModelName(defaultSettingModel)})` : `Default (${sonnetLabel})`,
+      label: defaultSettingModel
+        ? `Default (${prettyClaudeModelName(defaultSettingModel)})`
+        : `Default (${sonnetLabel})`,
       provider: 'claude',
       efforts: STANDARD_CLAUDE_EFFORTS,
       defaultEffort: 'high',
-      contextWindow: 200_000
+      contextWindow: windowFor('default')
     },
     {
       id: 'sonnet',
@@ -102,7 +256,7 @@ function readLocalClaudeModels(): ModelOption[] {
       provider: 'claude',
       efforts: STANDARD_CLAUDE_EFFORTS,
       defaultEffort: 'high',
-      contextWindow: 200_000
+      contextWindow: windowFor('sonnet')
     },
     {
       id: 'opus',
@@ -110,7 +264,7 @@ function readLocalClaudeModels(): ModelOption[] {
       provider: 'claude',
       efforts: STANDARD_CLAUDE_EFFORTS,
       defaultEffort: 'high',
-      contextWindow: 200_000
+      contextWindow: windowFor('opus')
     },
     {
       id: 'haiku',
@@ -118,21 +272,22 @@ function readLocalClaudeModels(): ModelOption[] {
       provider: 'claude',
       efforts: STANDARD_CLAUDE_EFFORTS.slice(0, 3),
       defaultEffort: 'medium',
-      contextWindow: 200_000
+      contextWindow: windowFor('haiku')
     }
   ]
 
   if (settingsEnv.ANTHROPIC_DEFAULT_FABLE_MODEL) {
+    const fableId = settingsEnv.ANTHROPIC_DEFAULT_FABLE_MODEL.trim()
     const fableName = settingsEnv.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME
       ? prettyClaudeModelName(settingsEnv.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME)
-      : prettyClaudeModelName(settingsEnv.ANTHROPIC_DEFAULT_FABLE_MODEL)
+      : prettyClaudeModelName(fableId)
     models.push({
-      id: settingsEnv.ANTHROPIC_DEFAULT_FABLE_MODEL,
+      id: fableId,
       label: fableName,
       provider: 'claude',
       efforts: STANDARD_CLAUDE_EFFORTS,
       defaultEffort: 'high',
-      contextWindow: 200_000
+      contextWindow: windowFor(fableId)
     })
   }
 
@@ -172,20 +327,75 @@ export function parseClaudeAssistantUsage(
 
 export function parseClaudeResultUsage(
   msg: Record<string, unknown>,
-  prev: TurnUsage | null
+  prev: TurnUsage | null,
+  options?: {
+    primaryModel?: string | null
+    configuredContextWindow?: number | null
+  }
 ): TurnUsage | null {
   const usageRec = asRecord(msg.usage)
   const modelUsageRec = asRecord(msg.modelUsage)
 
   let contextWindow = prev?.contextWindow
   if (modelUsageRec) {
-    for (const val of Object.values(modelUsageRec)) {
+    const primaryLower = options?.primaryModel?.trim().toLowerCase() || ''
+    const primaryStripped = primaryLower ? stripModelWindowSuffix(primaryLower) : ''
+
+    let bestWindow: number | undefined
+    let bestScore = -1
+
+    for (const [modelKey, val] of Object.entries(modelUsageRec)) {
       const entry = asRecord(val)
-      if (typeof entry?.contextWindow === 'number' && entry.contextWindow > 0) {
-        contextWindow = entry.contextWindow
-        break
+      const reportedWindow =
+        typeof entry?.contextWindow === 'number' && entry.contextWindow > 0
+          ? entry.contextWindow
+          : undefined
+      const specWindow = parseContextWindowFromModelSpec(modelKey) ?? undefined
+      const effectiveWindow =
+        specWindow !== undefined && (reportedWindow === undefined || specWindow > reportedWindow)
+          ? specWindow
+          : reportedWindow
+      if (effectiveWindow === undefined) continue
+
+      const tokens =
+        (typeof entry?.inputTokens === 'number' ? entry.inputTokens : 0) +
+        (typeof entry?.cacheReadInputTokens === 'number' ? entry.cacheReadInputTokens : 0) +
+        (typeof entry?.cacheCreationInputTokens === 'number' ? entry.cacheCreationInputTokens : 0)
+      const keyLower = modelKey.toLowerCase()
+      const keyStripped = stripModelWindowSuffix(keyLower)
+      const matchesPrimary =
+        Boolean(primaryLower) &&
+        (keyLower === primaryLower ||
+          keyStripped === primaryStripped ||
+          keyLower.includes(primaryStripped))
+      const isHaiku = keyLower.includes('haiku')
+
+      const score =
+        (matchesPrimary ? 1_000_000_000 : 0) +
+        (!isHaiku ? 100_000_000 : 0) +
+        tokens +
+        effectiveWindow / 1_000_000
+
+      if (score > bestScore) {
+        bestScore = score
+        bestWindow = effectiveWindow
       }
     }
+
+    if (bestWindow !== undefined) {
+      contextWindow = bestWindow
+    }
+  }
+
+  const configuredWindow = options?.configuredContextWindow
+  if (
+    configuredWindow &&
+    configuredWindow > 0 &&
+    (contextWindow === undefined ||
+      (contextWindow === CLAUDE_DEFAULT_CONTEXT_WINDOW &&
+        configuredWindow > CLAUDE_DEFAULT_CONTEXT_WINDOW))
+  ) {
+    contextWindow = configuredWindow
   }
 
   if (!usageRec && contextWindow === undefined) {
@@ -375,6 +585,34 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
     let usage: TurnUsage | null = null
     let streamedAnyDelta = false
     const activeTools = new Map<string, ToolCallMeta>()
+    const localCfg = readClaudeLocalConfig()
+    const baseConfiguredWindow = resolveConfiguredClaudeContextWindow(
+      request.modelId,
+      localCfg.env,
+      localCfg.defaultSettingModel
+    )
+    let observedPrimaryModel: string | null = null
+    let effectiveConfiguredWindow = baseConfiguredWindow
+
+    const syncObservedModel = (candidateModel: unknown): void => {
+      if (typeof candidateModel !== 'string' || !candidateModel.trim()) return
+      const trimmedModel = candidateModel.trim()
+      if (!observedPrimaryModel || !trimmedModel.toLowerCase().includes('haiku')) {
+        observedPrimaryModel = trimmedModel
+      }
+      const specWin = parseContextWindowFromModelSpec(trimmedModel)
+      if (specWin && (!effectiveConfiguredWindow || specWin > effectiveConfiguredWindow)) {
+        effectiveConfiguredWindow = specWin
+        return
+      }
+      if (!effectiveConfiguredWindow) {
+        effectiveConfiguredWindow = resolveConfiguredClaudeContextWindow(
+          trimmedModel,
+          localCfg.env,
+          localCfg.defaultSettingModel
+        )
+      }
+    }
 
     const allowedForThread = this.sessionAlwaysAllowedTools.get(request.threadId) ?? new Set<string>()
     this.sessionAlwaysAllowedTools.set(request.threadId, allowedForThread)
@@ -503,6 +741,11 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
 
         const msgType = typeof msg.type === 'string' ? msg.type : ''
 
+        if (msgType === 'system') {
+          syncObservedModel(msg.model)
+          continue
+        }
+
         if (msgType === 'stream_event') {
           const event = asRecord(msg.event)
           const eventType = typeof event?.type === 'string' ? event.type : ''
@@ -521,9 +764,19 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
 
         if (msgType === 'assistant') {
           const inner = asRecord(msg.message)
+          syncObservedModel(inner?.model)
           const msgUsage = asRecord(inner?.usage)
           if (msgUsage) {
             usage = parseClaudeAssistantUsage(msgUsage, usage)
+            if (
+              effectiveConfiguredWindow &&
+              effectiveConfiguredWindow > 0 &&
+              (usage.contextWindow === undefined ||
+                (usage.contextWindow === CLAUDE_DEFAULT_CONTEXT_WINDOW &&
+                  effectiveConfiguredWindow > CLAUDE_DEFAULT_CONTEXT_WINDOW))
+            ) {
+              usage = { ...usage, contextWindow: effectiveConfiguredWindow }
+            }
             request.callbacks.onUsage?.(usage)
           }
           const content = Array.isArray(inner?.content) ? inner.content : []
@@ -593,7 +846,10 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
         }
 
         if (msgType === 'result') {
-          const parsedResultUsage = parseClaudeResultUsage(msg, usage)
+          const parsedResultUsage = parseClaudeResultUsage(msg, usage, {
+            primaryModel: observedPrimaryModel ?? request.modelId,
+            configuredContextWindow: effectiveConfiguredWindow
+          })
           if (parsedResultUsage) {
             usage = parsedResultUsage
             request.callbacks.onUsage?.(usage)

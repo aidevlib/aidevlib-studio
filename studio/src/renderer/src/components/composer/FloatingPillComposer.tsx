@@ -722,14 +722,17 @@ export function FloatingPillComposer({
     [editor]
   )
 
-  const handleOpenNewPrototype = useCallback(() => {
+  const handleOpenNewPrototype = useCallback(async () => {
     const targetId = activeProject?.id ?? projects[0]?.id
-    if (!targetId) {
-      showToast('请先添加一个本地工程后再新建原型设计', 'info')
-      void addProjectByDialog({ createThread: false })
+    if (targetId) {
+      openCreatePrototypeDialog(targetId)
       return
     }
-    openCreatePrototypeDialog(targetId)
+    showToast('请先添加一个本地工程后再新建原型设计', 'info')
+    const added = await addProjectByDialog({ createThread: false })
+    if (added) {
+      openCreatePrototypeDialog(added.id)
+    }
   }, [activeProject?.id, addProjectByDialog, openCreatePrototypeDialog, projects])
 
   const handleClearContext = useCallback(async () => {
@@ -787,7 +790,7 @@ export function FloatingPillComposer({
         if (item.name === 'clear') {
           void handleClearContext()
         } else if (item.name === 'proto') {
-          handleOpenNewPrototype()
+          void handleOpenNewPrototype()
         } else if (item.name === 'new') {
           void createThreadInProject(activeProjectId)
         } else if (item.name === 'model') {
@@ -885,7 +888,7 @@ export function FloatingPillComposer({
       clearComposerDraft(key)
       setMentionQuery(null)
       setSlashQuery(null)
-      handleOpenNewPrototype()
+      void handleOpenNewPrototype()
       return
     }
 
@@ -1704,7 +1707,7 @@ export function FloatingPillComposer({
                   </DropdownMenuItem>
                 )}
                 {prototypeExtEnabled && (
-                  <DropdownMenuItem onClick={handleOpenNewPrototype}>
+                  <DropdownMenuItem onClick={() => void handleOpenNewPrototype()}>
                     <Palette className="size-4 text-[var(--text-secondary)]" />
                     <span className="flex-1">新建原型设计</span>
                     <span className="font-mono text-[11px] text-[var(--text-tertiary)]">/proto</span>

@@ -26,16 +26,42 @@ export function formatCompactTokens(tokens: number): string {
   return String(safe)
 }
 
+export function parseContextWindowFromModelId(modelId: string | null): number | null {
+  if (!modelId || typeof modelId !== 'string') return null
+  const bracketMatch = /\[(\d+(?:\.\d+)?)\s*([km])\]/i.exec(modelId)
+  if (bracketMatch) {
+    const num = Number.parseFloat(bracketMatch[1]!)
+    const unit = bracketMatch[2]!.toLowerCase()
+    if (Number.isFinite(num) && num > 0) {
+      return Math.round(num * (unit === 'm' ? 1_000_000 : 1_000))
+    }
+  }
+  const delimiterMatch = /(?:^|[\s(/_-])(\d+(?:\.\d+)?)\s*m(?:\)|$|[\s/_-])/i.exec(modelId)
+  if (delimiterMatch) {
+    const num = Number.parseFloat(delimiterMatch[1]!)
+    const tokens = Math.round(num * 1_000_000)
+    if (Number.isFinite(tokens) && tokens >= 100_000) {
+      return tokens
+    }
+  }
+  return null
+}
+
 export function resolveFallbackContextWindow(
   provider: ProviderId,
   modelId: string | null,
   models: readonly ModelOption[]
 ): number | null {
+  const explicitFromId = parseContextWindowFromModelId(modelId)
   const matched =
     (modelId ? models.find((m) => m.id === modelId) : undefined) ?? models[0]
   if (matched?.contextWindow && matched.contextWindow > 0) {
-    return matched.contextWindow
+    return explicitFromId && explicitFromId > matched.contextWindow
+      ? explicitFromId
+      : matched.contextWindow
   }
+
+  if (explicitFromId) return explicitFromId
 
   const lower = (modelId ?? '').toLowerCase()
   if (lower.includes('gemini')) return 1_000_000
@@ -107,9 +133,16 @@ export function computeActiveContextUsage(
     usage?.contextTokens ??
     (usage ? inputTokens + cachedInputTokens + cacheCreationTokens : 0)
 
+  const liveWindow =
+    usage?.contextWindow && usage.contextWindow > 0 ? usage.contextWindow : null
+  const fallbackWindow = resolveFallbackContextWindow(provider, modelId, models)
   const windowTokens =
-    (usage?.contextWindow && usage.contextWindow > 0 ? usage.contextWindow : null) ??
-    resolveFallbackContextWindow(provider, modelId, models)
+    provider === 'claude' &&
+    liveWindow === 200_000 &&
+    fallbackWindow !== null &&
+    fallbackWindow > 200_000
+      ? fallbackWindow
+      : (liveWindow ?? fallbackWindow)
 
   const percent =
     windowTokens && windowTokens > 0

@@ -8,7 +8,11 @@ import {
   RotateCcw,
   Sparkles
 } from 'lucide-react'
-import { compareSemver, normalizeVersion } from '@shared/changelog-utils'
+import {
+  compareSemver,
+  normalizeReleaseNotesBody,
+  normalizeVersion
+} from '@shared/changelog-utils'
 import { useUpdateStore } from '@/store/update-store'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
@@ -211,9 +215,9 @@ export function ChangelogDialog(): React.JSX.Element {
 
                 {activeEntry.notesMarkdown.trim() ? (
                   <StreamingMarkdown
-                    content={activeEntry.notesMarkdown}
+                    content={normalizeReleaseNotesBody(activeEntry.notesMarkdown)}
                     streaming={false}
-                    className="text-[13.5px]"
+                    className="text-[13.5px] leading-[1.65]"
                   />
                 ) : (
                   <p className="text-xs text-[var(--text-tertiary)]">

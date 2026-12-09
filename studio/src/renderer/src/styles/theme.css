@@ -42,6 +42,8 @@
   --border-subtle: rgba(0, 0, 0, 0.12);
   --border-composer: rgba(0, 0, 0, 0.09);
   --border-composer-focus: rgba(0, 0, 0, 0.16);
+  --scrollbar-thumb: rgba(0, 0, 0, 0.16);
+  --scrollbar-thumb-hover: rgba(0, 0, 0, 0.3);
   --text-primary: #0d0d0d;
   --text-secondary: #5d5d6c;
   --text-tertiary: #8e8ea0;
@@ -72,6 +74,8 @@
   --border-subtle: rgba(255, 255, 255, 0.13);
   --border-composer: rgba(255, 255, 255, 0.09);
   --border-composer-focus: rgba(255, 255, 255, 0.18);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.16);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
   --text-primary: #ececec;
   --text-secondary: #9b9b9b;
   --text-tertiary: #737373;
@@ -124,32 +128,71 @@ body,
   -webkit-app-region: no-drag;
 }
 
-/* Silent 5px scrollbars — hidden at rest, subtle on hover */
-.thin-scroll {
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
+/* Unified minimal overlay-style scrollbars (never set scrollbar-width in Chromium so webkit styles stay active on Windows without stepper arrows) */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
 }
 
-.thin-scroll:hover {
-  scrollbar-color: var(--border-subtle) transparent;
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+/* Silent 5px scrollbars — hidden at rest, subtle on container hover */
 .thin-scroll::-webkit-scrollbar {
   width: 5px;
   height: 5px;
 }
 
-.thin-scroll::-webkit-scrollbar-track {
+.thin-scroll::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.thin-scroll::-webkit-scrollbar-track,
+.thin-scroll::-webkit-scrollbar-corner {
   background: transparent;
 }
 
 .thin-scroll::-webkit-scrollbar-thumb {
-  background: transparent;
+  background-color: transparent;
   border-radius: 9999px;
 }
 
 .thin-scroll:hover::-webkit-scrollbar-thumb {
-  background: var(--border-subtle);
+  background-color: var(--scrollbar-thumb);
+}
+
+.thin-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .thin-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+  }
+
+  .thin-scroll:hover {
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
 }
 
 /* ChatGPT-grade word-level streaming fade-in */
@@ -239,131 +282,180 @@ body,
   font-weight: 400;
 }
 
-/* Assistant Markdown editorial typography (ChatGPT measure & rhythm) */
-.wb-prose {
-  font-size: var(--wb-prose-size, 15px);
-  line-height: 1.72;
-  color: var(--text-primary);
-  word-break: break-word;
-}
+@layer components {
+  /* Assistant Markdown editorial typography (ChatGPT measure & rhythm) */
+  .wb-prose {
+    font-size: var(--wb-prose-size, 15px);
+    line-height: 1.72;
+    color: var(--text-primary);
+    word-break: break-word;
+  }
 
-.wb-prose > *:first-child {
-  margin-top: 0;
-}
+  .wb-prose > *:first-child,
+  .wb-prose > div:first-child > *:first-child {
+    margin-top: 0;
+  }
 
-.wb-prose > *:last-child {
-  margin-bottom: 0;
-}
+  .wb-prose > *:last-child,
+  .wb-prose > div:last-child > *:last-child {
+    margin-bottom: 0;
+  }
 
-.wb-prose p {
-  margin: 0.72em 0;
-}
+  .wb-prose p {
+    margin: 0.72em 0;
+  }
 
-.wb-prose h1,
-.wb-prose h2,
-.wb-prose h3,
-.wb-prose h4 {
-  font-weight: 600;
-  letter-spacing: -0.015em;
-  line-height: 1.35;
-  color: var(--text-primary);
-  margin-top: 1.35em;
-  margin-bottom: 0.5em;
-}
+  .wb-prose h1,
+  .wb-prose h2,
+  .wb-prose h3,
+  .wb-prose h4 {
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    line-height: 1.35;
+    color: var(--text-primary);
+    margin-top: 1.35em;
+    margin-bottom: 0.5em;
+  }
 
-.wb-prose h1 { font-size: 1.35em; }
-.wb-prose h2 { font-size: 1.18em; }
-.wb-prose h3 { font-size: 1.05em; }
+  .wb-prose h1 { font-size: 1.35em; }
+  .wb-prose h2 { font-size: 1.18em; }
+  .wb-prose h3 { font-size: 1.05em; }
 
-.wb-prose ul,
-.wb-prose ol {
-  margin: 0.65em 0;
-  padding-left: 1.5em;
-}
+  .wb-prose ul,
+  .wb-prose ol {
+    margin: 0.65em 0;
+    padding-left: 1.5em;
+  }
 
-.wb-prose ul {
-  list-style-type: disc;
-}
+  .wb-prose ul {
+    list-style-type: disc;
+  }
 
-.wb-prose ol {
-  list-style-type: decimal;
-}
+  .wb-prose ol {
+    list-style-type: decimal;
+  }
 
-.wb-prose li {
-  margin: 0.3em 0;
-}
+  .wb-prose li {
+    margin: 0.3em 0;
+  }
 
-.wb-prose li > p {
-  margin: 0.25em 0;
-}
+  .wb-prose li > p {
+    margin: 0.25em 0;
+  }
 
-.wb-prose blockquote {
-  margin: 0.85em 0;
-  padding: 0.15em 0 0.15em 1em;
-  border-left: 2px solid var(--border-subtle);
-  color: var(--text-secondary);
-}
+  .wb-prose blockquote {
+    margin: 0.85em 0;
+    padding: 0.15em 0 0.15em 1em;
+    border-left: 2px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
 
-.wb-prose hr {
-  border: 0;
-  border-top: 1px solid var(--border-whisper);
-  margin: 1.25em 0;
-}
+  .wb-prose hr {
+    border: 0;
+    border-top: 1px solid var(--border-whisper);
+    margin: 1.25em 0;
+  }
 
-.wb-prose a {
-  color: inherit;
-  text-decoration: underline;
-  text-decoration-color: var(--text-tertiary);
-  text-underline-offset: 3px;
-  transition: text-decoration-color 150ms ease;
-}
+  .wb-prose a {
+    color: inherit;
+    text-decoration: underline;
+    text-decoration-color: var(--text-tertiary);
+    text-underline-offset: 3px;
+    transition: text-decoration-color 150ms ease;
+  }
 
-.wb-prose a:hover {
-  text-decoration-color: var(--text-primary);
-}
+  .wb-prose a:hover {
+    text-decoration-color: var(--text-primary);
+  }
 
-.wb-prose :not(pre) > code {
-  font-family: var(--font-mono);
-  font-size: 0.86em;
-  padding: 0.14em 0.42em;
-  border-radius: 6px;
-  background-color: var(--surface-pill);
-  color: var(--text-primary);
-}
+  .wb-prose :not(pre) > code {
+    font-family: var(--font-mono);
+    font-size: 0.86em;
+    padding: 0.14em 0.42em;
+    border-radius: 6px;
+    background-color: var(--surface-pill);
+    color: var(--text-primary);
+  }
 
-.wb-prose table {
-  width: max-content;
-  min-width: 100%;
-  border-collapse: collapse;
-  margin: 1em 0;
-  font-size: 0.92em;
-}
+  .wb-prose table {
+    width: max-content;
+    min-width: 100%;
+    border-collapse: collapse;
+    margin: 1em 0;
+    font-size: 0.92em;
+  }
 
-.wb-prose th,
-.wb-prose td {
-  text-align: left;
-  padding: 0.55em 0.75em;
-  border-bottom: 1px solid var(--border-whisper);
-  vertical-align: top;
-}
+  .wb-prose th,
+  .wb-prose td {
+    text-align: left;
+    padding: 0.55em 0.75em;
+    border-bottom: 1px solid var(--border-whisper);
+    vertical-align: top;
+  }
 
-.wb-prose th {
-  white-space: nowrap;
-  font-weight: 600;
-  color: var(--text-secondary);
-}
+  .wb-prose th {
+    white-space: nowrap;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
 
-.wb-prose td {
-  word-break: normal;
-  overflow-wrap: break-word;
-  min-width: 5.5rem;
-  max-width: 28rem;
-}
+  .wb-prose td {
+    word-break: normal;
+    overflow-wrap: break-word;
+    min-width: 5.5rem;
+    max-width: 28rem;
+  }
 
-.wb-prose img {
-  max-width: 100%;
-  border-radius: 12px;
-  margin: 0.75em 0;
+  .wb-prose img {
+    max-width: 100%;
+    border-radius: 12px;
+    margin: 0.75em 0;
+  }
+
+  /* Compact Markdown prose for settings panels, release banners, and dense previews */
+  .wb-prose-compact {
+    font-size: 12.5px;
+    line-height: 1.58;
+  }
+
+  .wb-prose-compact h1,
+  .wb-prose-compact h2,
+  .wb-prose-compact h3,
+  .wb-prose-compact h4 {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin-top: 0.75em;
+    margin-bottom: 0.3em;
+  }
+
+  .wb-prose-compact h1 {
+    font-size: 13px;
+  }
+
+  .wb-prose-compact p {
+    margin: 0.4em 0;
+  }
+
+  .wb-prose-compact ul,
+  .wb-prose-compact ol {
+    margin: 0.35em 0;
+    padding-left: 1.25em;
+  }
+
+  .wb-prose-compact li {
+    margin: 0.2em 0;
+  }
+
+  .wb-prose-compact hr {
+    margin: 0.75em 0;
+  }
+
+  .wb-prose-compact :not(pre) > code {
+    font-size: 0.88em;
+    padding: 0.1em 0.35em;
+    border-radius: 5px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

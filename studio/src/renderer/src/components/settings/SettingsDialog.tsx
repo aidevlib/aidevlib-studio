@@ -22,7 +22,11 @@ import {
 } from 'lucide-react'
 import type { AppSettings, EffortLevel, ProviderId } from '@aidevlib/agent-chat-engine'
 import { CORE_PROVIDER_IDS } from '@shared/ipc-contract'
-import { compareSemver } from '@shared/changelog-utils'
+import {
+  compareSemver,
+  normalizeReleaseNotesBody,
+  normalizeVersion
+} from '@shared/changelog-utils'
 import { getCliInstallGuide, getPlatformInstallCommand } from '@shared/cli-install-catalog'
 import { useWorkbenchStore, type SettingsSection } from '@/store/workbench-store'
 import { useUpdateStore } from '@/store/update-store'
@@ -182,6 +186,25 @@ export function SettingsDialog(): React.JSX.Element {
   }, [open, section, notesLoaded, loadReleaseNotes])
 
   const latestReleaseEntry = releaseNotes[0] ?? null
+
+  const activeUpdateNotesMarkdown = useMemo(() => {
+    const latestVer = updateState.latestVersion ? normalizeVersion(updateState.latestVersion) : null
+    const matchedEntry = latestVer
+      ? releaseNotes.find((entry) => normalizeVersion(entry.version) === latestVer)
+      : null
+    const rawNotes = matchedEntry?.notesMarkdown?.trim() || updateState.latestReleaseNotes || ''
+    return normalizeReleaseNotesBody(rawNotes)
+  }, [releaseNotes, updateState.latestVersion, updateState.latestReleaseNotes])
+
+  const shouldShowLatestReleaseSection = Boolean(
+    latestReleaseEntry &&
+      !(
+        updateState.status === 'available' &&
+        activeUpdateNotesMarkdown &&
+        updateState.latestVersion &&
+        normalizeVersion(latestReleaseEntry.version) === normalizeVersion(updateState.latestVersion)
+      )
+  )
 
   const handleCheckUpdates = async (): Promise<void> => {
     const next = await checkForUpdates()
@@ -952,145 +975,146 @@ export function SettingsDialog(): React.JSX.Element {
                   </div>
                 </div>
 
-                {/* Version management & live update status (borderless subtle semantic tint per AGENTS.md) */}
-                <div className="flex flex-col gap-3 py-4">
-                  {updateState.status === 'available' && updateState.latestVersion && (
-                    <div className="-mx-6 flex flex-col gap-2.5 bg-violet-500/[0.06] px-6 py-3 dark:bg-violet-500/[0.11]">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-xs font-medium text-violet-700 dark:text-violet-300">
+                {/* Live update status banner (direct child of divide-y so borders align flush with px-6) */}
+                {updateState.status === 'available' && updateState.latestVersion && (
+                  <div className="-mx-6 flex flex-col gap-2.5 bg-violet-500/[0.06] px-6 py-3.5 dark:bg-violet-500/[0.10]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-violet-700 dark:text-violet-300">
                           <Sparkles className="size-3.5 shrink-0" />
-                          <span>
-                            发现新版本{' '}
-                            <span className="font-mono font-semibold">
-                              v{updateState.latestVersion}
-                            </span>
-                            {updateState.latestPublishedAt
-                              ? ` · 发布于 ${updateState.latestPublishedAt}`
-                              : ''}
+                          <span>发现新版本</span>
+                        </span>
+                        <span className="font-mono font-semibold text-violet-700 dark:text-violet-300">
+                          v{updateState.latestVersion}
+                        </span>
+                        {updateState.latestPublishedAt && (
+                          <span className="text-[var(--text-tertiary)] tabular-nums">
+                            · {updateState.latestPublishedAt}
                           </span>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            onClick={() => openChangelog(updateState.latestVersion)}
-                          >
-                            查看完整日志
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="primary"
-                            onClick={() => void handleDownloadOrOpenRelease()}
-                          >
-                            {updateState.canAutoInstall ? (
-                              <>
-                                <ArrowDownToLine className="size-3.5" />
-                                下载更新
-                              </>
-                            ) : (
-                              <>
-                                <ExternalLink className="size-3.5" />
-                                前往下载
-                              </>
-                            )}
-                          </Button>
-                        </div>
+                        )}
                       </div>
-                      {updateState.autoInstallHint && (
-                        <p className="text-[11.5px] text-[var(--text-secondary)]">
-                          {updateState.autoInstallHint}
-                        </p>
-                      )}
-                      {updateState.latestReleaseNotes && (
-                        <div className="max-h-36 overflow-y-auto pt-1 text-xs">
-                          <StreamingMarkdown
-                            content={updateState.latestReleaseNotes}
-                            streaming={false}
-                            className="text-xs"
-                          />
-                        </div>
-                      )}
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => openChangelog(updateState.latestVersion)}
+                        >
+                          查看完整日志
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          onClick={() => void handleDownloadOrOpenRelease()}
+                        >
+                          {updateState.canAutoInstall ? (
+                            <>
+                              <ArrowDownToLine className="size-3.5" />
+                              下载更新
+                            </>
+                          ) : (
+                            <>
+                              <ExternalLink className="size-3.5" />
+                              前往下载
+                            </>
+                          )}
+                        </Button>
+                      </div>
                     </div>
-                  )}
-
-                  {updateState.status === 'downloading' && updateState.progress && (
-                    <div className="-mx-6 flex flex-col gap-2 bg-violet-500/[0.06] px-6 py-3 dark:bg-violet-500/[0.11]">
-                      <div className="flex items-center justify-between text-xs text-[var(--text-primary)]">
-                        <span className="font-medium">
-                          正在下载新版本 v{updateState.latestVersion}…
-                        </span>
-                        <span className="font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
-                          {Math.round(updateState.progress.percent)}%
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-active)]">
-                        <div
-                          className="h-full rounded-full bg-[var(--primary-bg)] transition-[width] duration-150"
-                          style={{
-                            width: `${Math.max(4, Math.min(100, updateState.progress.percent))}%`
-                          }}
+                    {updateState.autoInstallHint && (
+                      <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                        {updateState.autoInstallHint}
+                      </p>
+                    )}
+                    {activeUpdateNotesMarkdown && (
+                      <div className="thin-scroll max-h-40 overflow-y-auto border-t border-violet-500/15 pt-2.5 pr-2">
+                        <StreamingMarkdown
+                          content={activeUpdateNotesMarkdown}
+                          streaming={false}
+                          className="wb-prose-compact text-[var(--text-secondary)]"
                         />
                       </div>
-                    </div>
-                  )}
-
-                  {updateState.status === 'downloaded' && (
-                    <div className="-mx-6 flex items-center justify-between gap-3 bg-emerald-500/[0.07] px-6 py-3 dark:bg-emerald-500/[0.12]">
-                      <div className="flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                        <CheckCircle2 className="size-4 shrink-0" />
-                        <span>
-                          新版本 v{updateState.latestVersion} 已下载就绪，重启应用即可自动安装
-                        </span>
-                      </div>
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        onClick={() => void handleQuitAndInstall()}
-                      >
-                        <RotateCcw className="size-3.5" />
-                        立即重启并更新
-                      </Button>
-                    </div>
-                  )}
-
-                  {updateState.status === 'error' && updateState.errorMessage && (
-                    <div className="-mx-6 flex items-center justify-between gap-3 bg-amber-500/[0.07] px-6 py-2.5 dark:bg-amber-500/[0.12]">
-                      <div className="flex min-w-0 items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
-                        <AlertCircle className="size-3.5 shrink-0" />
-                        <span className="truncate">{updateState.errorMessage}</span>
-                      </div>
-                      <Button size="sm" variant="ghost" onClick={() => void handleCheckUpdates()}>
-                        重试
-                      </Button>
-                    </div>
-                  )}
-
-                  <div className="flex items-center justify-between gap-4">
-                    <div>
-                      <div className="text-sm font-medium text-[var(--text-primary)]">
-                        启动时自动检查更新
-                      </div>
-                      <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
-                        {updateState.status === 'not-available'
-                          ? `当前已是最新版本 v${updateState.currentVersion}`
-                          : updateState.checkedAt
-                            ? `上次检查：${new Date(updateState.checkedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
-                            : '基于 GitHub Releases 检查正式版本与更新日志'}
-                      </div>
-                    </div>
-                    <SegmentedOption<'on' | 'off'>
-                      value={updateState.autoCheckEnabled ? 'on' : 'off'}
-                      options={[
-                        { value: 'on', label: '开启' },
-                        { value: 'off', label: '关闭' }
-                      ]}
-                      onChange={(v) => void updateUpdaterPrefs({ autoCheckEnabled: v === 'on' })}
-                    />
+                    )}
                   </div>
+                )}
+
+                {updateState.status === 'downloading' && updateState.progress && (
+                  <div className="-mx-6 flex flex-col gap-2 bg-violet-500/[0.06] px-6 py-3 dark:bg-violet-500/[0.10]">
+                    <div className="flex items-center justify-between text-xs text-[var(--text-primary)]">
+                      <span className="font-medium">
+                        正在下载新版本 v{updateState.latestVersion}…
+                      </span>
+                      <span className="font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
+                        {Math.round(updateState.progress.percent)}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-active)]">
+                      <div
+                        className="h-full rounded-full bg-[var(--primary-bg)] transition-[width] duration-150"
+                        style={{
+                          width: `${Math.max(4, Math.min(100, updateState.progress.percent))}%`
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {updateState.status === 'downloaded' && (
+                  <div className="-mx-6 flex items-center justify-between gap-3 bg-emerald-500/[0.07] px-6 py-3 dark:bg-emerald-500/[0.12]">
+                    <div className="flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                      <CheckCircle2 className="size-4 shrink-0" />
+                      <span>
+                        新版本 v{updateState.latestVersion} 已下载就绪，重启应用即可自动安装
+                      </span>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={() => void handleQuitAndInstall()}
+                    >
+                      <RotateCcw className="size-3.5" />
+                      立即重启并更新
+                    </Button>
+                  </div>
+                )}
+
+                {updateState.status === 'error' && updateState.errorMessage && (
+                  <div className="-mx-6 flex items-center justify-between gap-3 bg-amber-500/[0.07] px-6 py-3 dark:bg-amber-500/[0.12]">
+                    <div className="flex min-w-0 items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
+                      <AlertCircle className="size-3.5 shrink-0" />
+                      <span className="truncate">{updateState.errorMessage}</span>
+                    </div>
+                    <Button size="sm" variant="ghost" onClick={() => void handleCheckUpdates()}>
+                      重试
+                    </Button>
+                  </div>
+                )}
+
+                {/* Auto-check toggle row */}
+                <div className="flex items-center justify-between gap-4 py-3.5">
+                  <div>
+                    <div className="text-sm font-medium text-[var(--text-primary)]">
+                      启动时自动检查更新
+                    </div>
+                    <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                      {updateState.status === 'not-available'
+                        ? `当前已是最新版本 v${updateState.currentVersion}`
+                        : updateState.checkedAt
+                          ? `上次检查：${new Date(updateState.checkedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
+                          : '基于 GitHub Releases 检查正式版本与更新日志'}
+                    </div>
+                  </div>
+                  <SegmentedOption<'on' | 'off'>
+                    value={updateState.autoCheckEnabled ? 'on' : 'off'}
+                    options={[
+                      { value: 'on', label: '开启' },
+                      { value: 'off', label: '关闭' }
+                    ]}
+                    onChange={(v) => void updateUpdaterPrefs({ autoCheckEnabled: v === 'on' })}
+                  />
                 </div>
 
-                {/* Inline latest changelog preview */}
-                {latestReleaseEntry && (
+                {/* Inline latest changelog preview (omitted when the same version is already expanded above) */}
+                {shouldShowLatestReleaseSection && latestReleaseEntry && (
                   <div className="py-4">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
@@ -1114,11 +1138,11 @@ export function SettingsDialog(): React.JSX.Element {
                         查看全部版本 →
                       </button>
                     </div>
-                    <div className="relative mt-2.5 max-h-40 overflow-hidden">
+                    <div className="relative mt-2.5 max-h-36 overflow-hidden">
                       <StreamingMarkdown
-                        content={latestReleaseEntry.notesMarkdown}
+                        content={normalizeReleaseNotesBody(latestReleaseEntry.notesMarkdown)}
                         streaming={false}
-                        className="text-xs"
+                        className="wb-prose-compact text-[var(--text-secondary)]"
                       />
                       <div
                         aria-hidden="true"

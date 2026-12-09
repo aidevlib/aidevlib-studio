@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import type { ModelOption, TurnRecord } from '@aidevlib/agent-chat-engine'
-import { computeActiveContextUsage, formatCompactTokens } from '../context-usage'
+import {
+  computeActiveContextUsage,
+  formatCompactTokens,
+  resolveFallbackContextWindow
+} from '../context-usage'
 
 function makeTurn(overrides: Partial<TurnRecord>): TurnRecord {
   return {
@@ -113,5 +117,38 @@ describe('context-usage', () => {
     expect(summary.windowTokens).toBe(100_000)
     expect(summary.percent).toBe(85)
     expect(summary.tier).toBe('danger')
+  })
+
+  it('recognizes 1M Claude models from id or model list and upgrades stale 200K historical turns when 1M is configured', () => {
+    expect(resolveFallbackContextWindow('claude', 'claude-fable-5-2[1M]', [])).toBe(1_000_000)
+    expect(resolveFallbackContextWindow('claude', 'claude-sonnet-5-5[1m]', [])).toBe(1_000_000)
+
+    const oneMillionModels: ModelOption[] = [
+      {
+        id: 'sonnet',
+        label: 'Claude Sonnet 5.5',
+        provider: 'claude',
+        efforts: [],
+        contextWindow: 1_000_000
+      }
+    ]
+    const historicalTurns: TurnRecord[] = [
+      makeTurn({ id: 'u1', seq: 1, role: 'user', userText: 'hi' }),
+      makeTurn({
+        id: 'a1',
+        seq: 2,
+        role: 'assistant',
+        usage: {
+          inputTokens: 100_000,
+          contextTokens: 100_000,
+          contextWindow: 200_000
+        }
+      })
+    ]
+
+    const upgraded = computeActiveContextUsage(historicalTurns, 'claude', 'sonnet', oneMillionModels)
+    expect(upgraded.windowTokens).toBe(1_000_000)
+    expect(upgraded.percent).toBe(10)
+    expect(upgraded.tier).toBe('normal')
   })
 })

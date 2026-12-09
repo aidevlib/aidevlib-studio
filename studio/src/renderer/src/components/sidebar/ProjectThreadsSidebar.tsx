@@ -349,14 +349,17 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
     handleCreateThread(activeProjectId ?? null)
   }
 
-  const handleNewPrototype = (targetProjectId?: string): void => {
+  const handleNewPrototype = async (targetProjectId?: string): Promise<void> => {
     const resolvedProjectId = targetProjectId ?? activeProjectId ?? projects[0]?.id
-    if (!resolvedProjectId) {
-      showToast('请先添加一个本地工程后再新建原型设计', 'info')
-      void addProjectByDialog()
+    if (resolvedProjectId) {
+      openCreatePrototypeDialog(resolvedProjectId)
       return
     }
-    openCreatePrototypeDialog(resolvedProjectId)
+    showToast('请先添加一个本地工程后再新建原型设计', 'info')
+    const added = await addProjectByDialog({ createThread: false })
+    if (added) {
+      openCreatePrototypeDialog(added.id)
+    }
   }
 
   const handleSelectThread = (thread: ThreadRecord): void => {
@@ -516,7 +519,7 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
                   )}
                   <DropdownMenuSeparator />
                   {prototypeExtEnabled && (
-                    <DropdownMenuItem onClick={() => handleNewPrototype()}>
+                    <DropdownMenuItem onClick={() => void handleNewPrototype()}>
                       <Palette
                         className="size-3.5 shrink-0 text-[var(--text-secondary)]"
                         strokeWidth={1.75}
@@ -537,7 +540,7 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
         {prototypeExtEnabled && (
           <button
             type="button"
-            onClick={() => handleNewPrototype()}
+            onClick={() => void handleNewPrototype()}
             className="group flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-2.5 text-[13.5px] font-normal text-[var(--text-primary)] transition-[background-color] duration-120 hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
           >
             <Palette
@@ -777,7 +780,7 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
                                     </div>
                                   </div>
                                 </DropdownMenuItem>
-                                <DropdownMenuItem onClick={() => handleNewPrototype(project.id)}>
+                                <DropdownMenuItem onClick={() => void handleNewPrototype(project.id)}>
                                   <Palette className="size-3.5 shrink-0" strokeWidth={1.75} />
                                   <span className="truncate">新建原型设计（PC / iOS）…</span>
                                 </DropdownMenuItem>
@@ -829,7 +832,7 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
                               </DropdownMenuItem>
                               {prototypeExtEnabled && (
                                 <DropdownMenuItem
-                                  onClick={() => handleNewPrototype(project.id)}
+                                  onClick={() => void handleNewPrototype(project.id)}
                                 >
                                   <Palette className="size-3.5" strokeWidth={1.75} />
                                   新建原型设计…

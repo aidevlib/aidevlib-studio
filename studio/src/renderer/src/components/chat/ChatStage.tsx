@@ -184,14 +184,17 @@ export function ChatStage({
     }
   }, [activeThreadId, addProjectByDialog, moveThreadToProject])
 
-  const handleOpenNewPrototype = useCallback(() => {
+  const handleOpenNewPrototype = useCallback(async () => {
     const targetId = activeProject?.id ?? projects[0]?.id
-    if (!targetId) {
-      showToast('请先添加一个本地工程后再新建原型设计', 'info')
-      void addProjectByDialog({ createThread: false })
+    if (targetId) {
+      openCreatePrototypeDialog(targetId)
       return
     }
-    openCreatePrototypeDialog(targetId)
+    showToast('请先添加一个本地工程后再新建原型设计', 'info')
+    const added = await addProjectByDialog({ createThread: false })
+    if (added) {
+      openCreatePrototypeDialog(added.id)
+    }
   }, [activeProject?.id, addProjectByDialog, openCreatePrototypeDialog, projects])
 
   const showCompactHeader = compact && (Boolean(contextBadge) || Boolean(onExpandToMain))
@@ -311,7 +314,7 @@ export function ChatStage({
                 <button
                   type="button"
                   aria-pressed={false}
-                  onClick={handleOpenNewPrototype}
+                  onClick={() => void handleOpenNewPrototype()}
                   className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs text-[var(--text-secondary)] transition-[background-color,color] duration-140 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
                 >
                   <Palette className="size-3.5 shrink-0" />
