@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import type { PrototypeRecord, ThreadRecord } from '@aidevlib/agent-chat-engine'
+import type { ModelOption, PrototypeRecord, ThreadRecord } from '@aidevlib/agent-chat-engine'
 import {
   buildProjectSidebarEntries,
+  formatRememberedModelLabel,
   formatRelativeThreadTime,
   groupThreadsByTime,
   partitionSidebarThreads
@@ -174,5 +175,27 @@ describe('sidebar-utils', () => {
       'proto:proto-1',
       'chat:chat-normal'
     ])
+  })
+
+  it('formats remembered model labels with friendly display names and safe fallbacks', () => {
+    const models: ModelOption[] = [
+      {
+        id: 'gemini-4-hydrogen',
+        label: 'Gemini 4 Hydrogen',
+        provider: 'antigravity',
+        efforts: []
+      }
+    ]
+
+    expect(formatRememberedModelLabel('Antigravity', null, models)).toBe('Antigravity')
+    expect(formatRememberedModelLabel('Antigravity', 'gemini-4-hydrogen', models)).toBe(
+      'Antigravity · Gemini 4 Hydrogen'
+    )
+    expect(formatRememberedModelLabel('Antigravity', 'unknown-model', models)).toBe(
+      'Antigravity · unknown-model'
+    )
+    expect(formatRememberedModelLabel('Antigravity', 'gemini-4-hydrogen')).toBe(
+      'Antigravity · gemini-4-hydrogen'
+    )
   })
 })

@@ -1,4 +1,4 @@
-import type { PrototypeRecord, ThreadRecord } from '@aidevlib/agent-chat-engine'
+import type { ModelOption, PrototypeRecord, ThreadRecord } from '@aidevlib/agent-chat-engine'
 
 export type TimeBucketKey = 'today' | 'yesterday' | 'week' | 'older'
 
@@ -176,4 +176,15 @@ export function partitionSidebarThreads(
     pinnedGeneralThreads,
     generalTimeGroups: groupThreadsByTime(unpinnedGeneralThreads, now)
   }
+}
+
+export function formatRememberedModelLabel(
+  providerName: string,
+  modelId: string | null | undefined,
+  models?: readonly ModelOption[]
+): string {
+  if (!modelId) return providerName
+  const matched = models?.find((m) => m.id === modelId)
+  const displayModel = matched?.label?.trim() || modelId
+  return `${providerName} · ${displayModel}`
 }

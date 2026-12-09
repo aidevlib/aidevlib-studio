@@ -109,7 +109,7 @@ export function DropdownMenuItem({
     <BaseMenu.Item
       onClick={onClick}
       className={cn(
-        'flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-[13px] font-normal outline-none select-none transition-[background-color,color] duration-120',
+        'flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] leading-[18px] font-normal outline-none select-none transition-[background-color,color] duration-120',
         destructive
           ? 'text-red-500 data-[highlighted]:bg-red-500/10 dark:text-red-400'
           : 'text-[var(--text-primary)] data-[highlighted]:bg-[var(--surface-hover)]',

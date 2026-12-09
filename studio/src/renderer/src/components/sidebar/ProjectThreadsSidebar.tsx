@@ -21,7 +21,12 @@ import {
   SquarePen,
   Trash2
 } from 'lucide-react'
-import type { ProjectRecord, PrototypeRecord, ThreadRecord } from '@aidevlib/agent-chat-engine'
+import type {
+  ProjectRecord,
+  PrototypeRecord,
+  ProviderId,
+  ThreadRecord
+} from '@aidevlib/agent-chat-engine'
 import { useWorkbenchStore } from '@/store/workbench-store'
 import { useUpdateStore } from '@/store/update-store'
 import { compareSemver } from '@shared/changelog-utils'
@@ -48,7 +53,11 @@ import { Tooltip } from '@/components/ui/tooltip'
 import { showToast } from '@/components/ui/toast'
 import { cn } from '@/lib/cn'
 import { SidebarThreadRow } from './SidebarThreadRow'
-import { buildProjectSidebarEntries, partitionSidebarThreads } from './sidebar-utils'
+import {
+  buildProjectSidebarEntries,
+  formatRememberedModelLabel,
+  partitionSidebarThreads
+} from './sidebar-utils'
 
 interface SidebarPrototypeRowProps {
   prototype: PrototypeRecord
@@ -186,6 +195,7 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
   const prototypesByProject = useWorkbenchStore((s) => s.prototypesByProject)
   const threads = useWorkbenchStore((s) => s.threads)
   const providers = useWorkbenchStore((s) => s.providers)
+  const modelsByProvider = useWorkbenchStore((s) => s.modelsByProvider)
   const preferencesByProject = useWorkbenchStore((s) => s.preferencesByProject)
   const gitStatusByProject = useWorkbenchStore((s) => s.gitStatusByProject)
   const settings = useWorkbenchStore((s) => s.settings)
@@ -231,6 +241,7 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
   const setSearchDialogOpen = useWorkbenchStore((s) => s.setSearchDialogOpen)
   const openProjectPlugin = useWorkbenchStore((s) => s.openProjectPlugin)
   const openCommandCenter = useWorkbenchStore((s) => s.openCommandCenter)
+  const ensureProviderModels = useWorkbenchStore((s) => s.ensureProviderModels)
 
   const [renamingKey, setRenamingKey] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
@@ -332,13 +343,17 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
     setRenamingKey(null)
   }
 
+  const getRememberedProvider = (project: ProjectRecord): ProviderId =>
+    preferencesByProject[project.id]?.provider ?? settings.defaultProvider
+
   const rememberedLabel = (project: ProjectRecord): string => {
     const pref = preferencesByProject[project.id]
     const provider = pref?.provider ?? settings.defaultProvider
-    const model = pref?.modelId
-    return model
-      ? `${PROVIDER_DISPLAY_NAMES[provider]} · ${model}`
-      : PROVIDER_DISPLAY_NAMES[provider]
+    return formatRememberedModelLabel(
+      PROVIDER_DISPLAY_NAMES[provider],
+      pref?.modelId,
+      modelsByProvider[provider]
+    )
   }
 
   const handleCreateThread = (targetProjectId: string | null): void => {
@@ -484,7 +499,7 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
                     </button>
                   }
                 />
-                <DropdownMenuContent side="bottom" align="start">
+                <DropdownMenuContent side="bottom" align="start" className="min-w-[216px] max-w-[260px]">
                   <DropdownMenuLabel>选择新对话归属</DropdownMenuLabel>
                   <DropdownMenuItem onClick={() => handleCreateThread(null)}>
                     <MessageSquare
@@ -524,11 +539,15 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
                         className="size-3.5 shrink-0 text-[var(--text-secondary)]"
                         strokeWidth={1.75}
                       />
-                      <span className="truncate">新建原型设计（PC / iOS）…</span>
+                      <span className="min-w-0 flex-1 truncate">新建原型设计</span>
+                      <span className="shrink-0 text-[11px] text-[var(--text-tertiary)]">PC / iOS</span>
                     </DropdownMenuItem>
                   )}
                   <DropdownMenuItem onClick={() => void addProjectByDialog()}>
-                    <FolderPlus className="size-3.5 shrink-0" strokeWidth={1.75} />
+                    <FolderPlus
+                      className="size-3.5 shrink-0 text-[var(--text-secondary)]"
+                      strokeWidth={1.75}
+                    />
                     添加本地工程…
                   </DropdownMenuItem>
                 </DropdownMenuContent>
@@ -756,7 +775,11 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
                           </Tooltip>
 
                           {prototypeExtEnabled ? (
-                            <DropdownMenu>
+                            <DropdownMenu
+                              onOpenChange={(open) => {
+                                if (open) void ensureProviderModels(getRememberedProvider(project))
+                              }}
+                            >
                               <Tooltip content="新建对话或原型设计" side="right">
                                 <DropdownMenuTrigger
                                   render={
@@ -770,19 +793,45 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
                                   }
                                 />
                               </Tooltip>
-                              <DropdownMenuContent side="bottom" align="end">
-                                <DropdownMenuItem onClick={() => handleCreateThread(project.id)}>
-                                  <SquarePen className="size-3.5 shrink-0" strokeWidth={1.75} />
-                                  <div className="min-w-0 flex-1">
-                                    <div className="truncate">新建对话</div>
-                                    <div className="truncate text-[11px] text-[var(--text-tertiary)]">
+                              <DropdownMenuContent
+                                side="bottom"
+                                align="start"
+                                sideOffset={6}
+                                className="flex w-[248px] flex-col gap-0.5"
+                              >
+                                <DropdownMenuItem
+                                  onClick={() => handleCreateThread(project.id)}
+                                  className="items-start gap-2.5 py-2"
+                                >
+                                  <SquarePen
+                                    className="mt-0.5 size-4 shrink-0 text-[var(--text-secondary)]"
+                                    strokeWidth={1.75}
+                                  />
+                                  <div className="min-w-0 flex-1 space-y-0.5">
+                                    <div className="truncate text-[13px] font-medium leading-[18px] text-[var(--text-primary)]">
+                                      新建对话
+                                    </div>
+                                    <div className="truncate text-[11px] leading-4 text-[var(--text-tertiary)]">
                                       {rememberedLabel(project)}
                                     </div>
                                   </div>
                                 </DropdownMenuItem>
-                                <DropdownMenuItem onClick={() => void handleNewPrototype(project.id)}>
-                                  <Palette className="size-3.5 shrink-0" strokeWidth={1.75} />
-                                  <span className="truncate">新建原型设计（PC / iOS）…</span>
+                                <DropdownMenuItem
+                                  onClick={() => void handleNewPrototype(project.id)}
+                                  className="items-start gap-2.5 py-2"
+                                >
+                                  <Palette
+                                    className="mt-0.5 size-4 shrink-0 text-[var(--text-secondary)]"
+                                    strokeWidth={1.75}
+                                  />
+                                  <div className="min-w-0 flex-1 space-y-0.5">
+                                    <div className="truncate text-[13px] font-medium leading-[18px] text-[var(--text-primary)]">
+                                      新建原型设计
+                                    </div>
+                                    <div className="truncate text-[11px] leading-4 text-[var(--text-tertiary)]">
+                                      PC / iOS 交互原型
+                                    </div>
+                                  </div>
                                 </DropdownMenuItem>
                               </DropdownMenuContent>
                             </DropdownMenu>

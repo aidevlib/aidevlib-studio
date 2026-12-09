@@ -1002,16 +1002,16 @@ export function SettingsDialog(): React.JSX.Element {
                   </div>
                 </div>
 
-                {/* Live update status banner (direct child of divide-y so borders align flush with px-6) */}
+                {/* Live update status section (aligned with content column, borderless subtle surface tint) */}
                 {updateState.status === 'available' && updateState.latestVersion && (
-                  <div className="-mx-6 flex flex-col gap-2.5 bg-violet-500/[0.06] px-6 py-3.5 dark:bg-violet-500/[0.10]">
+                  <div className="flex flex-col gap-2.5 bg-[var(--surface-hover)] px-4 py-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
-                        <span className="inline-flex items-center gap-1.5 font-medium text-violet-700 dark:text-violet-300">
-                          <Sparkles className="size-3.5 shrink-0" />
+                        <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                          <Sparkles className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
                           <span>发现新版本</span>
                         </span>
-                        <span className="font-mono font-semibold text-violet-700 dark:text-violet-300">
+                        <span className="rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)]">
                           v{updateState.latestVersion}
                         </span>
                         {updateState.latestPublishedAt && (
@@ -1053,7 +1053,7 @@ export function SettingsDialog(): React.JSX.Element {
                       </p>
                     )}
                     {activeUpdateNotesMarkdown && (
-                      <div className="thin-scroll max-h-40 overflow-y-auto border-t border-violet-500/15 pt-2.5 pr-2">
+                      <div className="thin-scroll max-h-40 overflow-y-auto border-t border-[var(--border-whisper)] pt-2.5 pr-2">
                         <StreamingMarkdown
                           content={activeUpdateNotesMarkdown}
                           streaming={false}
@@ -1065,7 +1065,7 @@ export function SettingsDialog(): React.JSX.Element {
                 )}
 
                 {updateState.status === 'downloading' && updateState.progress && (
-                  <div className="-mx-6 flex flex-col gap-2 bg-violet-500/[0.06] px-6 py-3 dark:bg-violet-500/[0.10]">
+                  <div className="flex flex-col gap-2 bg-[var(--surface-hover)] px-4 py-3">
                     <div className="flex items-center justify-between text-xs text-[var(--text-primary)]">
                       <span className="font-medium">
                         正在下载新版本 v{updateState.latestVersion}…
@@ -1086,7 +1086,7 @@ export function SettingsDialog(): React.JSX.Element {
                 )}
 
                 {updateState.status === 'downloaded' && (
-                  <div className="-mx-6 flex items-center justify-between gap-3 bg-emerald-500/[0.07] px-6 py-3 dark:bg-emerald-500/[0.12]">
+                  <div className="flex items-center justify-between gap-3 bg-emerald-500/[0.07] px-4 py-3 dark:bg-emerald-500/[0.12]">
                     <div className="flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
                       <CheckCircle2 className="size-4 shrink-0" />
                       <span>
@@ -1105,7 +1105,7 @@ export function SettingsDialog(): React.JSX.Element {
                 )}
 
                 {updateState.status === 'error' && updateState.errorMessage && (
-                  <div className="-mx-6 flex items-center justify-between gap-3 bg-amber-500/[0.07] px-6 py-3 dark:bg-amber-500/[0.12]">
+                  <div className="flex items-center justify-between gap-3 bg-amber-500/[0.07] px-4 py-3 dark:bg-amber-500/[0.12]">
                     <div className="flex min-w-0 items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
                       <AlertCircle className="size-3.5 shrink-0" />
                       <span className="truncate">{updateState.errorMessage}</span>
