@@ -236,6 +236,9 @@ releaseDate: '2026-12-09T07:48:11.406Z'
     expect(resolveMacAppBundlePath('/Applications/AiDevLib.app/Contents/MacOS/AiDevLib')).toBe(
       '/Applications/AiDevLib.app'
     )
+    expect(resolveMacAppBundlePath('C:\\Temp\\AiDevLib.app\\Contents\\MacOS\\AiDevLib')).toBe(
+      'C:\\Temp\\AiDevLib.app'
+    )
     expect(resolveMacAppBundlePath('/usr/local/bin/node')).toBeNull()
     expect(canReplaceMacAppBundle('/Volumes/AiDevLib/AiDevLib.app').writable).toBe(false)
     expect(

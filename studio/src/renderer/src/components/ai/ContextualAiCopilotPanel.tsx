@@ -1237,18 +1237,20 @@ export function ContextualAiCopilotPanel<TPatch>({
                     />
                   </PopoverContent>
                 </Popover>
+              </div>
 
+              <div className="flex shrink-0 items-center gap-1">
                 <PermissionModePicker
                   value={permissionMode}
                   provider={provider}
                   hasProject={Boolean(projectId)}
                   compact
+                  align="end"
                   disabled={isRunning}
                   onChange={handlePermissionModeChange}
                 />
-              </div>
 
-              {isRunning ? (
+                {isRunning ? (
                 <Tooltip content="停止生成" side="top">
                   <button
                     type="button"
@@ -1268,10 +1270,11 @@ export function ContextualAiCopilotPanel<TPatch>({
                     onClick={() => void handleSend()}
                     className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--primary-bg)] text-[var(--primary-fg)] transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:cursor-not-allowed disabled:opacity-35"
                   >
-                    <ArrowUp className="size-3.5" />
-                  </button>
-                </Tooltip>
-              )}
+                      <ArrowUp className="size-3.5" />
+                    </button>
+                  </Tooltip>
+                )}
+              </div>
             </div>
           </div>
         </div>

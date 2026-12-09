@@ -11,6 +11,7 @@ interface PermissionModePickerProps {
   provider: ProviderId
   hasProject?: boolean
   compact?: boolean
+  align?: 'start' | 'end'
   disabled?: boolean
   onChange: (next: PermissionMode) => void
 }
@@ -68,6 +69,7 @@ export function PermissionModePicker({
   provider,
   hasProject = true,
   compact = false,
+  align = 'end',
   disabled = false,
   onChange
 }: PermissionModePickerProps): React.JSX.Element {
@@ -78,10 +80,10 @@ export function PermissionModePicker({
 
   const triggerToneClass =
     value === 'read_only'
-      ? 'bg-sky-500/[0.09] text-sky-700 hover:bg-sky-500/[0.15] dark:bg-sky-500/[0.15] dark:text-sky-300'
+      ? 'text-sky-600 hover:bg-[var(--surface-hover)] hover:text-sky-700 data-[popup-open]:bg-[var(--surface-active)] dark:text-sky-400 dark:hover:text-sky-300'
       : value === 'full_access'
-        ? 'bg-amber-500/[0.11] text-amber-700 hover:bg-amber-500/[0.18] dark:bg-amber-500/[0.18] dark:text-amber-300'
-        : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+        ? 'text-amber-600 hover:bg-[var(--surface-hover)] hover:text-amber-700 data-[popup-open]:bg-[var(--surface-active)] dark:text-amber-400 dark:hover:text-amber-300'
+        : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] data-[popup-open]:bg-[var(--surface-active)]'
 
   return (
     <Popover open={open} onOpenChange={(next) => !disabled && setOpen(next)}>
@@ -93,8 +95,8 @@ export function PermissionModePicker({
               disabled={disabled}
               aria-label={`执行权限：${activeOption.label}`}
               className={cn(
-                'inline-flex shrink-0 items-center gap-1.5 rounded-full font-medium transition-[background-color,color,opacity] duration-140 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
-                compact ? 'h-7 px-2 text-[11.5px]' : 'h-8 px-2.5 text-[13px]',
+                'inline-flex shrink-0 items-center rounded-full font-medium transition-[background-color,color,opacity] duration-140 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
+                compact ? 'h-7 gap-1 px-1.5 text-[11.5px]' : 'h-8 gap-1 px-2 text-[12px]',
                 disabled ? 'cursor-not-allowed opacity-55' : 'cursor-pointer',
                 triggerToneClass
               )}
@@ -109,8 +111,9 @@ export function PermissionModePicker({
               <span>{activeOption.shortLabel}</span>
               <ChevronDown
                 className={cn(
-                  'size-3 shrink-0',
-                  value === 'auto' ? 'text-[var(--text-tertiary)]' : 'opacity-75'
+                  'shrink-0 opacity-60',
+                  compact ? 'size-2.5' : 'size-3',
+                  value === 'auto' && 'text-[var(--text-tertiary)]'
                 )}
               />
             </button>
@@ -118,7 +121,7 @@ export function PermissionModePicker({
         />
       </Tooltip>
 
-      <PopoverContent side="top" align="start" sideOffset={10} className="w-[300px] p-2">
+      <PopoverContent side="top" align={align} sideOffset={10} className="w-[300px] p-2">
         <div className="flex items-center justify-between px-2.5 py-1.5 text-[11.5px] text-[var(--text-tertiary)]">
           <span className="font-medium text-[var(--text-secondary)]">执行权限</span>
           <span>{PROVIDER_DISPLAY_NAMES[provider]}</span>

@@ -167,7 +167,7 @@ export function pickMacZipAsset(
  */
 export function resolveMacAppBundlePath(execPath: string): string | null {
   if (!execPath || typeof execPath !== 'string') return null
-  const match = /^(.*?\.app)\/Contents\/MacOS\/[^/]+$/i.exec(execPath.trim())
+  const match = /^(.*?\.app)[/\\]Contents[/\\]MacOS[/\\][^/\\]+$/i.exec(execPath.trim())
   return match?.[1] ?? null
 }
 

@@ -1778,12 +1778,15 @@ export function FloatingPillComposer({
                 </PopoverContent>
               </Popover>
             )}
+          </div>
 
+          <div className="flex shrink-0 items-center gap-1">
             <PermissionModePicker
               value={permissionMode}
               provider={provider}
               hasProject={Boolean(activeProject)}
               compact={compact}
+              align="end"
               disabled={isRunning}
               onChange={(next) => {
                 void updateActivePermissionMode(next)
@@ -1792,9 +1795,7 @@ export function FloatingPillComposer({
                 }
               }}
             />
-          </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
             {settings.showContextUsage && (
               <ContextUsageBadge
                 summary={contextUsageSummary}
