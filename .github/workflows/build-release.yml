@@ -14,13 +14,22 @@ jobs:
     name: Build Windows Installer (.exe)
     runs-on: windows-latest
     env:
+      HAS_PROTOTYPE_AGENT_DEPLOY_KEY: ${{ secrets.PROTOTYPE_AGENT_DEPLOY_KEY != '' }}
       HAS_PROTOTYPE_AGENT_TOKEN: ${{ secrets.PROTOTYPE_AGENT_TOKEN != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Checkout private prototype-agent extension (optional)
-        if: env.HAS_PROTOTYPE_AGENT_TOKEN == 'true'
+      - name: Checkout private prototype-agent extension (Deploy Key)
+        if: env.HAS_PROTOTYPE_AGENT_DEPLOY_KEY == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: aidevlib/prototype-agent
+          ssh-key: ${{ secrets.PROTOTYPE_AGENT_DEPLOY_KEY }}
+          path: _private/aidevlib-prototype-agent
+
+      - name: Checkout private prototype-agent extension (Token fallback)
+        if: env.HAS_PROTOTYPE_AGENT_DEPLOY_KEY != 'true' && env.HAS_PROTOTYPE_AGENT_TOKEN == 'true'
         uses: actions/checkout@v4
         with:
           repository: aidevlib/prototype-agent
@@ -54,12 +63,13 @@ jobs:
           pnpm --dir agent-runtime run build:packages
 
       - name: Build private prototype-agent extension (when present)
-        if: env.HAS_PROTOTYPE_AGENT_TOKEN == 'true'
+        if: env.HAS_PROTOTYPE_AGENT_DEPLOY_KEY == 'true' || env.HAS_PROTOTYPE_AGENT_TOKEN == 'true'
         shell: bash
         run: |
           pnpm --dir _private/aidevlib-prototype-agent install --frozen-lockfile
           pnpm --dir _private/aidevlib-prototype-agent run build
           node -e "const fs=require('fs'),path=require('path');fs.appendFileSync(process.env.GITHUB_ENV,'AIDEVLIB_PROTOTYPE_AGENT_DIR='+path.resolve('_private/aidevlib-prototype-agent')+'\n')"
+          echo "✓ Built & wired private @aidevlib/prototype-agent extension"
 
       - name: Install studio dependencies (hoisted for electron-builder)
         run: pnpm --dir studio install --node-linker hoisted
@@ -88,13 +98,22 @@ jobs:
     name: Build macOS Disk Image (.dmg)
     runs-on: macos-latest
     env:
+      HAS_PROTOTYPE_AGENT_DEPLOY_KEY: ${{ secrets.PROTOTYPE_AGENT_DEPLOY_KEY != '' }}
       HAS_PROTOTYPE_AGENT_TOKEN: ${{ secrets.PROTOTYPE_AGENT_TOKEN != '' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Checkout private prototype-agent extension (optional)
-        if: env.HAS_PROTOTYPE_AGENT_TOKEN == 'true'
+      - name: Checkout private prototype-agent extension (Deploy Key)
+        if: env.HAS_PROTOTYPE_AGENT_DEPLOY_KEY == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: aidevlib/prototype-agent
+          ssh-key: ${{ secrets.PROTOTYPE_AGENT_DEPLOY_KEY }}
+          path: _private/aidevlib-prototype-agent
+
+      - name: Checkout private prototype-agent extension (Token fallback)
+        if: env.HAS_PROTOTYPE_AGENT_DEPLOY_KEY != 'true' && env.HAS_PROTOTYPE_AGENT_TOKEN == 'true'
         uses: actions/checkout@v4
         with:
           repository: aidevlib/prototype-agent
@@ -128,12 +147,13 @@ jobs:
           pnpm --dir agent-runtime run build:packages
 
       - name: Build private prototype-agent extension (when present)
-        if: env.HAS_PROTOTYPE_AGENT_TOKEN == 'true'
+        if: env.HAS_PROTOTYPE_AGENT_DEPLOY_KEY == 'true' || env.HAS_PROTOTYPE_AGENT_TOKEN == 'true'
         shell: bash
         run: |
           pnpm --dir _private/aidevlib-prototype-agent install --frozen-lockfile
           pnpm --dir _private/aidevlib-prototype-agent run build
           node -e "const fs=require('fs'),path=require('path');fs.appendFileSync(process.env.GITHUB_ENV,'AIDEVLIB_PROTOTYPE_AGENT_DIR='+path.resolve('_private/aidevlib-prototype-agent')+'\n')"
+          echo "✓ Built & wired private @aidevlib/prototype-agent extension"
 
       - name: Install studio dependencies (hoisted for electron-builder)
         run: pnpm --dir studio install --node-linker hoisted
