@@ -6,9 +6,11 @@ import {
   ArrowUp,
   AtSign,
   ChevronDown,
+  ClipboardCheck,
   Command,
   Eraser,
   ImagePlus,
+  Layers,
   Palette,
   Plus,
   SlidersHorizontal,
@@ -16,7 +18,9 @@ import {
   Square,
   Terminal,
   Users,
-  X
+  Wrench,
+  X,
+  Zap
 } from 'lucide-react'
 import type {
   ChatAttachment,
@@ -27,6 +31,7 @@ import type {
 import type { ProjectFileEntry } from '@shared/ipc-contract'
 import { getComposerDraftKey, useWorkbenchStore } from '@/store/workbench-store'
 import { useTeamStore } from '@/store/team-store'
+import { useWorkStore } from '@/store/work-store'
 import { hasPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { ModelPickerPopover } from './ModelPickerPopover'
 import { EffortSlider } from './EffortSlider'
@@ -34,10 +39,14 @@ import { ContextUsageBadge } from './ContextUsageBadge'
 import { computeActiveContextUsage } from './context-usage'
 import { ImageLightbox } from '@/components/chat/ImageLightbox'
 import {
+  CommandFlagChip,
   FileMentionChip,
   SlashCommandChip,
+  WORKFLOW_COMMAND_ALLOWED_FLAGS,
   extractFileMentionsFromDoc,
+  isAllowedCommandFlag,
   parsePlainTextToComposerContent,
+  parseWorkbenchCommandInput,
   resolveSlashCommandCategory,
   type SlashCommandCategory
 } from './composer-token-nodes'
@@ -64,9 +73,37 @@ const EFFORT_SHORT_LABELS: Readonly<Record<EffortLevel, string>> = {
 
 const WORKBENCH_SLASH_COMMANDS: readonly SlashCommandItem[] = [
   {
+    name: 'do',
+    description: '1 档轻量直做：自动建看板卡并单 Agent 实施，验收后记录改动',
+    inputHint: '[--plan] <功能或任务描述>',
+    category: 'workbench',
+    source: 'workbench'
+  },
+  {
+    name: 'fix',
+    description: '1 档缺陷快修：自动建 Bug 卡并定位修复，验收后记录改动',
+    inputHint: '[--plan] <Bug 现象或报错>',
+    category: 'workbench',
+    source: 'workbench'
+  },
+  {
     name: 'team',
-    description: '零预设动态组建跨 CLI 团队：强脑出蓝图 + 省流执行 + 0-Token 门禁，实时同步看板',
+    description: '2 档跨 CLI 协同：强脑出蓝图 + 省流执行 + 0-Token 门禁，实时同步看板',
     inputHint: '[--auto] [--eco] <任务或 Bug 描述>',
+    category: 'workbench',
+    source: 'workbench'
+  },
+  {
+    name: 'spec',
+    description: '3 档三件套交付：起草三件套文档，或 /spec run 启动三角色自动闭环',
+    inputHint: '[run <计划代号>] <大型需求描述>',
+    category: 'workbench',
+    source: 'workbench'
+  },
+  {
+    name: 'log',
+    description: '兜底补录：将当前对话结论与工作区改动直接记入看板与交付时间线',
+    inputHint: '[本次改动标题/摘要]',
     category: 'workbench',
     source: 'workbench'
   },
@@ -90,7 +127,83 @@ const PROTOTYPE_SLASH_COMMAND: SlashCommandItem = {
   source: 'workbench'
 }
 
-const PROJECT_ONLY_WORKBENCH_COMMANDS = new Set(['team', 'files', 'git', 'term'])
+const PROJECT_ONLY_WORKBENCH_COMMANDS = new Set([
+  'do',
+  'fix',
+  'team',
+  'spec',
+  'log',
+  'files',
+  'git',
+  'term'
+])
+
+const COMPOSER_CHIP_WORKBENCH_COMMANDS = new Set(['do', 'fix', 'team', 'spec', 'log'])
+
+const QUICK_FLAG_OPTIONS: Readonly<
+  Record<'do' | 'fix' | 'team' | 'spec', readonly { flag: string; label: string }[]>
+> = {
+  do: [{ flag: '--plan', label: '--plan 先只读预检' }],
+  fix: [{ flag: '--plan', label: '--plan 先只读定位' }],
+  team: [
+    { flag: '--auto', label: '--auto 全自动' },
+    { flag: '--eco', label: '--eco 省流' },
+    { flag: '--confirm', label: '--confirm 先预览' },
+    { flag: '--max', label: '--max 顶配' }
+  ],
+  spec: [
+    { flag: 'run', label: 'run 启动闭环' },
+    { flag: '--auto', label: '--auto 全自动' },
+    { flag: '--confirm', label: '--confirm 先预览' }
+  ]
+}
+
+function toggleWorkflowFlagInPlainText(plain: string, command: string, flag: string): string {
+  const cmdLower = command.toLowerCase()
+  const flagLower = flag.toLowerCase()
+  const leadRe = new RegExp(`^\\/(${cmdLower})(?:\\s+([\\s\\S]*))?$`, 'i')
+  const match = leadRe.exec(plain.trimStart())
+  if (!match) return plain
+
+  let rest = (match[2] ?? '').trimStart()
+  const activeFlags: string[] = []
+  while (rest.length > 0) {
+    const tokMatch = /^([^\s]+)(?:\s+([\s\S]*))?$/.exec(rest)
+    if (!tokMatch?.[1] || !isAllowedCommandFlag(cmdLower, tokMatch[1])) {
+      break
+    }
+    activeFlags.push(tokMatch[1].toLowerCase())
+    rest = (tokMatch[2] ?? '').trimStart()
+  }
+
+  let nextFlags: string[]
+  if (activeFlags.includes(flagLower)) {
+    nextFlags = activeFlags.filter((f) => f !== flagLower)
+  } else {
+    nextFlags = [...activeFlags]
+    if (flagLower === '--auto' || flagLower === '--confirm') {
+      nextFlags = nextFlags.filter((f) => f !== '--auto' && f !== '--confirm')
+    }
+    if (flagLower === '--eco' || flagLower === '--balanced' || flagLower === '--max') {
+      nextFlags = nextFlags.filter((f) => f !== '--eco' && f !== '--balanced' && f !== '--max')
+    }
+    nextFlags.push(flagLower)
+  }
+
+  const head = `/${cmdLower}${nextFlags.length > 0 ? ` ${nextFlags.join(' ')}` : ''}`
+  return rest ? `${head} ${rest}` : `${head} `
+}
+
+function inferQuickWorkItemKind(prompt: string): 'feature' | 'bug' | 'task' {
+  const lower = prompt.toLowerCase()
+  if (/(fix|bug|error|crash|fail|修复|报错|崩溃|白屏|异常|故障|缺陷)/.test(lower)) {
+    return 'bug'
+  }
+  if (/(feat|implement|add|build|新增|实现|支持|接入|开发|重构)/.test(lower)) {
+    return 'feature'
+  }
+  return 'task'
+}
 
 const SOURCE_LABELS: Readonly<Partial<Record<SlashCommandItem['source'], string>>> = {
   'project-skill': '工程技能',
@@ -176,7 +289,31 @@ export function FloatingPillComposer({
 
   const isRunning = activeThreadId ? Boolean(runningThreads[activeThreadId]) : false
   const attachments = currentDraft?.attachments ?? EMPTY_ATTACHMENTS
-  const hasText = (currentDraft?.text ?? '').trim().length > 0
+  const draftText = currentDraft?.text ?? ''
+  const hasText = draftText.trim().length > 0
+  const activeWorkflowMeta = useMemo(() => {
+    const cmdMatch = /^\/(do|fix|team|spec)(?:\s+([\s\S]*))?$/i.exec(draftText.trimStart())
+    if (!cmdMatch?.[1]) return null
+    const cmd = cmdMatch[1].toLowerCase() as 'do' | 'fix' | 'team' | 'spec'
+    const parsed = parseWorkbenchCommandInput(draftText)
+    const activeFlags = new Set<string>()
+    if (parsed) {
+      if ((parsed.command === 'do' || parsed.command === 'fix') && parsed.preflight) {
+        activeFlags.add('--plan')
+      } else if (parsed.command === 'team') {
+        if (parsed.executionMode) activeFlags.add(`--${parsed.executionMode}`)
+        if (parsed.costProfile) activeFlags.add(`--${parsed.costProfile}`)
+      } else if (parsed.command === 'spec' && parsed.subcommand === 'run') {
+        activeFlags.add('run')
+        if (parsed.executionMode) activeFlags.add(`--${parsed.executionMode}`)
+      }
+    }
+    return {
+      command: cmd,
+      activeFlags,
+      options: QUICK_FLAG_OPTIONS[cmd]
+    }
+  }, [draftText])
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
   const [plusMenuOpen, setPlusMenuOpen] = useState(false)
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
@@ -308,6 +445,7 @@ export function FloatingPillComposer({
         codeBlock: false
       }),
       SlashCommandChip,
+      CommandFlagChip,
       FileMentionChip,
       Placeholder.configure({
         placeholder: placeholderText
@@ -407,7 +545,7 @@ export function FloatingPillComposer({
       const paraStart = $from.start()
       const beforeInPara = ed.state.doc.textBetween(paraStart, from, '\n', '\ufffc')
 
-      // Live auto-format leading `/command ` (e.g. `/team `) into a formatted inline token chip
+      // Live auto-format leading `/command ` and consecutive workflow flags `<flag> `
       if (empty && !ed.view.composing && paraStart === 1) {
         const autoCmdMatch = /^\/([a-zA-Z0-9:_-]+)\s$/.exec(beforeInPara)
         if (autoCmdMatch?.[1]) {
@@ -427,6 +565,29 @@ export function FloatingPillComposer({
               ])
               .run()
             return
+          }
+        }
+
+        const firstNode = ed.state.doc.firstChild?.firstChild
+        if (firstNode?.type.name === 'slashCommandChip') {
+          const activeCmd = String(firstNode.attrs.name ?? '').toLowerCase()
+          if (activeCmd in WORKFLOW_COMMAND_ALLOWED_FLAGS) {
+            const afterChipsMatch = /^(?:\ufffc\s*)+([^\s\ufffc]+)\s$/.exec(beforeInPara)
+            if (afterChipsMatch?.[1] && isAllowedCommandFlag(activeCmd, afterChipsMatch[1])) {
+              const flagToken = afterChipsMatch[1].toLowerCase()
+              const replaceFrom = from - afterChipsMatch[1].length - 1
+              ed.chain()
+                .deleteRange({ from: replaceFrom, to: from })
+                .insertContent([
+                  {
+                    type: 'commandFlagChip',
+                    attrs: { flag: flagToken, command: activeCmd }
+                  },
+                  { type: 'text', text: ' ' }
+                ])
+                .run()
+              return
+            }
           }
         }
       }
@@ -607,7 +768,7 @@ export function FloatingPillComposer({
       setSlashQuery(null)
 
       if (item.category === 'workbench') {
-        if (item.name === 'team') {
+        if (COMPOSER_CHIP_WORKBENCH_COMMANDS.has(item.name)) {
           editor
             .chain()
             .focus()
@@ -615,7 +776,7 @@ export function FloatingPillComposer({
             .insertContent([
               {
                 type: 'slashCommandChip',
-                attrs: { name: 'team', category: 'workbench' }
+                attrs: { name: item.name, category: 'workbench' }
               },
               { type: 'text', text: ' ' }
             ])
@@ -728,87 +889,275 @@ export function FloatingPillComposer({
       return
     }
 
-    // Intercept Workbench-native /team multi-agent collaboration command before single-CLI sendTurn
-    const teamMatch = /^\/team(?:\s+([\s\S]*))?$/i.exec(text)
-    if (teamMatch) {
-      let remaining = (teamMatch[1] ?? '').trim()
-      let inlineExecutionMode: 'auto' | 'confirm' | undefined
-      let inlineCostProfile: 'eco' | 'balanced' | 'max' | undefined
-      while (true) {
-        const modeFlag = /^--(auto|confirm)\b\s*/i.exec(remaining)
-        if (modeFlag?.[1]) {
-          inlineExecutionMode = modeFlag[1].toLowerCase() as 'auto' | 'confirm'
-          remaining = remaining.slice(modeFlag[0].length).trim()
-          continue
-        }
-        const profileFlag = /^--(eco|balanced|max)\b\s*/i.exec(remaining)
-        if (profileFlag?.[1]) {
-          inlineCostProfile = profileFlag[1].toLowerCase() as 'eco' | 'balanced' | 'max'
-          remaining = remaining.slice(profileFlag[0].length).trim()
-          continue
-        }
-        break
-      }
-      const teamPrompt = remaining
-      if (!teamPrompt) {
-        showToast(
-          '请在 /team 后输入任务或 Bug 描述，例如：/team 修复登录页白屏 或 /team --auto --eco 实现导出功能',
-          'info'
-        )
-        editor.chain().focus('end').run()
-        return
-      }
+    const parsedCommand = parseWorkbenchCommandInput(text)
+    if (parsedCommand) {
       const targetProjectId = activeThread?.projectId ?? activeProjectId
-      if (!targetProjectId) {
-        showToast('请先选择或添加一个本地工程后再使用 /team 多角色协同', 'info')
+      const resetEditorInput = (): void => {
+        isHydratingDraftRef.current = true
+        try {
+          editor.commands.clearContent(false)
+        } finally {
+          isHydratingDraftRef.current = false
+        }
+        clearComposerDraft(key)
+        setMentionQuery(null)
+        setSlashQuery(null)
+      }
+
+      if (parsedCommand.command === 'do' || parsedCommand.command === 'fix') {
+        if (!parsedCommand.prompt) {
+          showToast(
+            parsedCommand.command === 'fix'
+              ? '请在 /fix 后输入 Bug 现象或报错信息，例如：/fix 修复列表白屏'
+              : '请在 /do 后输入任务或功能描述，例如：/do --plan 新增导出 CSV 功能',
+            'info'
+          )
+          editor.chain().focus('end').run()
+          return
+        }
+        if (!targetProjectId) {
+          showToast('请先选择或添加一个本地工程后再使用看板直做指令', 'info')
+          return
+        }
+        resetEditorInput()
+
+        const workStore = useWorkStore.getState()
+        const shortTitle = parsedCommand.prompt.split(/\r?\n/)[0]?.slice(0, 80) || parsedCommand.prompt
+        const kind =
+          parsedCommand.command === 'fix'
+            ? 'bug'
+            : inferQuickWorkItemKind(parsedCommand.prompt)
+
+        try {
+          const created = await workStore.createWorkItem({
+            projectId: targetProjectId,
+            kind,
+            title: shortTitle,
+            descriptionMd: parsedCommand.prompt,
+            status: 'todo',
+            priority: kind === 'bug' ? 'p1' : 'p2',
+            metaJson: JSON.stringify({
+              source: parsedCommand.command === 'fix' ? 'slash_fix' : 'slash_do'
+            })
+          })
+          const result = await workStore.requestLaunchExecution(
+            {
+              workItemId: created.id,
+              mode: parsedCommand.preflight
+                ? 'plan_preflight'
+                : kind === 'bug'
+                  ? 'fix_bug'
+                  : 'implement',
+              executionMode: parsedCommand.preflight ? 'plan' : 'default',
+              provider,
+              modelId,
+              effort
+            },
+            { openIn: 'main_chat' }
+          )
+          if (result) {
+            showToast(
+              parsedCommand.preflight
+                ? `已登记 ${created.code}，正在 Plan 只读预检…`
+                : `已建卡 ${created.code} 并启动实施，完成后可点击验收记入交付记录`,
+              'success'
+            )
+            onAfterSend?.()
+          }
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : '启动看板直做失败', 'error')
+        }
         return
       }
 
-      isHydratingDraftRef.current = true
-      try {
-        editor.commands.clearContent(false)
-      } finally {
-        isHydratingDraftRef.current = false
-      }
-      clearComposerDraft(key)
-      setMentionQuery(null)
-      setSlashQuery(null)
+      if (parsedCommand.command === 'spec') {
+        if (!targetProjectId) {
+          showToast('请先选择或添加一个本地工程后再使用 /spec', 'info')
+          return
+        }
 
-      try {
-        let resolvedThreadId = activeThreadId
-        let currentTitle = activeThread?.title ?? ''
-        if (!resolvedThreadId) {
-          const created = await createThreadInProject(targetProjectId)
-          resolvedThreadId = created.id
-          currentTitle = created.title
+        if (parsedCommand.subcommand === 'run') {
+          const workState = useWorkStore.getState()
+          const q = parsedCommand.planQuery.trim().toLowerCase()
+          const targetPlan =
+            workState.plans.find(
+              (p) =>
+                p.projectId === targetProjectId &&
+                p.sourcePath &&
+                (q
+                  ? p.code.toLowerCase() === q ||
+                    p.code.toLowerCase().includes(q) ||
+                    p.title.toLowerCase().includes(q) ||
+                    p.sourcePath.toLowerCase().includes(q)
+                  : p.id === workState.selectedPlanId)
+            ) ??
+            workState.plans.find((p) => p.projectId === targetProjectId && p.sourcePath) ??
+            null
+
+          if (!targetPlan) {
+            showToast('当前工程尚未绑定三件套计划，请先在看板「导入 .md」或用 /spec 生成三件套', 'info')
+            return
+          }
+          resetEditorInput()
+          try {
+            const run = await useTeamStore.getState().startTriadAutopilot({
+              projectId: targetProjectId,
+              planId: targetPlan.id,
+              executionMode: parsedCommand.executionMode ?? 'confirm',
+              preferredProvider: provider,
+              preferredModelId: modelId,
+              preferredEffort: effort
+            })
+            useTeamStore
+              .getState()
+              .openTeamRunDetail(run.id, parsedCommand.executionMode === 'auto' ? 'board' : 'plan')
+            showToast(`已编译「${targetPlan.code}」三角色闭环（${run.steps.length} 步）`, 'success')
+            onAfterSend?.()
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : '启动 /spec run 失败', 'error')
+          }
+          return
         }
-        if (currentTitle === '新对话' || !currentTitle.trim()) {
-          const shortTitle = `Team · ${teamPrompt.split(/\r?\n/)[0]?.slice(0, 26) ?? '协同任务'}`
-          void renameThread(resolvedThreadId, shortTitle)
+
+        if (!parsedCommand.prompt) {
+          showToast(
+            '请输入大型需求描述（例如：/spec 开放平台认证重构），或使用 /spec run 启动三角色闭环',
+            'info'
+          )
+          editor.chain().focus('end').run()
+          return
         }
-        const projSettings = useTeamStore.getState().projectSettingsByProject[targetProjectId]
-        const projectMode = inlineExecutionMode ?? projSettings?.defaultExecutionMode ?? 'confirm'
-        await useTeamStore.getState().startTeamPlanning({
-          projectId: targetProjectId,
-          sourceThreadId: resolvedThreadId,
-          prompt: teamPrompt,
-          preferredProvider: provider,
-          preferredModelId: modelId,
-          preferredEffort: effort,
-          ...(inlineExecutionMode ? { executionMode: inlineExecutionMode } : {}),
-          ...(inlineCostProfile ? { costProfile: inlineCostProfile } : {})
-        })
-        showToast(
-          projectMode === 'auto'
-            ? '已启动 /team（全自动 Auto）：已登记看板，规划蓝图后将自动执行…'
-            : '已启动 /team 强脑规划：已登记看板「待规划」，正在生成压缩蓝图…',
-          'success'
-        )
-        onAfterSend?.()
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : '启动 /team 规划失败', 'error')
+        resetEditorInput()
+
+        try {
+          const workStore = useWorkStore.getState()
+          const shortTitle =
+            parsedCommand.prompt.split(/\r?\n/)[0]?.slice(0, 72) || '三件套交付规划'
+          const created = await workStore.createWorkItem({
+            projectId: targetProjectId,
+            kind: 'feature',
+            title: shortTitle,
+            descriptionMd: parsedCommand.prompt,
+            status: 'planning',
+            priority: 'p1',
+            moduleTag: 'spec',
+            metaJson: JSON.stringify({ source: 'slash_spec_draft' })
+          })
+          const specPrompt = [
+            `请作为主控为以下大型需求在 \`.coding/plans/\` 下生成标准 \`plan_format: 3\` 三件套文档（\`{slug}.md\` 需求契约、\`{slug}-impl.md\` 实施计划、\`{slug}-accept.md\` 验收清单）：`,
+            '',
+            `需求标题：${shortTitle}`,
+            `需求描述：\n${parsedCommand.prompt}`,
+            '',
+            '要求：',
+            '1. 在 `{slug}.md` 头部写入 frontmatter `plan_format: 3` 与 `handoff_status: ready`；',
+            '2. 在 `{slug}-impl.md` 按 `T1..Tn` 拆分互不冲突的实施任务包，标注 `依赖`、`修改`/`新增`、`不做`、`冒烟 AC` 与自查表 `S1..Sn`；',
+            '3. 在 `{slug}-accept.md` 列出 `### AC-01 [模块][P0] ...` 验收用例；',
+            '4. 生成完成后提示用户可在看板点击「导入 .md」并运行 `/spec run` 启动三角色自动闭环。'
+          ].join('\n')
+          await workStore.requestLaunchExecution(
+            {
+              workItemId: created.id,
+              mode: 'decompose_plan',
+              executionMode: 'default',
+              extraInstruction: specPrompt,
+              provider,
+              modelId,
+              effort
+            },
+            { openIn: 'main_chat' }
+          )
+          showToast(`已登记规划卡 ${created.code}，正在生成三件套文档…`, 'success')
+          onAfterSend?.()
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : '启动 /spec 规划失败', 'error')
+        }
+        return
       }
-      return
+
+      if (parsedCommand.command === 'log') {
+        if (!targetProjectId) {
+          showToast('请先选择或添加一个本地工程后再补录看板改动', 'info')
+          return
+        }
+        const fallbackTitle =
+          activeThread?.title && activeThread.title !== '新对话' ? activeThread.title : ''
+        const title = parsedCommand.summary || fallbackTitle
+        if (!title) {
+          showToast('请在 /log 后输入本次功能或改动摘要，例如：/log 修复看板导出样式', 'info')
+          editor.chain().focus('end').run()
+          return
+        }
+        resetEditorInput()
+        try {
+          const res = await useTeamStore.getState().recordQuickDelivery({
+            projectId: targetProjectId,
+            title: title.split(/\r?\n/)[0]?.slice(0, 120) || title,
+            summary: parsedCommand.summary || title,
+            sourceThreadId: activeThreadId
+          })
+          void useWorkStore.getState().loadProjectWork(targetProjectId)
+          showToast(`已记入看板 ${res.workItem.code} 与项目交付时间线`, 'success')
+          onAfterSend?.()
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : '补录看板失败', 'error')
+        }
+        return
+      }
+
+      if (parsedCommand.command === 'team') {
+        const teamPrompt = parsedCommand.prompt
+        if (!teamPrompt) {
+          showToast(
+            '请在 /team 后输入任务或 Bug 描述，例如：/team 修复登录页白屏 或 /team --auto --eco 实现导出功能',
+            'info'
+          )
+          editor.chain().focus('end').run()
+          return
+        }
+        if (!targetProjectId) {
+          showToast('请先选择或添加一个本地工程后再使用 /team 多角色协同', 'info')
+          return
+        }
+        resetEditorInput()
+
+        try {
+          let resolvedThreadId = activeThreadId
+          let currentTitle = activeThread?.title ?? ''
+          if (!resolvedThreadId) {
+            const created = await createThreadInProject(targetProjectId)
+            resolvedThreadId = created.id
+            currentTitle = created.title
+          }
+          if (currentTitle === '新对话' || !currentTitle.trim()) {
+            const shortTitle = `Team · ${teamPrompt.split(/\r?\n/)[0]?.slice(0, 26) ?? '协同任务'}`
+            void renameThread(resolvedThreadId, shortTitle)
+          }
+          const projSettings = useTeamStore.getState().projectSettingsByProject[targetProjectId]
+          const projectMode =
+            parsedCommand.executionMode ?? projSettings?.defaultExecutionMode ?? 'confirm'
+          await useTeamStore.getState().startTeamPlanning({
+            projectId: targetProjectId,
+            sourceThreadId: resolvedThreadId,
+            prompt: teamPrompt,
+            preferredProvider: provider,
+            preferredModelId: modelId,
+            preferredEffort: effort,
+            ...(parsedCommand.executionMode ? { executionMode: parsedCommand.executionMode } : {}),
+            ...(parsedCommand.costProfile ? { costProfile: parsedCommand.costProfile } : {})
+          })
+          showToast(
+            projectMode === 'auto'
+              ? '已启动 /team（全自动 Auto）：已登记看板，规划蓝图后将自动执行…'
+              : '已启动 /team 强脑规划：已登记看板「待规划」，正在生成压缩蓝图…',
+            'success'
+          )
+          onAfterSend?.()
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : '启动 /team 规划失败', 'error')
+        }
+        return
+      }
     }
 
     // Merge any inline @file chips into turn attachments (deduplicated) before clearing editor
@@ -1035,8 +1384,16 @@ export function FloatingPillComposer({
                         : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
                     )}
                   >
-                    {item.name === 'team' ? (
+                    {item.name === 'do' ? (
+                      <Zap className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    ) : item.name === 'fix' ? (
+                      <Wrench className="size-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+                    ) : item.name === 'team' ? (
                       <Users className="size-3.5 shrink-0 text-violet-600 dark:text-violet-400" />
+                    ) : item.name === 'spec' ? (
+                      <Layers className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                    ) : item.name === 'log' ? (
+                      <ClipboardCheck className="size-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
                     ) : item.name === 'clear' ? (
                       <Eraser className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
                     ) : item.name === 'proto' ? (
@@ -1090,6 +1447,27 @@ export function FloatingPillComposer({
               e.preventDefault()
             }
             void handleFilesSelected(files)
+            return
+          }
+          const pastedText = e.clipboardData?.getData('text/plain') ?? ''
+          if (
+            pastedText &&
+            editor &&
+            (/^\/(?:do|fix|team|spec|log|clear|proto)(?:\s|$)/i.test(pastedText.trim()) ||
+              /(?:^|\s)@[^\s@]+\//.test(pastedText))
+          ) {
+            const currentText = editor.getText({ blockSeparator: '\n' }).trim()
+            if (!currentText) {
+              e.preventDefault()
+              editor.commands.setContent(
+                parsePlainTextToComposerContent(
+                  pastedText,
+                  keyStateRef.current.knownCommandCategories
+                ),
+                { emitUpdate: true }
+              )
+              editor.commands.focus('end')
+            }
           }
         }}
         onDragEnter={(e) => {
@@ -1199,6 +1577,56 @@ export function FloatingPillComposer({
                     <X className="size-3" />
                   </button>
                 </div>
+              )
+            })}
+          </div>
+        )}
+
+        {/* Quick flag helper strip when leading slash command supports mode flags */}
+        {activeWorkflowMeta && (
+          <div
+            className={cn(
+              'thin-scroll -mx-1 flex items-center gap-1.5 overflow-x-auto border-b border-[var(--border-whisper)]',
+              compact ? 'px-4 py-1.5' : 'px-5 py-1.5'
+            )}
+          >
+            <span className="shrink-0 text-[10.5px] text-[var(--text-tertiary)]">
+              参数快捷切换:
+            </span>
+            {activeWorkflowMeta.options.map((opt) => {
+              const active = activeWorkflowMeta.activeFlags.has(opt.flag)
+              return (
+                <button
+                  key={opt.flag}
+                  type="button"
+                  aria-pressed={active}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    if (!editor) return
+                    const currentPlain = editor.getText({ blockSeparator: '\n' })
+                    const nextPlain = toggleWorkflowFlagInPlainText(
+                      currentPlain,
+                      activeWorkflowMeta.command,
+                      opt.flag
+                    )
+                    editor.commands.setContent(
+                      parsePlainTextToComposerContent(
+                        nextPlain,
+                        keyStateRef.current.knownCommandCategories
+                      ),
+                      { emitUpdate: true }
+                    )
+                    editor.commands.focus('end')
+                  }}
+                  className={cn(
+                    'shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 font-mono text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
+                    active
+                      ? 'bg-[var(--surface-active)] font-medium text-[var(--text-primary)]'
+                      : 'bg-[var(--surface-pill)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                  )}
+                >
+                  {opt.label}
+                </button>
               )
             })}
           </div>

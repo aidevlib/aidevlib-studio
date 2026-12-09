@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest'
 import { generateText } from '@tiptap/react'
 import { StarterKit } from '@tiptap/starter-kit'
 import {
+  CommandFlagChip,
   FileMentionChip,
   SlashCommandChip,
+  isAllowedCommandFlag,
   isLikelyFileMentionPath,
   parsePlainTextToComposerContent,
+  parseWorkbenchCommandInput,
   type SlashCommandCategory
 } from '../composer-token-nodes'
 
@@ -55,9 +58,13 @@ describe('composer-token-nodes', () => {
       }
     ])
 
-    const roundTrip = generateText(doc, [StarterKit, SlashCommandChip, FileMentionChip], {
-      blockSeparator: '\n'
-    })
+    const roundTrip = generateText(
+      doc,
+      [StarterKit, SlashCommandChip, CommandFlagChip, FileMentionChip],
+      {
+        blockSeparator: '\n'
+      }
+    )
     expect(roundTrip).toBe(input)
   })
 
@@ -73,9 +80,13 @@ describe('composer-token-nodes', () => {
         isDirectory: false
       }
     })
-    const roundTrip = generateText(doc, [StarterKit, SlashCommandChip, FileMentionChip], {
-      blockSeparator: '\n'
-    })
+    const roundTrip = generateText(
+      doc,
+      [StarterKit, SlashCommandChip, CommandFlagChip, FileMentionChip],
+      {
+        blockSeparator: '\n'
+      }
+    )
     expect(roundTrip).toBe(input)
   })
 
@@ -91,5 +102,82 @@ describe('composer-token-nodes', () => {
       type: 'slashCommandChip',
       attrs: { name: 'proto', category: 'workbench' }
     })
+  })
+
+  it('parses /do, /fix, /spec, /log commands and workflow flags into commandFlagChip and round-trips losslessly', () => {
+    const cases = [
+      '/do --plan 新增导出 CSV 功能 @src/App.tsx',
+      '/fix --plan 修复列表白屏',
+      '/spec run --auto INT-1a',
+      '/spec 开放平台架构设计',
+      '/log 完成登录弹窗优化',
+      '/team --auto --eco 重构设置页'
+    ]
+    const extensions = [StarterKit, SlashCommandChip, CommandFlagChip, FileMentionChip]
+
+    for (const input of cases) {
+      const doc = parsePlainTextToComposerContent(input)
+      expect(generateText(doc, extensions, { blockSeparator: '\n' })).toBe(input)
+    }
+
+    const doDoc = parsePlainTextToComposerContent('/do --plan 修复列表')
+    expect(doDoc.content[0]?.content?.slice(0, 3)).toEqual([
+      { type: 'slashCommandChip', attrs: { name: 'do', category: 'workbench' } },
+      { type: 'text', text: ' ' },
+      { type: 'commandFlagChip', attrs: { flag: '--plan', command: 'do' } }
+    ])
+
+    const specRunDoc = parsePlainTextToComposerContent('/spec run --auto DEMO-1')
+    expect(specRunDoc.content[0]?.content?.filter((n) => n.type === 'commandFlagChip')).toEqual([
+      { type: 'commandFlagChip', attrs: { flag: 'run', command: 'spec' } },
+      { type: 'commandFlagChip', attrs: { flag: '--auto', command: 'spec' } }
+    ])
+
+    // Prose word 'run' inside normal /spec draft prompt stays text unless leading
+    expect(isAllowedCommandFlag('spec', 'run')).toBe(true)
+    expect(isAllowedCommandFlag('do', '--auto')).toBe(false)
+    const proseDoc = parsePlainTextToComposerContent('/spec 实现 please run checks')
+    expect(proseDoc.content[0]?.content?.some((n) => n.type === 'commandFlagChip')).toBe(false)
+  })
+
+  it('parses structured P2-D workbench command payloads accurately', () => {
+    expect(parseWorkbenchCommandInput('/do --plan 新增用户筛选')).toEqual({
+      command: 'do',
+      preflight: true,
+      prompt: '新增用户筛选'
+    })
+    expect(parseWorkbenchCommandInput('/fix 列表闪烁报错')).toEqual({
+      command: 'fix',
+      preflight: false,
+      prompt: '列表闪烁报错'
+    })
+    expect(parseWorkbenchCommandInput('/spec run --auto INT-1a')).toEqual({
+      command: 'spec',
+      subcommand: 'run',
+      planQuery: 'INT-1a',
+      executionMode: 'auto'
+    })
+    expect(parseWorkbenchCommandInput('/spec run')).toEqual({
+      command: 'spec',
+      subcommand: 'run',
+      planQuery: '',
+      executionMode: undefined
+    })
+    expect(parseWorkbenchCommandInput('/spec 开放平台插件系统')).toEqual({
+      command: 'spec',
+      subcommand: 'draft',
+      prompt: '开放平台插件系统'
+    })
+    expect(parseWorkbenchCommandInput('/log 补录快捷键改动')).toEqual({
+      command: 'log',
+      summary: '补录快捷键改动'
+    })
+    expect(parseWorkbenchCommandInput('/team --auto --eco 优化缓存')).toEqual({
+      command: 'team',
+      executionMode: 'auto',
+      costProfile: 'eco',
+      prompt: '优化缓存'
+    })
+    expect(parseWorkbenchCommandInput('普通聊天内容')).toBeNull()
   })
 })

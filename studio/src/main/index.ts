@@ -311,7 +311,21 @@ void app.whenReady().then(() => {
       commitProjectChanges
     },
     planSyncService,
-    onWorkEvent: emitWorkEvent
+    onWorkEvent: emitWorkEvent,
+    onWorkItemAccepted: ({ workItem, commitHash, changedFiles }) => {
+      teamOrchestratorService?.recordExternalDeliveryChangeLog({
+        projectId: workItem.projectId,
+        workItemId: workItem.id,
+        planId: workItem.planId,
+        sourceThreadId: workItem.activeThreadId,
+        kind: workItem.kind,
+        title: `${workItem.code} ${workItem.title}`,
+        summary: workItem.descriptionMd.trim() || workItem.title,
+        changedFiles,
+        baseCommit: workItem.baseCommit,
+        commitHash
+      })
+    }
   })
 
   pmWorkflowService = new PmWorkflowService({

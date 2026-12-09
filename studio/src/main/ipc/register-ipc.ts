@@ -58,6 +58,7 @@ import type {
   PmSignoffSpecPackInput,
   PmSyncEvent,
   PostTeamBoardMessageInput,
+  RecordQuickDeliveryInput,
   RejectWorkItemInput,
   ResolveBotEscalationInput,
   ResolveTeamApprovalInput,
@@ -1047,6 +1048,9 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
   )
   ipcMain.handle('team:listChangeLogs', (_e, projectId?: string | null) =>
     teamOrchestratorService.listProjectChangeLogs(projectId)
+  )
+  ipcMain.handle('team:recordQuickDelivery', (_e, input: RecordQuickDeliveryInput) =>
+    teamOrchestratorService.recordQuickDelivery(input)
   )
 
   // On-demand Rust PTY terminal

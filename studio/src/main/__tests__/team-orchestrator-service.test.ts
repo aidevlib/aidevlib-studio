@@ -1955,4 +1955,40 @@ describe('P2-C Triad Autopilot & Tiered Blocker Triage Engine', () => {
 
     service.dispose()
   })
+
+  it('records /log quick deliveries and external single-agent acceptances into Kanban and ProjectChangeLog', async () => {
+    const { root } = makeTriadRepo()
+    const harness = createMockEngine(root)
+    const store = new TeamCollabStore(root)
+    const teamEvents: TeamStreamEvent[] = []
+    const workEvents: WorkSyncEvent[] = []
+
+    const service = new TeamOrchestratorService({
+      engine: harness.engine,
+      store,
+      gitService: {
+        getHeadCommit: async () => 'abc1234',
+        getWorkingDiffStats: async () => [{ path: 'src/renderer/Button.tsx', additions: 12, deletions: 3 }]
+      },
+      onTeamEvent: (ev) => teamEvents.push(ev),
+      onWorkEvent: (ev) => workEvents.push(ev)
+    })
+
+    const logged = await service.recordQuickDelivery({
+      projectId: 'proj_1',
+      title: '优化按钮悬停反馈与焦点样式',
+      summary: '补齐按钮 focus ring 与悬停渐变',
+      sourceThreadId: 'thr_1'
+    })
+
+    expect(logged.workItem.status).toBe('done')
+    expect(logged.workItem.headCommit).toBe('abc1234')
+    expect(logged.changeLog.workItemId).toBe(logged.workItem.id)
+    expect(logged.changeLog.changedFiles).toHaveLength(1)
+    expect(workEvents.some((e) => e.type === 'workItem.updated')).toBe(true)
+    expect(teamEvents.some((e) => e.type === 'team.changelog_added')).toBe(true)
+    expect(service.listProjectChangeLogs('proj_1')).toHaveLength(1)
+
+    service.dispose()
+  })
 })

@@ -42,6 +42,8 @@ import type {
   PmSyncEvent,
   PostTeamBoardMessageInput,
   ProjectChangeLogRecord,
+  RecordQuickDeliveryInput,
+  RecordQuickDeliveryResult,
   ResolveTeamApprovalInput,
   ResolveTriadBlockerInput,
   StartTeamPlanningInput,
@@ -1648,6 +1650,103 @@ export class TeamOrchestratorService {
 
   listProjectChangeLogs(projectId?: string | null): ProjectChangeLogRecord[] {
     return this.store.listChangeLogs(projectId)
+  }
+
+  recordExternalDeliveryChangeLog(input: {
+    projectId: string
+    workItemId?: string | null
+    planId?: string | null
+    sourceThreadId?: string | null
+    kind: WorkItemKind
+    title: string
+    summary: string
+    changedFiles: ChangedFileStat[]
+    baseCommit?: string | null
+    commitHash?: string | null
+  }): ProjectChangeLogRecord {
+    const projectPref = this.engine.getEffectiveProjectPreference(input.projectId)
+    const entry: ProjectChangeLogRecord = {
+      id: `chg_${randomUUID().slice(0, 10)}`,
+      projectId: input.projectId,
+      runId: null,
+      workItemId: input.workItemId ?? null,
+      planId: input.planId ?? null,
+      sourceThreadId: input.sourceThreadId ?? null,
+      kind: input.kind,
+      title: input.title,
+      summary: input.summary,
+      rolesUsed: [
+        {
+          roleKey: 'implementer',
+          roleName: '单 Agent 直做',
+          provider: projectPref.provider,
+          modelId: projectPref.modelId
+        }
+      ],
+      changedFiles: input.changedFiles,
+      baseCommit: input.baseCommit ?? null,
+      commitHash: input.commitHash ?? null,
+      durationMs: null,
+      completedAt: Date.now()
+    }
+    this.store.addChangeLog(entry)
+    this.onTeamEvent({ type: 'team.changelog_added', entry })
+    return entry
+  }
+
+  async recordQuickDelivery(input: RecordQuickDeliveryInput): Promise<RecordQuickDeliveryResult> {
+    const project = this.engine.getProject(input.projectId)
+    if (!project) {
+      throw new Error(`未找到目标工程（${input.projectId}）`)
+    }
+    const cleanTitle = input.title.trim()
+    if (!cleanTitle) {
+      throw new Error('请填写要记录的功能或改动说明')
+    }
+    const now = Date.now()
+    const [changedFiles, headCommit] = await Promise.all([
+      this.gitService.getWorkingDiffStats(project.rootPath, null).catch(() => []),
+      this.gitService.getHeadCommit(project.rootPath).catch(() => null)
+    ])
+    const kind = input.kind ?? inferWorkItemKindFromPrompt(cleanTitle)
+    const summary = input.summary?.trim() || cleanTitle
+
+    const createdWorkItem = this.engine.createWorkItem({
+      projectId: project.id,
+      kind,
+      title: cleanTitle.slice(0, 140),
+      descriptionMd: summary,
+      status: 'done',
+      priority: kind === 'bug' ? 'p1' : 'p2',
+      metaJson: JSON.stringify({
+        source: 'quick_log',
+        sourceThreadId: input.sourceThreadId ?? null
+      })
+    })
+    const workItem =
+      this.engine.updateWorkItem(createdWorkItem.id, {
+        status: 'done',
+        changedFilesJson: JSON.stringify(changedFiles),
+        headCommit,
+        completedAt: now
+      }) ?? createdWorkItem
+    this.onWorkEvent({
+      type: 'workItem.updated',
+      projectId: project.id,
+      workItem
+    })
+
+    const changeLog = this.recordExternalDeliveryChangeLog({
+      projectId: project.id,
+      workItemId: workItem.id,
+      sourceThreadId: input.sourceThreadId ?? null,
+      kind,
+      title: workItem.title,
+      summary,
+      changedFiles,
+      commitHash: headCommit
+    })
+    return { workItem, changeLog }
   }
 
   async startTeamPlanning(input: StartTeamPlanningInput): Promise<TeamRunRecord> {

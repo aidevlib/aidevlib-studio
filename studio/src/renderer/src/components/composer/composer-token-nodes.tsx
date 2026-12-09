@@ -6,7 +6,7 @@ import {
   type NodeViewProps
 } from '@tiptap/react'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
-import { Command, Sparkles, Terminal, Users, X } from 'lucide-react'
+import { ClipboardCheck, Command, Layers, Sparkles, Terminal, Users, Wrench, X, Zap } from 'lucide-react'
 import { FileTypeIcon, FolderIcon } from '@/components/file-tree'
 import { cn } from '@/lib/cn'
 
@@ -17,6 +17,10 @@ export type ComposerInlineNode =
   | {
       type: 'slashCommandChip'
       attrs: { name: string; category: SlashCommandCategory }
+    }
+  | {
+      type: 'commandFlagChip'
+      attrs: { flag: string; command?: string }
     }
   | {
       type: 'fileMentionChip'
@@ -103,7 +107,11 @@ const KNOWN_ROOT_FILENAMES = new Set([
 ])
 
 const BUILTIN_SLASH_CHIP_CATEGORIES: Readonly<Record<string, SlashCommandCategory>> = {
+  do: 'workbench',
+  fix: 'workbench',
   team: 'workbench',
+  spec: 'workbench',
+  log: 'workbench',
   clear: 'workbench',
   proto: 'workbench',
   plan: 'agent',
@@ -117,6 +125,116 @@ const BUILTIN_SLASH_CHIP_CATEGORIES: Readonly<Record<string, SlashCommandCategor
   teamwork: 'skill',
   review: 'skill',
   commit: 'skill'
+}
+
+export const WORKFLOW_COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
+  do: new Set(['--plan']),
+  fix: new Set(['--plan']),
+  team: new Set(['--auto', '--confirm', '--eco', '--balanced', '--max']),
+  spec: new Set(['run', '--auto', '--confirm'])
+}
+
+export function isAllowedCommandFlag(command: string, token: string): boolean {
+  const allowed = WORKFLOW_COMMAND_ALLOWED_FLAGS[command.trim().toLowerCase()]
+  if (!allowed) return false
+  return allowed.has(token.trim().toLowerCase())
+}
+
+export type ParsedWorkbenchCommand =
+  | { command: 'do' | 'fix'; preflight: boolean; prompt: string }
+  | {
+      command: 'team'
+      executionMode?: 'auto' | 'confirm'
+      costProfile?: 'eco' | 'balanced' | 'max'
+      prompt: string
+    }
+  | {
+      command: 'spec'
+      subcommand: 'run'
+      planQuery: string
+      executionMode?: 'auto' | 'confirm'
+    }
+  | {
+      command: 'spec'
+      subcommand: 'draft'
+      prompt: string
+    }
+  | {
+      command: 'log'
+      summary: string
+    }
+
+export function parseWorkbenchCommandInput(rawText: string): ParsedWorkbenchCommand | null {
+  const trimmed = rawText.trim()
+  const match = /^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(trimmed)
+  if (!match?.[1]) return null
+
+  const cmd = match[1].toLowerCase()
+  let remaining = (match[2] ?? '').trim()
+
+  if (cmd === 'do' || cmd === 'fix') {
+    let preflight = false
+    while (true) {
+      const flagMatch = /^(--plan)(?=\s|$)\s*/i.exec(remaining)
+      if (!flagMatch?.[1]) break
+      preflight = true
+      remaining = remaining.slice(flagMatch[0].length).trim()
+    }
+    return { command: cmd, preflight, prompt: remaining }
+  }
+
+  if (cmd === 'team') {
+    let executionMode: 'auto' | 'confirm' | undefined
+    let costProfile: 'eco' | 'balanced' | 'max' | undefined
+    while (true) {
+      const flagMatch = /^(--(?:auto|confirm|eco|balanced|max))(?=\s|$)\s*/i.exec(remaining)
+      if (!flagMatch?.[1]) break
+      const flag = flagMatch[1].toLowerCase()
+      if (flag === '--auto' || flag === '--confirm') {
+        executionMode = flag === '--auto' ? 'auto' : 'confirm'
+      } else {
+        costProfile = flag.slice(2) as 'eco' | 'balanced' | 'max'
+      }
+      remaining = remaining.slice(flagMatch[0].length).trim()
+    }
+    return { command: 'team', executionMode, costProfile, prompt: remaining }
+  }
+
+  if (cmd === 'spec') {
+    const rawBody = remaining
+    let hasRun = false
+    let executionMode: 'auto' | 'confirm' | undefined
+    while (true) {
+      const flagMatch = /^(run|--auto|--confirm)(?=\s|$)\s*/i.exec(remaining)
+      if (!flagMatch?.[1]) break
+      const tok = flagMatch[1].toLowerCase()
+      if (tok === 'run') {
+        hasRun = true
+      } else {
+        executionMode = tok === '--auto' ? 'auto' : 'confirm'
+      }
+      remaining = remaining.slice(flagMatch[0].length).trim()
+    }
+    if (hasRun) {
+      return {
+        command: 'spec',
+        subcommand: 'run',
+        planQuery: remaining,
+        executionMode
+      }
+    }
+    return {
+      command: 'spec',
+      subcommand: 'draft',
+      prompt: rawBody
+    }
+  }
+
+  if (cmd === 'log') {
+    return { command: 'log', summary: remaining }
+  }
+
+  return null
 }
 
 export function basenameOfPath(rawPath: string): string {
@@ -174,7 +292,7 @@ export function parsePlainTextToComposerContent(
     const nodes: ComposerInlineNode[] = []
     let cursor = 0
 
-    // Parse leading /command token on line 0 when followed by whitespace or exact known command
+    // Parse leading /command token and consecutive workflow flags on line 0
     if (lineIdx === 0) {
       const cmdMatch = /^\/([a-zA-Z0-9:_-]+)(?:(\s+)|$)/.exec(line)
       if (cmdMatch?.[1]) {
@@ -189,6 +307,25 @@ export function parsePlainTextToComposerContent(
             nodes.push({ type: 'text', text: cmdMatch[2] })
           }
           cursor = cmdMatch[0].length
+
+          const cmdLower = cmdName.toLowerCase()
+          if (cmdLower in WORKFLOW_COMMAND_ALLOWED_FLAGS && cmdMatch[2]) {
+            while (cursor < line.length) {
+              const flagMatch = /^([^\s]+)(\s*)/.exec(line.slice(cursor))
+              if (!flagMatch?.[1] || !isAllowedCommandFlag(cmdLower, flagMatch[1])) {
+                break
+              }
+              nodes.push({
+                type: 'commandFlagChip',
+                attrs: { flag: flagMatch[1].toLowerCase(), command: cmdLower }
+              })
+              if (flagMatch[2]) {
+                nodes.push({ type: 'text', text: flagMatch[2] })
+              }
+              cursor += flagMatch[0].length
+              if (!flagMatch[2]) break
+            }
+          }
         }
       }
     }
@@ -289,14 +426,37 @@ function SlashCommandChipView({
   selected
 }: NodeViewProps): React.JSX.Element {
   const name = String(node.attrs.name ?? '')
+  const lowerName = name.toLowerCase()
   const category = (node.attrs.category as SlashCommandCategory | undefined) ?? 'agent'
-  const isTeam = name.toLowerCase() === 'team'
+  const isTeam = lowerName === 'team'
 
-  const chipStyle = isTeam
-    ? 'bg-violet-500/12 text-violet-700 hover:bg-violet-500/18 dark:bg-violet-500/20 dark:text-violet-300 dark:hover:bg-violet-500/28'
-    : category === 'skill'
-      ? 'bg-sky-500/12 text-sky-700 hover:bg-sky-500/18 dark:bg-sky-500/20 dark:text-sky-300 dark:hover:bg-sky-500/28'
-      : 'bg-[var(--surface-pill)] text-[var(--text-primary)] hover:bg-[var(--surface-active)]'
+  const chipStyle =
+    lowerName === 'do'
+      ? 'bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/18 dark:bg-emerald-500/20 dark:text-emerald-300 dark:hover:bg-emerald-500/28'
+      : lowerName === 'fix'
+        ? 'bg-rose-500/12 text-rose-700 hover:bg-rose-500/18 dark:bg-rose-500/20 dark:text-rose-300 dark:hover:bg-rose-500/28'
+        : isTeam
+          ? 'bg-violet-500/12 text-violet-700 hover:bg-violet-500/18 dark:bg-violet-500/20 dark:text-violet-300 dark:hover:bg-violet-500/28'
+          : lowerName === 'spec'
+            ? 'bg-amber-500/12 text-amber-800 hover:bg-amber-500/18 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/28'
+            : lowerName === 'log'
+              ? 'bg-teal-500/12 text-teal-700 hover:bg-teal-500/18 dark:bg-teal-500/20 dark:text-teal-300 dark:hover:bg-teal-500/28'
+              : category === 'skill'
+                ? 'bg-sky-500/12 text-sky-700 hover:bg-sky-500/18 dark:bg-sky-500/20 dark:text-sky-300 dark:hover:bg-sky-500/28'
+                : 'bg-[var(--surface-pill)] text-[var(--text-primary)] hover:bg-[var(--surface-active)]'
+
+  const tooltipTitle =
+    lowerName === 'do'
+      ? '/do 1 档轻量直做并同步看板（悬停点击 × 移除）'
+      : lowerName === 'fix'
+        ? '/fix 1 档缺陷快修并同步看板（悬停点击 × 移除）'
+        : isTeam
+          ? '/team 2 档跨 CLI 智能协同（悬停点击 × 移除）'
+          : lowerName === 'spec'
+            ? '/spec 3 档三件套规划与三角色闭环（悬停点击 × 移除）'
+            : lowerName === 'log'
+              ? '/log 补录当前改动至看板（悬停点击 × 移除）'
+              : `/${name} 指令（悬停点击 × 移除）`
 
   const handleRemove = (e: React.MouseEvent): void => {
     e.preventDefault()
@@ -322,7 +482,7 @@ function SlashCommandChipView({
         contentEditable={false}
         data-composer-chip="slash"
         data-command={name}
-        title={isTeam ? '/team 跨 CLI 智能协同（悬停点击 × 移除）' : `/${name} 指令（悬停点击 × 移除）`}
+        title={tooltipTitle}
         className={cn(
           'group/chip relative mx-[1px] inline-flex h-[22px] -translate-y-[0.5px] items-center gap-1 rounded-md px-1.5 align-middle font-mono text-[12.5px] font-medium leading-none select-none transition-colors duration-120',
           chipStyle,
@@ -331,8 +491,16 @@ function SlashCommandChipView({
       >
         <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center">
           <span className="inline-flex items-center justify-center transition-opacity duration-100 group-hover/chip:opacity-0">
-            {isTeam ? (
+            {lowerName === 'do' ? (
+              <Zap className="size-3.5" strokeWidth={2.1} />
+            ) : lowerName === 'fix' ? (
+              <Wrench className="size-3.5" strokeWidth={2} />
+            ) : isTeam ? (
               <Users className="size-3.5" strokeWidth={2.1} />
+            ) : lowerName === 'spec' ? (
+              <Layers className="size-3.5" strokeWidth={2} />
+            ) : lowerName === 'log' ? (
+              <ClipboardCheck className="size-3.5" strokeWidth={2} />
             ) : category === 'skill' ? (
               <Sparkles className="size-3.5" strokeWidth={2} />
             ) : category === 'workbench' ? (
@@ -356,6 +524,77 @@ function SlashCommandChipView({
           </button>
         </span>
         <span>/{name}</span>
+      </span>
+    </NodeViewWrapper>
+  )
+}
+
+function CommandFlagChipView({
+  node,
+  getPos,
+  deleteNode,
+  editor,
+  selected
+}: NodeViewProps): React.JSX.Element {
+  const flag = String(node.attrs.flag ?? '')
+  const lowerFlag = flag.toLowerCase()
+
+  const flagStyle =
+    lowerFlag === '--plan'
+      ? 'bg-sky-500/12 text-sky-700 hover:bg-sky-500/18 dark:bg-sky-500/20 dark:text-sky-300 dark:hover:bg-sky-500/28'
+      : lowerFlag === '--auto'
+        ? 'bg-violet-500/12 text-violet-700 hover:bg-violet-500/18 dark:bg-violet-500/20 dark:text-violet-300 dark:hover:bg-violet-500/28'
+        : lowerFlag === '--eco'
+          ? 'bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/18 dark:bg-emerald-500/20 dark:text-emerald-300 dark:hover:bg-emerald-500/28'
+          : lowerFlag === 'run'
+            ? 'bg-amber-500/12 text-amber-800 hover:bg-amber-500/18 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/28'
+            : 'bg-[var(--surface-pill)] text-[var(--text-secondary)] hover:bg-[var(--surface-active)]'
+
+  const handleRemove = (e: React.MouseEvent): void => {
+    e.preventDefault()
+    e.stopPropagation()
+    const pos = typeof getPos === 'function' ? getPos() : undefined
+    if (typeof pos === 'number') {
+      const afterPos = pos + node.nodeSize
+      const nextChar = editor.state.doc.textBetween(
+        afterPos,
+        Math.min(afterPos + 1, editor.state.doc.content.size)
+      )
+      const deleteTo = nextChar === ' ' ? afterPos + 1 : afterPos
+      editor.chain().focus().deleteRange({ from: pos, to: deleteTo }).run()
+      return
+    }
+    deleteNode()
+    editor.commands.focus()
+  }
+
+  return (
+    <NodeViewWrapper as="span" className="inline-flex align-baseline">
+      <span
+        contentEditable={false}
+        data-composer-chip="flag"
+        data-flag={flag}
+        title={`模式参数 ${flag}（悬停点击 × 移除）`}
+        className={cn(
+          'group/chip relative mx-[1px] inline-flex h-[20px] -translate-y-[0.5px] items-center gap-1 rounded-md px-1.5 align-middle font-mono text-[11.5px] font-medium leading-none select-none transition-colors duration-120',
+          flagStyle,
+          selected && 'ring-2 ring-[var(--focus-ring)]'
+        )}
+      >
+        <span>{flag}</span>
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label={`移除参数 ${flag}`}
+          onMouseDown={(e) => {
+            e.preventDefault()
+            e.stopPropagation()
+          }}
+          onClick={handleRemove}
+          className="hidden size-3 cursor-pointer items-center justify-center rounded-sm group-hover/chip:inline-flex hover:bg-black/10 dark:hover:bg-white/15"
+        >
+          <X className="size-2.5" strokeWidth={2.4} />
+        </button>
       </span>
     </NodeViewWrapper>
   )
@@ -470,6 +709,45 @@ export const SlashCommandChip = Node.create({
 
   addNodeView() {
     return ReactNodeViewRenderer(SlashCommandChipView)
+  }
+})
+
+export const CommandFlagChip = Node.create({
+  name: 'commandFlagChip',
+  group: 'inline',
+  inline: true,
+  atom: true,
+  selectable: true,
+
+  addAttributes() {
+    return {
+      flag: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-flag') ?? '',
+        renderHTML: (attrs) => ({ 'data-flag': attrs.flag })
+      },
+      command: {
+        default: '',
+        parseHTML: (el) => el.getAttribute('data-command') ?? '',
+        renderHTML: (attrs) => ({ 'data-command': attrs.command })
+      }
+    }
+  },
+
+  parseHTML() {
+    return [{ tag: 'span[data-composer-chip="flag"]' }]
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return ['span', mergeAttributes({ 'data-composer-chip': 'flag' }, HTMLAttributes)]
+  },
+
+  renderText({ node }) {
+    return String(node.attrs.flag ?? '')
+  },
+
+  addNodeView() {
+    return ReactNodeViewRenderer(CommandFlagChipView)
   }
 })
 

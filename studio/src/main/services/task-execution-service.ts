@@ -81,6 +81,11 @@ export interface TaskExecutionServiceOptions {
   gitService: TaskExecutionGitService
   planSyncService: TaskExecutionPlanSyncService
   onWorkEvent: (event: WorkSyncEvent) => void
+  onWorkItemAccepted?: (info: {
+    workItem: WorkItemRecord
+    commitHash?: string | null
+    changedFiles: ChangedFileStat[]
+  }) => void
 }
 
 export interface CompileContextPacketInput {
@@ -340,6 +345,7 @@ export class TaskExecutionService {
   private readonly gitService: TaskExecutionGitService
   private readonly planSyncService: TaskExecutionPlanSyncService
   private readonly onWorkEvent: (event: WorkSyncEvent) => void
+  private readonly onWorkItemAccepted?: TaskExecutionServiceOptions['onWorkItemAccepted']
   private readonly offEngine: () => void
   private readonly threadQueues = new Map<string, Promise<void>>()
   private readonly pendingTasks = new Set<Promise<void>>()
@@ -350,6 +356,7 @@ export class TaskExecutionService {
     this.gitService = options.gitService
     this.planSyncService = options.planSyncService
     this.onWorkEvent = options.onWorkEvent
+    this.onWorkItemAccepted = options.onWorkItemAccepted
 
     this.offEngine = this.engine.onEvent((event) => {
       if (this.disposed) return
@@ -761,6 +768,28 @@ export class TaskExecutionService {
       projectId: updatedWorkItem.projectId,
       workItem: updatedWorkItem
     })
+
+    if (this.onWorkItemAccepted) {
+      let acceptedFiles: ChangedFileStat[] = []
+      try {
+        const parsed: unknown = JSON.parse(updatedWorkItem.changedFilesJson || '[]')
+        if (Array.isArray(parsed)) {
+          acceptedFiles = parsed as ChangedFileStat[]
+        }
+      } catch {
+        acceptedFiles = []
+      }
+      if (acceptedFiles.length === 0) {
+        acceptedFiles = await this.gitService
+          .getWorkingDiffStats(project.rootPath, updatedWorkItem.baseCommit)
+          .catch(() => [])
+      }
+      this.onWorkItemAccepted({
+        workItem: updatedWorkItem,
+        commitHash: commitToLink ?? effectiveHeadCommit ?? null,
+        changedFiles: acceptedFiles
+      })
+    }
 
     return {
       workItem: updatedWorkItem,

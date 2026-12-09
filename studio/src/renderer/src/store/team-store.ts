@@ -4,6 +4,8 @@ import type {
   CompleteTeamManualStepInput,
   PostTeamBoardMessageInput,
   ProjectChangeLogRecord,
+  RecordQuickDeliveryInput,
+  RecordQuickDeliveryResult,
   ResolveTeamApprovalInput,
   ResolveTriadBlockerInput,
   StartTeamPlanningInput,
@@ -58,6 +60,7 @@ interface TeamState {
   deleteTeamRun: (runId: string) => Promise<void>
   resolveTeamApproval: (input: ResolveTeamApprovalInput) => Promise<boolean>
   completeTeamManualStep: (input: CompleteTeamManualStepInput) => Promise<TeamRunRecord | null>
+  recordQuickDelivery: (input: RecordQuickDeliveryInput) => Promise<RecordQuickDeliveryResult>
   openTeamRunDetail: (runId: string, tab?: TeamDetailTab) => void
   setActiveDetailTab: (tab: TeamDetailTab) => void
   closeTeamRunDetail: () => void
@@ -384,6 +387,21 @@ export const useTeamStore = create<TeamState>((set, get) => ({
       set((state) => mergeRunIntoState(state, updated))
     }
     return updated
+  },
+
+  recordQuickDelivery: async (input) => {
+    const res = await window.workbenchApi.recordQuickDelivery(input)
+    set((state) => {
+      const existingProj = state.changeLogsByProject[input.projectId] ?? []
+      return {
+        changeLogsByProject: {
+          ...state.changeLogsByProject,
+          [input.projectId]: mergeChangeLogList(existingProj, res.changeLog)
+        },
+        allChangeLogs: mergeChangeLogList(state.allChangeLogs, res.changeLog)
+      }
+    })
+    return res
   },
 
   openTeamRunDetail: (runId, tab) => {

@@ -229,6 +229,7 @@ const workbenchApi: WorkbenchApi = {
   resolveTeamApproval: (input) => ipcRenderer.invoke('team:resolveApproval', input),
   completeTeamManualStep: (input) => ipcRenderer.invoke('team:completeManualStep', input),
   listProjectChangeLogs: (projectId) => ipcRenderer.invoke('team:listChangeLogs', projectId),
+  recordQuickDelivery: (input) => ipcRenderer.invoke('team:recordQuickDelivery', input),
   onTeamEvent: (listener) => {
     const wrapped = (_event: Electron.IpcRendererEvent, payload: TeamStreamEvent): void => {
       listener(payload)

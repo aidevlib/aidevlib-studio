@@ -833,6 +833,19 @@ export interface ProjectChangeLogRecord {
   completedAt: number
 }
 
+export interface RecordQuickDeliveryInput {
+  projectId: string
+  title: string
+  summary?: string
+  kind?: WorkItemKind
+  sourceThreadId?: string | null
+}
+
+export interface RecordQuickDeliveryResult {
+  workItem: WorkItemRecord
+  changeLog: ProjectChangeLogRecord
+}
+
 export interface StartTeamPlanningInput {
   projectId: string
   sourceThreadId?: string | null
@@ -1121,6 +1134,7 @@ export interface WorkbenchApi {
   resolveTeamApproval(input: ResolveTeamApprovalInput): Promise<boolean>
   completeTeamManualStep(input: CompleteTeamManualStepInput): Promise<TeamRunRecord | null>
   listProjectChangeLogs(projectId?: string | null): Promise<ProjectChangeLogRecord[]>
+  recordQuickDelivery(input: RecordQuickDeliveryInput): Promise<RecordQuickDeliveryResult>
   onTeamEvent(listener: (event: TeamStreamEvent) => void): () => void
 
   // On-demand Rust PTY Terminal
