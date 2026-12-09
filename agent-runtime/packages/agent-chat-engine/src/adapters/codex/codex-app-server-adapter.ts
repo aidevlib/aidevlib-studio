@@ -4,6 +4,11 @@ import type {
   ApprovalMeta,
   ModelOption,
   ProviderProbeInfo,
+  QuestionAnswer,
+  QuestionField,
+  QuestionOption,
+  QuestionRequestMeta,
+  TurnExecutionMode,
   TurnUsage
 } from '../../types.js'
 import {
@@ -14,6 +19,7 @@ import {
   type AdapterRunTurnRequest,
   type StructuredAgentAdapter
 } from '../adapter-contract.js'
+import { parseAcpFormElicitation } from '../acp/acp-form-elicitation.js'
 import { AcpJsonRpcPeer } from '../acp/acp-json-rpc-peer.js'
 
 const CODEX_FALLBACK_MODELS: readonly ModelOption[] = [
@@ -27,7 +33,8 @@ const CODEX_FALLBACK_MODELS: readonly ModelOption[] = [
       { value: 'high', label: 'High' },
       { value: 'xhigh', label: 'XHigh' }
     ],
-    defaultEffort: 'high'
+    defaultEffort: 'high',
+    contextWindow: 272_000
   },
   {
     id: 'gpt-5-codex',
@@ -38,7 +45,8 @@ const CODEX_FALLBACK_MODELS: readonly ModelOption[] = [
       { value: 'medium', label: 'Med' },
       { value: 'high', label: 'High' }
     ],
-    defaultEffort: 'medium'
+    defaultEffort: 'medium',
+    contextWindow: 272_000
   },
   {
     id: 'o4-mini',
@@ -49,12 +57,119 @@ const CODEX_FALLBACK_MODELS: readonly ModelOption[] = [
       { value: 'medium', label: 'Med' },
       { value: 'high', label: 'High' }
     ],
-    defaultEffort: 'medium'
+    defaultEffort: 'medium',
+    contextWindow: 200_000
   }
 ]
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null
+}
+
+function readNum(rec: Record<string, unknown> | null, keys: readonly string[]): number | undefined {
+  if (!rec) return undefined
+  for (const key of keys) {
+    const val = rec[key]
+    if (typeof val === 'number' && Number.isFinite(val)) return val
+  }
+  return undefined
+}
+
+export function parseCodexUsageNotification(
+  params: Record<string, unknown>,
+  prev: TurnUsage | null
+): TurnUsage | null {
+  const tokenUsage = asRecord(params.tokenUsage) ?? asRecord(params.token_usage)
+  const info = asRecord(params.info)
+  const directUsage = asRecord(params.usage)
+
+  const lastUsage =
+    asRecord(tokenUsage?.last) ??
+    asRecord(info?.last_token_usage) ??
+    asRecord(info?.lastTokenUsage) ??
+    directUsage
+  const totalUsage =
+    asRecord(tokenUsage?.total) ??
+    asRecord(info?.total_token_usage) ??
+    asRecord(info?.totalTokenUsage)
+
+  const windowVal =
+    readNum(tokenUsage, ['modelContextWindow', 'model_context_window', 'contextWindow']) ??
+    readNum(info, ['model_context_window', 'modelContextWindow', 'contextWindow']) ??
+    readNum(params, ['modelContextWindow', 'model_context_window', 'contextWindow']) ??
+    prev?.contextWindow
+
+  const inputTokens =
+    readNum(lastUsage, ['inputTokens', 'input_tokens']) ??
+    readNum(totalUsage, ['inputTokens', 'input_tokens']) ??
+    prev?.inputTokens
+  const cachedInputTokens =
+    readNum(lastUsage, ['cachedInputTokens', 'cached_input_tokens', 'cache_read_input_tokens']) ??
+    readNum(totalUsage, ['cachedInputTokens', 'cached_input_tokens', 'cache_read_input_tokens']) ??
+    prev?.cachedInputTokens
+  const outputTokens =
+    readNum(totalUsage, ['outputTokens', 'output_tokens']) ??
+    readNum(lastUsage, ['outputTokens', 'output_tokens']) ??
+    prev?.outputTokens
+
+  const lastTotal = readNum(lastUsage, ['totalTokens', 'total_tokens'])
+  const contextTokens =
+    lastTotal ??
+    (inputTokens !== undefined ? inputTokens + (cachedInputTokens ?? 0) : prev?.contextTokens)
+
+  if (
+    inputTokens === undefined &&
+    outputTokens === undefined &&
+    cachedInputTokens === undefined &&
+    contextTokens === undefined &&
+    windowVal === undefined
+  ) {
+    return null
+  }
+
+  return {
+    ...(prev ?? {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(contextTokens !== undefined ? { contextTokens } : {}),
+    ...(windowVal !== undefined && windowVal > 0 ? { contextWindow: windowVal } : {})
+  }
+}
+
+const CODEX_PLAN_PROMPT_PREFIX =
+  '[PLAN MODE · STRICTLY READ-ONLY] Analyze the codebase and formulate a concrete plan or structured blockers. Do NOT edit files or run mutating commands.'
+
+export function buildCodexThreadStartParams(input: {
+  cwd: string
+  modelId?: string | null
+  executionMode?: TurnExecutionMode
+}): Record<string, unknown> {
+  return {
+    cwd: input.cwd,
+    ...(input.modelId ? { model: input.modelId } : {}),
+    ...(input.executionMode === 'plan' ? { sandbox: 'read-only' } : {})
+  }
+}
+
+export function buildCodexTurnStartParams(input: {
+  threadId: string
+  text: string
+  modelId?: string | null
+  effort?: string | null
+  executionMode?: TurnExecutionMode
+}): Record<string, unknown> {
+  const effectiveText =
+    input.executionMode === 'plan'
+      ? `${CODEX_PLAN_PROMPT_PREFIX}\n\n${input.text}`
+      : input.text
+  return {
+    threadId: input.threadId,
+    input: [{ type: 'text', text: effectiveText }],
+    ...(input.modelId ? { model: input.modelId } : {}),
+    ...(input.effort ? { effort: input.effort } : {}),
+    ...(input.executionMode === 'plan' ? { sandbox: 'read-only' } : {})
+  }
 }
 
 /**
@@ -111,6 +226,7 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
     let resolvedThreadId = request.nativeSessionId
     let activeTurnId: string | null = null
     let stopped = false
+    let latestUsage: TurnUsage | null = null
 
     const peer = new AcpJsonRpcPeer(child.stdout, child.stdin, {
       onNotification: (method, params) => {
@@ -122,6 +238,12 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
         } else if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
           const delta = typeof rec.delta === 'string' ? rec.delta : ''
           if (delta) request.callbacks.onThinkingDelta(delta)
+        } else if (method === 'thread/tokenUsage/updated' || method === 'codex/event/token_count') {
+          const parsed = parseCodexUsageNotification(rec, latestUsage)
+          if (parsed) {
+            latestUsage = parsed
+            request.callbacks.onUsage?.(latestUsage)
+          }
         } else if (method === 'item/started' || method === 'item/completed') {
           const item = asRecord(rec.item)
           const itemType = typeof item?.type === 'string' ? item.type : ''
@@ -138,6 +260,11 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
             })
           }
         } else if (method === 'turn/completed') {
+          const parsed = parseCodexUsageNotification(rec, latestUsage)
+          if (parsed) {
+            latestUsage = parsed
+            request.callbacks.onUsage?.(latestUsage)
+          }
           turnDoneResolve()
         } else if (method === 'error') {
           const msg = typeof rec.message === 'string' ? rec.message : 'Codex turn error'
@@ -145,7 +272,96 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
         }
       },
       onRequest: (method, params) => {
+        if (method === 'item/tool/requestUserInput') {
+          const rec = asRecord(params)
+          const rawQuestions = Array.isArray(rec?.questions) ? rec.questions : []
+          const fields: QuestionField[] = []
+          for (let i = 0; i < rawQuestions.length; i++) {
+            const q = asRecord(rawQuestions[i])
+            if (!q) continue
+            const id = typeof q.id === 'string' && q.id.trim() ? q.id.trim() : `q${i + 1}`
+            const prompt = typeof q.question === 'string' && q.question.trim() ? q.question.trim() : ''
+            if (!prompt) continue
+            const header = typeof q.header === 'string' && q.header.trim() ? q.header.trim() : undefined
+            const rawOpts = Array.isArray(q.options) ? q.options : []
+            const options: QuestionOption[] = []
+            for (let j = 0; j < rawOpts.length; j++) {
+              const o = asRecord(rawOpts[j])
+              const label = typeof o?.label === 'string' ? o.label.trim() : ''
+              if (!label) continue
+              const description =
+                typeof o?.description === 'string' && o.description.trim()
+                  ? o.description.trim()
+                  : undefined
+              options.push({
+                id: `o${j + 1}`,
+                label,
+                ...(description ? { description } : {})
+              })
+            }
+            fields.push({
+              id,
+              ...(header ? { header } : {}),
+              prompt,
+              multiSelect: false,
+              options,
+              allowOther: q.isOther === true || options.length === 0,
+              required: true
+            })
+          }
+          if (fields.length === 0) {
+            return { answers: {} }
+          }
+          const meta: QuestionRequestMeta = {
+            requestId: randomUUID(),
+            questions: fields
+          }
+          return new Promise((resolve) => {
+            request.callbacks.onQuestionRequest(meta, (answers: QuestionAnswer[] | null) => {
+              if (!answers) {
+                resolve({ answers: {} })
+                return
+              }
+              const mapped: Record<string, { answers: string[] }> = {}
+              for (const field of fields) {
+                const ans = answers.find((a) => a.questionId === field.id)
+                if (!ans) continue
+                const other = ans.otherText?.trim()
+                const selectedLabel = ans.optionIds
+                  .map((optId) => field.options.find((opt) => opt.id === optId)?.label)
+                  .find((lbl): lbl is string => Boolean(lbl))
+                const value = other || selectedLabel
+                if (value) {
+                  mapped[field.id] = { answers: [value] }
+                }
+              }
+              resolve({ answers: mapped })
+            })
+          })
+        }
+        if (method === 'mcpServer/elicitation/request') {
+          const rec = asRecord(params)
+          if (rec?.mode === 'form') {
+            const parsed = parseAcpFormElicitation(params)
+            if (parsed) {
+              const meta: QuestionRequestMeta = {
+                requestId: randomUUID(),
+                ...(parsed.title ? { title: parsed.title } : {}),
+                questions: parsed.questions
+              }
+              return new Promise((resolve) => {
+                request.callbacks.onQuestionRequest(meta, (answers) => {
+                  resolve({ ...parsed.formatReply(answers), _meta: null })
+                })
+              })
+            }
+          }
+          return { action: 'decline', content: null, _meta: null }
+        }
         if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
+          if (request.executionMode === 'plan' && method === 'item/fileChange/requestApproval') {
+            return { decision: 'decline' }
+          }
           const rec = asRecord(params)
           const requestId = randomUUID()
           const approval: ApprovalMeta = {
@@ -201,10 +417,11 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
         const started = asRecord(
           await peer.request(
             'thread/start',
-            {
+            buildCodexThreadStartParams({
               cwd: request.cwd,
-              ...(request.modelId ? { model: request.modelId } : {})
-            },
+              modelId: request.modelId,
+              executionMode: request.executionMode
+            }),
             15_000
           )
         )
@@ -217,12 +434,13 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
       const turnResult = asRecord(
         await peer.request(
           'turn/start',
-          {
+          buildCodexTurnStartParams({
             threadId: resolvedThreadId,
-            input: [{ type: 'text', text: request.text }],
-            ...(request.modelId ? { model: request.modelId } : {}),
-            ...(request.effort ? { effort: request.effort } : {})
-          },
+            text: request.text,
+            modelId: request.modelId,
+            effort: request.effort,
+            executionMode: request.executionMode
+          }),
           15_000
         )
       )
@@ -232,7 +450,7 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
       await turnDone
       return {
         nativeSessionId: resolvedThreadId,
-        usage: null,
+        usage: latestUsage,
         stopped
       }
     } finally {

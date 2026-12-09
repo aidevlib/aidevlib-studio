@@ -147,6 +147,14 @@ function getStringField(meta: Record<string, unknown>, key: string): string | nu
   return null
 }
 
+function getStringArrayField(meta: Record<string, unknown>, key: string): string[] {
+  const val = meta[key]
+  if (!Array.isArray(val)) return []
+  return val
+    .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+    .map((entry) => entry.trim())
+}
+
 async function readAgentsGuideSafely(projectRoot: string): Promise<string | null> {
   try {
     const raw = await readFile(join(projectRoot, 'AGENTS.md'), 'utf8')
@@ -176,6 +184,8 @@ function modeObjectiveText(mode: WorkExecutionMode): string {
       return 'Diagnose the root cause of this bug, implement a clean fix without regressions, and verify that the reproduction case is resolved.'
     case 'decompose_plan':
       return 'Analyze this work item, inspect the codebase, and break it down into concrete actionable implementation tasks, steps, and verification criteria.'
+    case 'plan_preflight':
+      return 'STRICTLY READ-ONLY PLAN PREFLIGHT: Inspect the target files, dependencies, and project rules without modifying any file. Verify whether all prerequisites and file paths exist and check for conflicts. If blockers exist, output structured `[BLOCKED]` items classified as Tier A (manifest/naming/lint alignment), Tier B (shared-module patch), or Tier C (contract/product decision). Otherwise output a concise, concrete implementation plan.'
     case 'implement':
     default:
       return 'Implement this work item directly in the repository following project conventions, and verify the changes with relevant typechecks/tests.'
@@ -236,6 +246,13 @@ export async function compileWorkItemContextPacket(
   const rootCause = getStringField(meta, 'rootCause')
   const release = getStringField(meta, 'release')
   const specPath = getStringField(meta, 'specPath')
+  const basis = getStringField(meta, 'basis')
+  const outOfScope = getStringField(meta, 'outOfScope')
+  const dependsOn = getStringArrayField(meta, 'dependsOn')
+  const modifyFiles = getStringArrayField(meta, 'modifyFiles')
+  const createFiles = getStringArrayField(meta, 'createFiles')
+  const refFiles = getStringArrayField(meta, 'refFiles')
+  const smokeAcs = getStringArrayField(meta, 'smokeAcs')
 
   if (severity) {
     metaBlocks.push(`- Severity: \`${severity}\``)
@@ -245,6 +262,27 @@ export async function compileWorkItemContextPacket(
   }
   if (specPath) {
     metaBlocks.push(`- Spec Path: \`${specPath}\``)
+  }
+  if (basis) {
+    metaBlocks.push(`- Basis: ${basis}`)
+  }
+  if (dependsOn.length > 0) {
+    metaBlocks.push(`- Depends On: ${dependsOn.map((d) => `\`${d}\``).join(', ')}`)
+  }
+  if (smokeAcs.length > 0) {
+    metaBlocks.push(`- Smoke Acceptance Cases: ${smokeAcs.map((ac) => `\`${ac}\``).join(', ')}`)
+  }
+  if (modifyFiles.length > 0) {
+    metaBlocks.push(`### Files to Modify\n${modifyFiles.map((f) => `- \`${f}\``).join('\n')}`)
+  }
+  if (createFiles.length > 0) {
+    metaBlocks.push(`### Files to Create\n${createFiles.map((f) => `- \`${f}\``).join('\n')}`)
+  }
+  if (refFiles.length > 0) {
+    metaBlocks.push(`### Reference Examples\n${refFiles.map((f) => `- \`${f}\``).join('\n')}`)
+  }
+  if (outOfScope) {
+    metaBlocks.push(`### Out of Scope\n${outOfScope}`)
   }
   if (reproSteps) {
     metaBlocks.push(`### Reproduction Steps\n${truncateText(reproSteps, MAX_TEXT_FIELD_CHARS)}`)
@@ -407,23 +445,35 @@ export class TaskExecutionService {
     let statusToSync: WorkItemStatus | null = null
 
     if (event.type === 'turn.completed') {
+      const meta = parseMetaObject(freshItem.metaJson)
+      const wasPlanPreflight = meta.lastExecutionMode === 'plan_preflight'
       if (event.status === 'completed') {
-        if (freshItem.status === 'in_progress') {
+        if (wasPlanPreflight) {
+          meta.planPreflightAt = Date.now()
+          delete meta.lastExecutionMode
+          patch.metaJson = JSON.stringify(meta)
+        } else if (freshItem.status === 'in_progress') {
           patch.status = 'in_review'
           statusToSync = 'in_review'
         }
-        const meta = parseMetaObject(freshItem.metaJson)
         if ('blockedReason' in meta || 'lastError' in meta) {
           delete meta.blockedReason
           delete meta.lastError
           patch.metaJson = JSON.stringify(meta)
         }
+      } else if (wasPlanPreflight) {
+        delete meta.lastExecutionMode
+        patch.metaJson = JSON.stringify(meta)
       }
       // For `status === 'stopped'` (user cancelled turn), preserve current status & partial diff stats.
     } else if (event.type === 'turn.failed') {
       const meta = parseMetaObject(freshItem.metaJson)
+      const wasPlanPreflight = meta.lastExecutionMode === 'plan_preflight'
+      if (wasPlanPreflight) {
+        delete meta.lastExecutionMode
+      }
       meta.lastError = event.message
-      if (freshItem.status === 'in_progress' && !event.recoverable) {
+      if (!wasPlanPreflight && freshItem.status === 'in_progress' && !event.recoverable) {
         patch.status = 'blocked'
         statusToSync = 'blocked'
         meta.blockedReason = event.message
@@ -534,6 +584,7 @@ export class TaskExecutionService {
       })
     }
 
+    const isPlanPreflight = mode === 'plan_preflight' || input.executionMode === 'plan'
     const meta = parseMetaObject(workItem.metaJson)
     let metaChanged = false
     if ('blockedReason' in meta) {
@@ -544,9 +595,18 @@ export class TaskExecutionService {
       delete meta.lastError
       metaChanged = true
     }
+    if (isPlanPreflight) {
+      meta.lastExecutionMode = 'plan_preflight'
+      metaChanged = true
+    } else if ('lastExecutionMode' in meta) {
+      delete meta.lastExecutionMode
+      metaChanged = true
+    }
+
+    const nextStatus: WorkItemStatus = isPlanPreflight ? workItem.status : 'in_progress'
 
     const patch: UpdateWorkItemPatch = {
-      status: 'in_progress',
+      ...(isPlanPreflight ? {} : { status: 'in_progress' }),
       activeThreadId: thread.id,
       ...(workItem.baseCommit === null && capturedBaseCommit !== null
         ? { baseCommit: capturedBaseCommit }
@@ -556,12 +616,14 @@ export class TaskExecutionService {
 
     const updatedWorkItem = this.engine.updateWorkItem(workItem.id, patch) ?? workItem
 
-    await this.syncWorkItemStatusSafely(
-      updatedWorkItem.projectId,
-      updatedWorkItem.planId,
-      updatedWorkItem.id,
-      'in_progress'
-    )
+    if (!isPlanPreflight) {
+      await this.syncWorkItemStatusSafely(
+        updatedWorkItem.projectId,
+        updatedWorkItem.planId,
+        updatedWorkItem.id,
+        nextStatus
+      )
+    }
 
     this.onWorkEvent({
       type: 'workItem.updated',
@@ -575,7 +637,8 @@ export class TaskExecutionService {
         text: compiledPrompt,
         provider: input.provider,
         modelId: input.modelId,
-        effort: input.effort
+        effort: input.effort,
+        ...(isPlanPreflight ? { executionMode: 'plan' } : {})
       })
 
       return {
@@ -584,14 +647,27 @@ export class TaskExecutionService {
         turn
       }
     } catch (err) {
-      const restored = this.engine.updateWorkItem(workItem.id, { status: workItem.status })
+      const rollbackPatch: UpdateWorkItemPatch = isPlanPreflight ? {} : { status: workItem.status }
+      if (isPlanPreflight) {
+        const currentMeta = parseMetaObject(updatedWorkItem.metaJson)
+        if ('lastExecutionMode' in currentMeta) {
+          delete currentMeta.lastExecutionMode
+          rollbackPatch.metaJson = JSON.stringify(currentMeta)
+        }
+      }
+      const restored =
+        Object.keys(rollbackPatch).length > 0
+          ? this.engine.updateWorkItem(workItem.id, rollbackPatch)
+          : null
       if (restored) {
-        await this.syncWorkItemStatusSafely(
-          restored.projectId,
-          restored.planId,
-          restored.id,
-          restored.status
-        )
+        if (!isPlanPreflight) {
+          await this.syncWorkItemStatusSafely(
+            restored.projectId,
+            restored.planId,
+            restored.id,
+            restored.status
+          )
+        }
         this.onWorkEvent({
           type: 'workItem.updated',
           projectId: restored.projectId,

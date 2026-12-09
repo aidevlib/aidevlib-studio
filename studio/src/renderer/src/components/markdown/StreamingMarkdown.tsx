@@ -17,6 +17,7 @@ import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import { ArrowUpRight, Check, Copy, FileText, ImageOff } from 'lucide-react'
 import { splitTopLevelMarkdownBlocks } from './markdown-blocks'
+import { remarkSafeBr } from './remark-safe-br'
 import { CodeBlockView } from './CodeBlockView'
 import { MermaidBlock } from './MermaidBlock'
 import { ImageLightbox } from '@/components/chat/ImageLightbox'
@@ -29,7 +30,7 @@ import {
 } from '@/lib/chat-link-router'
 import { cn } from '@/lib/cn'
 
-const REMARK_PLUGINS = [remarkGfm, remarkCjkFriendly, remarkMath]
+const REMARK_PLUGINS = [remarkGfm, remarkCjkFriendly, remarkMath, remarkSafeBr]
 const REHYPE_PLUGINS = [rehypeKatex]
 
 interface LightboxPayload {

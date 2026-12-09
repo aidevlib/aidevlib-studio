@@ -195,6 +195,7 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
   const activePrototypeIdForStudio = useWorkbenchStore((s) => s.activePrototypeIdForStudio)
   const runningThreads = useWorkbenchStore((s) => s.runningThreads)
   const pendingApprovalThreads = useWorkbenchStore((s) => s.pendingApprovalThreads)
+  const pendingQuestionThreads = useWorkbenchStore((s) => s.pendingQuestionThreads)
   const composerDraftsByKey = useWorkbenchStore((s) => s.composerDraftsByKey)
   const projectsSectionOpen = useWorkbenchStore((s) => s.projectsSectionOpen)
   const expandedProjects = useWorkbenchStore((s) => s.expandedProjects)
@@ -390,6 +391,7 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
       isRunning={Boolean(runningThreads[thread.id]) || teamStatusByThread.runningSet.has(thread.id)}
       waitingApproval={
         (pendingApprovalThreads[thread.id] ?? 0) > 0 ||
+        (pendingQuestionThreads[thread.id] ?? 0) > 0 ||
         teamStatusByThread.attentionSet.has(thread.id)
       }
       hasDraft={Boolean(
@@ -415,13 +417,23 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
 
   return (
     <aside className="flex h-full w-[260px] shrink-0 flex-col border-r border-[var(--border-whisper)] bg-[var(--surface-sidebar)] select-none">
-      {/* Zone A: Minimal macOS drag header aligned with traffic lights */}
+      {/* Zone A: Minimal drag header aligned with traffic lights on macOS or subtle brand mark on Windows/Linux */}
       <div
         className={cn(
-          'app-drag flex h-11 shrink-0 items-center justify-end px-2.5',
-          isMac ? 'pl-[82px]' : 'pl-2.5'
+          'app-drag flex h-11 shrink-0 items-center pr-2.5',
+          isMac
+            ? 'justify-end pl-[82px]'
+            : 'justify-between pl-[calc(0.75rem+var(--wb-titlebar-inset-left,0px))]'
         )}
       >
+        {!isMac && (
+          <div className="pointer-events-none flex min-w-0 items-center gap-2">
+            <BrandLogo size="xs" />
+            <span className="truncate text-[13px] font-medium tracking-[-0.01em] text-[var(--text-secondary)]">
+              {WORKBENCH_BRAND_NAME}
+            </span>
+          </div>
+        )}
         <div className="app-no-drag flex items-center">
           <Tooltip content={`收起侧栏（${isMac ? '⌘B' : 'Ctrl+B'}）`} side="bottom">
             <button
@@ -451,12 +463,12 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
             <span className="min-w-0 flex-1 truncate text-left">新对话</span>
           </button>
 
-          {/* Hover-revealed shortcut + target picker menu — never display:none */}
+          {/* Hover-revealed shortcut + always-discoverable target picker menu */}
           <div className="flex shrink-0 items-center gap-1">
             <kbd className="pointer-events-none font-sans text-[11px] text-[var(--text-tertiary)] opacity-0 transition-opacity duration-120 group-focus-within:opacity-100 group-hover:opacity-100 group-has-[[data-popup-open]]:opacity-100">
               {isMac ? '⌘N' : 'Ctrl+N'}
             </kbd>
-            <div className="pointer-events-none opacity-0 transition-opacity duration-120 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-has-[[data-popup-open]]:pointer-events-auto group-has-[[data-popup-open]]:opacity-100">
+            <div className="opacity-55 transition-opacity duration-120 group-focus-within:opacity-100 group-hover:opacity-100 group-has-[[data-popup-open]]:opacity-100">
               <DropdownMenu>
                 <DropdownMenuTrigger
                   render={
@@ -636,7 +648,11 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
                 const sidebarEntries = buildProjectSidebarEntries(projectPrototypes, projectThreads)
                 const branch = gitStatusByProject[project.id]?.branch
                 const hasPendingApproval =
-                  projectThreads.some((t) => (pendingApprovalThreads[t.id] ?? 0) > 0) ||
+                  projectThreads.some(
+                    (t) =>
+                      (pendingApprovalThreads[t.id] ?? 0) > 0 ||
+                      (pendingQuestionThreads[t.id] ?? 0) > 0
+                  ) ||
                   teamStatusByProject.attentionSet.has(project.id)
                 const hasRunning =
                   projectThreads.some((t) => Boolean(runningThreads[t.id])) ||
@@ -736,16 +752,49 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
                             </button>
                           </Tooltip>
 
-                          <Tooltip content={`新建对话（${rememberedLabel(project)}）`} side="right">
-                            <button
-                              type="button"
-                              aria-label={`在 ${project.name} 中新建对话`}
-                              onClick={() => handleCreateThread(project.id)}
-                              className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-secondary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-active)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
-                            >
-                              <Plus className="size-3.5" strokeWidth={1.75} />
-                            </button>
-                          </Tooltip>
+                          {prototypeExtEnabled ? (
+                            <DropdownMenu>
+                              <Tooltip content="新建对话或原型设计" side="right">
+                                <DropdownMenuTrigger
+                                  render={
+                                    <button
+                                      type="button"
+                                      aria-label={`在 ${project.name} 中新建`}
+                                      className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-secondary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-active)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] data-[popup-open]:bg-[var(--surface-active)] data-[popup-open]:text-[var(--text-primary)]"
+                                    >
+                                      <Plus className="size-3.5" strokeWidth={1.75} />
+                                    </button>
+                                  }
+                                />
+                              </Tooltip>
+                              <DropdownMenuContent side="bottom" align="end">
+                                <DropdownMenuItem onClick={() => handleCreateThread(project.id)}>
+                                  <SquarePen className="size-3.5 shrink-0" strokeWidth={1.75} />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate">新建对话</div>
+                                    <div className="truncate text-[11px] text-[var(--text-tertiary)]">
+                                      {rememberedLabel(project)}
+                                    </div>
+                                  </div>
+                                </DropdownMenuItem>
+                                <DropdownMenuItem onClick={() => handleNewPrototype(project.id)}>
+                                  <Palette className="size-3.5 shrink-0" strokeWidth={1.75} />
+                                  <span className="truncate">新建原型设计（PC / iOS）…</span>
+                                </DropdownMenuItem>
+                              </DropdownMenuContent>
+                            </DropdownMenu>
+                          ) : (
+                            <Tooltip content={`新建对话（${rememberedLabel(project)}）`} side="right">
+                              <button
+                                type="button"
+                                aria-label={`在 ${project.name} 中新建对话`}
+                                onClick={() => handleCreateThread(project.id)}
+                                className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-secondary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-active)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                              >
+                                <Plus className="size-3.5" strokeWidth={1.75} />
+                              </button>
+                            </Tooltip>
+                          )}
 
                           <DropdownMenu>
                             <DropdownMenuTrigger
@@ -815,14 +864,26 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
                     {isExpanded && (
                       <div className="mt-0.5 mb-1 flex flex-col gap-0.5 pl-4">
                         {sidebarEntries.length === 0 ? (
-                          <button
-                            type="button"
-                            onClick={() => handleCreateThread(project.id)}
-                            className="flex h-8 cursor-pointer items-center gap-1.5 rounded-[10px] px-2.5 text-xs text-[var(--text-tertiary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-hover)] hover:text-[var(--text-secondary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
-                          >
-                            <Plus className="size-3.5" strokeWidth={1.75} />
-                            <span>新建对话</span>
-                          </button>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleCreateThread(project.id)}
+                              className="flex h-8 flex-1 cursor-pointer items-center gap-1.5 rounded-[10px] px-2.5 text-xs text-[var(--text-tertiary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-hover)] hover:text-[var(--text-secondary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                            >
+                              <Plus className="size-3.5" strokeWidth={1.75} />
+                              <span>新建对话</span>
+                            </button>
+                            {prototypeExtEnabled && (
+                              <button
+                                type="button"
+                                onClick={() => handleNewPrototype(project.id)}
+                                className="flex h-8 cursor-pointer items-center gap-1 rounded-[10px] px-2 text-xs text-[var(--text-tertiary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-hover)] hover:text-[var(--text-secondary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                              >
+                                <Palette className="size-3" strokeWidth={1.75} />
+                                <span>原型</span>
+                              </button>
+                            )}
+                          </div>
                         ) : (
                           sidebarEntries.map((entry) => {
                             if (entry.kind === 'prototype') {

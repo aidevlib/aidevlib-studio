@@ -254,6 +254,14 @@ export const BOARD_MESSAGE_KIND_LABELS: Readonly<
     label: '人工',
     pillClass: 'bg-amber-500/12 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
   },
+  blocked: {
+    label: '阻断',
+    pillClass: 'bg-rose-500/12 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
+  },
+  heal: {
+    label: '主控自愈',
+    pillClass: 'bg-sky-500/12 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300'
+  },
   error: {
     label: '异常',
     pillClass: 'bg-rose-500/12 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'

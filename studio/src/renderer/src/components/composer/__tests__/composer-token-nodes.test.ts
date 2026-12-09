@@ -78,4 +78,18 @@ describe('composer-token-nodes', () => {
     })
     expect(roundTrip).toBe(input)
   })
+
+  it('recognizes /clear and /proto as workbench slash commands', () => {
+    const clearDoc = parsePlainTextToComposerContent('/clear ')
+    expect(clearDoc.content[0]?.content?.[0]).toEqual({
+      type: 'slashCommandChip',
+      attrs: { name: 'clear', category: 'workbench' }
+    })
+
+    const protoDoc = parsePlainTextToComposerContent('/proto ')
+    expect(protoDoc.content[0]?.content?.[0]).toEqual({
+      type: 'slashCommandChip',
+      attrs: { name: 'proto', category: 'workbench' }
+    })
+  })
 })

@@ -45,7 +45,7 @@ export function SheetPopup({
 }: SheetPopupProps): React.JSX.Element {
   const edgeClass =
     side === 'right'
-      ? 'right-0 border-l data-[starting-style]:translate-x-full data-[ending-style]:translate-x-full'
+      ? 'right-0 border-l pt-[var(--wb-titlebar-overlay-height,0px)] data-[starting-style]:translate-x-full data-[ending-style]:translate-x-full'
       : 'left-0 border-r data-[starting-style]:-translate-x-full data-[ending-style]:-translate-x-full'
 
   return (

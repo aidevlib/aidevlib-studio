@@ -18,6 +18,7 @@ import {
 import type {
   EffortLevel,
   ProviderId,
+  ResolveQuestionInput,
   ThreadKind,
   TurnItemRecord
 } from '@aidevlib/agent-chat-engine'
@@ -33,6 +34,7 @@ import {
   ThinkingItemView,
   ToolClusterView
 } from '@/components/chat/ActivityItems'
+import { QuestionInlineCard } from '@/components/chat/QuestionInlineCard'
 import { ModelPickerPopover } from '@/components/composer/ModelPickerPopover'
 import {
   EffortSlider,
@@ -295,6 +297,7 @@ interface CopilotAssistantTurnBubbleProps {
   onApplyPatch: (blockKey: string, patch: unknown) => void
   onSecondaryAction?: (blockKey: string, patch: unknown) => void
   onResolveApproval: (threadId: string, requestId: string, optionId: string) => void
+  onResolveQuestion: (input: ResolveQuestionInput) => void
 }
 
 const CopilotAssistantTurnBubble = memo(function CopilotAssistantTurnBubble({
@@ -313,7 +316,8 @@ const CopilotAssistantTurnBubble = memo(function CopilotAssistantTurnBubble({
   getFeedback,
   onApplyPatch,
   onSecondaryAction,
-  onResolveApproval
+  onResolveApproval,
+  onResolveQuestion
 }: CopilotAssistantTurnBubbleProps): React.JSX.Element {
   const items = useKeyedEntities(turnItemStore, turn.itemIds)
 
@@ -337,6 +341,7 @@ const CopilotAssistantTurnBubble = memo(function CopilotAssistantTurnBubble({
   const toolItems = useMemo(() => items.filter((i) => i.kind === 'tool_call'), [items])
   const thinkingItems = useMemo(() => items.filter((i) => i.kind === 'thinking'), [items])
   const approvalItems = useMemo(() => items.filter((i) => i.kind === 'approval'), [items])
+  const questionItems = useMemo(() => items.filter((i) => i.kind === 'question'), [items])
   const errorItems = useMemo(() => items.filter((i) => i.kind === 'error'), [items])
 
   return (
@@ -353,6 +358,16 @@ const CopilotAssistantTurnBubble = memo(function CopilotAssistantTurnBubble({
           threadId={threadId}
           item={item}
           onResolve={onResolveApproval}
+        />
+      ))}
+
+      {questionItems.map((item) => (
+        <QuestionInlineCard
+          key={item.id}
+          threadId={threadId}
+          item={item}
+          isThreadRunning={isTurnRunning}
+          onResolve={onResolveQuestion}
         />
       ))}
 
@@ -452,6 +467,7 @@ export function ContextualAiCopilotPanel<TPatch>({
   const modelsByProvider = useWorkbenchStore((s) => s.modelsByProvider)
   const ensureProviderModels = useWorkbenchStore((s) => s.ensureProviderModels)
   const resolveApproval = useWorkbenchStore((s) => s.resolveApproval)
+  const resolveQuestion = useWorkbenchStore((s) => s.resolveQuestion)
   const upsertThreadRecord = useWorkbenchStore((s) => s.upsertThreadRecord)
 
   const draftKey = `__copilot__:${entityKey}`
@@ -637,7 +653,8 @@ export function ContextualAiCopilotPanel<TPatch>({
           return
         }
 
-        case 'approval.requested': {
+        case 'approval.requested':
+        case 'question.requested': {
           turnItemStore.set(event.item.id, event.item)
           setTranscriptState((prev) => {
             if (!prev || prev.threadId !== targetThreadId) return prev
@@ -653,7 +670,8 @@ export function ContextualAiCopilotPanel<TPatch>({
           return
         }
 
-        case 'approval.resolved': {
+        case 'approval.resolved':
+        case 'question.resolved': {
           turnItemStore.set(event.item.id, event.item)
           return
         }
@@ -859,6 +877,13 @@ export function ContextualAiCopilotPanel<TPatch>({
       void resolveApproval(tid, reqId, optionId)
     },
     [resolveApproval]
+  )
+
+  const handleResolveQuestion = useCallback(
+    (input: ResolveQuestionInput) => {
+      void resolveQuestion(input)
+    },
+    [resolveQuestion]
   )
 
   const handleQuickPromptClick = useCallback(
@@ -1070,6 +1095,21 @@ export function ContextualAiCopilotPanel<TPatch>({
           </div>
         ) : (
           turns.map((turn) => {
+            if (turn.role === 'system') {
+              return (
+                <div
+                  key={turn.id}
+                  role="separator"
+                  className="my-3 flex items-center gap-2.5 select-none"
+                >
+                  <div className="h-px flex-1 bg-[var(--border-whisper)]" />
+                  <span className="shrink-0 text-[11px] text-[var(--text-tertiary)]">
+                    已清除上下文 · 新会话从此处开始
+                  </span>
+                  <div className="h-px flex-1 bg-[var(--border-whisper)]" />
+                </div>
+              )
+            }
             if (turn.role === 'user') {
               const cleanPrompt = extractCopilotUserRequest(turn.userText)
               return (
@@ -1101,6 +1141,7 @@ export function ContextualAiCopilotPanel<TPatch>({
                   patchAction.secondaryAction ? handleSecondaryAction : undefined
                 }
                 onResolveApproval={handleResolveApproval}
+                onResolveQuestion={handleResolveQuestion}
               />
             )
           })

@@ -179,6 +179,7 @@ describe('useWorkbenchStore.createThreadInProject empty-chat deduplication', () 
         deleteThread: vi.fn(async () => undefined),
         getThreadTranscript: getThreadTranscriptMock,
         sendTurn: sendTurnMock,
+        resolveQuestion: vi.fn(async () => true),
         listProviderModels: listProviderModelsMock,
         getGitStatus: getGitStatusMock
       }
@@ -197,6 +198,7 @@ describe('useWorkbenchStore.createThreadInProject empty-chat deduplication', () 
       composerDraftSeed: null,
       runningThreads: {},
       pendingApprovalThreads: {},
+      pendingQuestionThreads: {},
       expandedProjects: {},
       projectsSectionOpen: false,
       prototypeStudioOpen: false,
@@ -394,6 +396,65 @@ describe('useWorkbenchStore.createThreadInProject empty-chat deduplication', () 
     const created2 = await useWorkbenchStore.getState().createThreadInProject(null)
     expect(created2.id).not.toBe(busyThread.id)
     expect(createThreadMock).toHaveBeenCalledTimes(2)
+
+    // Also test pending question guard & event lifecycle
+    useWorkbenchStore.setState({
+      threads: [busyThread],
+      activeThreadId: null,
+      turnCountByThread: { [busyThread.id]: 0 },
+      runningThreads: {},
+      pendingApprovalThreads: {},
+      pendingQuestionThreads: {}
+    })
+    useWorkbenchStore.getState().handleEngineEvent({
+      type: 'question.requested',
+      threadId: busyThread.id,
+      turnId: 'turn-1',
+      item: {
+        id: 'q-item-1',
+        turnId: 'turn-1',
+        seq: 1,
+        kind: 'question',
+        status: 'waiting_question',
+        text: '请选择',
+        meta: null,
+        updatedAt: Date.now()
+      },
+      question: {
+        requestId: 'req-q-1',
+        questions: [
+          {
+            id: 'q1',
+            prompt: '请选择',
+            multiSelect: false,
+            options: [{ id: 'o1', label: 'A' }]
+          }
+        ]
+      }
+    })
+    expect(useWorkbenchStore.getState().pendingQuestionThreads[busyThread.id]).toBe(1)
+
+    const created3 = await useWorkbenchStore.getState().createThreadInProject(null)
+    expect(created3.id).not.toBe(busyThread.id)
+    expect(createThreadMock).toHaveBeenCalledTimes(3)
+
+    useWorkbenchStore.getState().handleEngineEvent({
+      type: 'question.resolved',
+      threadId: busyThread.id,
+      turnId: 'turn-1',
+      requestId: 'req-q-1',
+      item: {
+        id: 'q-item-1',
+        turnId: 'turn-1',
+        seq: 1,
+        kind: 'question',
+        status: 'completed',
+        text: '请选择',
+        meta: null,
+        updatedAt: Date.now()
+      }
+    })
+    expect(useWorkbenchStore.getState().pendingQuestionThreads[busyThread.id]).toBeUndefined()
   })
 
   it('preserves composer drafts (text + attachments) per thread across thread switches and clears on send or delete', async () => {
@@ -484,6 +545,8 @@ describe('useWorkbenchStore.createThreadInProject empty-chat deduplication', () 
         defaultEffort: 'high',
         sendKey: 'enter',
         fontSize: 'default',
+        chatWidth: 'wide',
+        showContextUsage: true,
         showHiddenFiles: false,
         codeWordWrap: true
       }

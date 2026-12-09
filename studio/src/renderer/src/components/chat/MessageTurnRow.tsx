@@ -8,14 +8,20 @@ import {
   Quote,
   RotateCcw
 } from 'lucide-react'
-import type { ToolCallMeta, TurnItemRecord } from '@aidevlib/agent-chat-engine'
+import type {
+  ResolveQuestionInput,
+  ToolCallMeta,
+  TurnItemRecord
+} from '@aidevlib/agent-chat-engine'
 import { turnItemStore, useWorkbenchStore, type TurnShell } from '@/store/workbench-store'
 import { useKeyedEntities, useKeyedEntity } from '@/store/keyed-entity-store'
 import { StreamingMarkdown } from '@/components/markdown/StreamingMarkdown'
 import { FileTypeIcon } from '@/components/file-tree'
 import { ApprovalInlineCard, ThinkingItemView, ToolClusterView } from './ActivityItems'
+import { QuestionInlineCard } from './QuestionInlineCard'
 import { ImageLightbox } from './ImageLightbox'
 import { PROVIDER_DISPLAY_NAMES } from '@/components/icons/ProviderIcons'
+import { formatCompactTokens } from '@/components/composer/context-usage'
 import { Tooltip } from '@/components/ui/tooltip'
 import { showToast } from '@/components/ui/toast'
 import { openChatLink } from '@/lib/chat-link-router'
@@ -68,11 +74,15 @@ const LiveTextItem = memo(function LiveTextItem({
 const LiveSingleActivity = memo(function LiveSingleActivity({
   threadId,
   itemId,
-  onResolveApproval
+  isThreadRunning,
+  onResolveApproval,
+  onResolveQuestion
 }: {
   threadId: string
   itemId: string
+  isThreadRunning?: boolean
   onResolveApproval: (threadId: string, requestId: string, optionId: string) => void
+  onResolveQuestion: (input: ResolveQuestionInput) => void
 }): React.JSX.Element | null {
   const item = useKeyedEntity(turnItemStore, itemId)
   if (!item) return null
@@ -82,6 +92,16 @@ const LiveSingleActivity = memo(function LiveSingleActivity({
   }
   if (item.kind === 'approval') {
     return <ApprovalInlineCard threadId={threadId} item={item} onResolve={onResolveApproval} />
+  }
+  if (item.kind === 'question') {
+    return (
+      <QuestionInlineCard
+        threadId={threadId}
+        item={item}
+        isThreadRunning={isThreadRunning}
+        onResolve={onResolveQuestion}
+      />
+    )
   }
   if (item.kind === 'error') {
     return (
@@ -180,10 +200,12 @@ function groupTurnItemIds(
 export interface MessageTurnRowProps {
   turn: TurnShell
   isLatestAssistant: boolean
+  isThreadRunning?: boolean
   onCopyText: (text: string) => void
   onReusePrompt: (text: string) => void
   onRegenerate: (turnId: string) => void
   onResolveApproval: (threadId: string, requestId: string, optionId: string) => void
+  onResolveQuestion: (input: ResolveQuestionInput) => void
   onStreamingResize?: () => void
 }
 
@@ -306,10 +328,12 @@ const UserTurnRow = memo(function UserTurnRow({
 const AssistantTurnRow = memo(function AssistantTurnRow({
   turn,
   isLatestAssistant,
+  isThreadRunning,
   onCopyText,
   onReusePrompt,
   onRegenerate,
   onResolveApproval,
+  onResolveQuestion,
   onStreamingResize
 }: MessageTurnRowProps): React.JSX.Element {
   const [copied, setCopied] = useState(false)
@@ -486,7 +510,9 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
                   key={segment.id}
                   threadId={turn.threadId}
                   itemId={segment.id}
+                  isThreadRunning={isThreadRunning}
                   onResolveApproval={onResolveApproval}
+                  onResolveQuestion={onResolveQuestion}
                 />
               )
             })}
@@ -557,9 +583,43 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   )
 })
 
+const SystemDividerRow = memo(function SystemDividerRow({
+  turn
+}: {
+  turn: TurnShell
+}): React.JSX.Element {
+  const freedTokens =
+    turn.usage?.contextTokens ??
+    ((turn.usage?.inputTokens ?? 0) + (turn.usage?.cachedInputTokens ?? 0))
+  const timeLabel = new Date(turn.createdAt).toLocaleTimeString('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit'
+  })
+
+  return (
+    <div
+      data-context-divider={turn.id}
+      className="my-4 flex items-center gap-3 select-none"
+      role="separator"
+      aria-label="已清除上下文"
+    >
+      <div className="h-px flex-1 bg-[var(--border-whisper)]" />
+      <span className="shrink-0 text-[11.5px] text-[var(--text-tertiary)] tabular-nums">
+        已清除上下文 · 新会话从此处开始
+        {freedTokens > 0 ? ` · 已释放 ${formatCompactTokens(freedTokens)}` : ''}
+        {` · ${timeLabel}`}
+      </span>
+      <div className="h-px flex-1 bg-[var(--border-whisper)]" />
+    </div>
+  )
+})
+
 export const MessageTurnRow = memo(function MessageTurnRow(
   props: MessageTurnRowProps
 ): React.JSX.Element {
+  if (props.turn.role === 'system') {
+    return <SystemDividerRow turn={props.turn} />
+  }
   if (props.turn.role === 'user') {
     return (
       <UserTurnRow

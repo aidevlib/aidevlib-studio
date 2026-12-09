@@ -36,6 +36,8 @@ export function openWorkItemCopilot(item: WorkItemRecord, host: WorkbenchModuleH
 
 export function formatPlanImportFormat(format: PlanImportFormat): string {
   switch (format) {
+    case 'triad':
+      return '三件套交付包'
     case 'antigravity':
       return 'Antigravity 计划'
     case 'claude':
@@ -45,6 +47,31 @@ export function formatPlanImportFormat(format: PlanImportFormat): string {
     case 'generic':
       return '通用 Markdown'
   }
+}
+
+export function getUnmetDependencies(
+  dependsOn: string[] | undefined,
+  planItems: ReadonlyArray<{ id: string; title: string; status: string }>
+): string[] {
+  if (!dependsOn || dependsOn.length === 0) return []
+  const unmet: string[] = []
+  for (const dep of dependsOn) {
+    const normalized = dep.trim().toUpperCase()
+    if (!normalized) continue
+    const matched = planItems.find((candidate) => {
+      const upperTitle = candidate.title.toUpperCase()
+      return (
+        upperTitle === normalized ||
+        upperTitle.startsWith(`${normalized}:`) ||
+        upperTitle.startsWith(`${normalized} `) ||
+        upperTitle.startsWith(`${normalized}：`)
+      )
+    })
+    if (!matched || matched.status !== 'done') {
+      unmet.push(dep)
+    }
+  }
+  return unmet
 }
 
 export function formatCompactBytes(bytes: number): string {

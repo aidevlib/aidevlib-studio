@@ -46,6 +46,9 @@ let prototypeShareService: PrototypeSharePort | null = null
 let teamOrchestratorService: TeamOrchestratorService | null = null
 let appUpdateService: AppUpdateService | null = null
 let unregisterIpc: (() => void) | null = null
+let nativeThemeListener: (() => void) | null = null
+
+const TITLE_BAR_OVERLAY_HEIGHT = 43
 
 function createEnginePlanSyncRepo(chatEngine: AgentChatEngine): PlanSyncRepository {
   return {
@@ -64,10 +67,35 @@ function createEnginePlanSyncRepo(chatEngine: AgentChatEngine): PlanSyncReposito
   }
 }
 
-function resolveInitialBgColor(theme: 'system' | 'dark' | 'light'): string {
-  if (theme === 'light') return '#ffffff'
-  if (theme === 'dark') return '#212121'
-  return nativeTheme.shouldUseDarkColors ? '#212121' : '#ffffff'
+function resolveWindowChromeColors(theme: 'system' | 'dark' | 'light'): {
+  bg: string
+  symbolColor: string
+} {
+  const isDark =
+    theme === 'dark' || (theme === 'system' && nativeTheme.shouldUseDarkColors)
+  return isDark
+    ? { bg: '#212121', symbolColor: '#ececec' }
+    : { bg: '#ffffff', symbolColor: '#0d0d0d' }
+}
+
+function applyWindowChromeTheme(
+  win: BrowserWindow | null,
+  theme: 'system' | 'dark' | 'light'
+): void {
+  if (!win || win.isDestroyed()) return
+  const { bg, symbolColor } = resolveWindowChromeColors(theme)
+  win.setBackgroundColor(bg)
+  if (process.platform !== 'darwin') {
+    try {
+      win.setTitleBarOverlay({
+        color: bg,
+        symbolColor,
+        height: TITLE_BAR_OVERLAY_HEIGHT
+      })
+    } catch {
+      // Ignore platforms/windows without active titleBarOverlay support
+    }
+  }
 }
 
 function isAllowedWebviewUrl(url: string): boolean {
@@ -107,7 +135,7 @@ function resolveAppIconPath(): string | undefined {
 
 function createMainWindow(theme: 'system' | 'dark' | 'light'): BrowserWindow {
   const isMac = process.platform === 'darwin'
-  const bg = resolveInitialBgColor(theme)
+  const { bg, symbolColor } = resolveWindowChromeColors(theme)
   const iconPath = resolveAppIconPath()
 
   const win = new BrowserWindow({
@@ -124,8 +152,8 @@ function createMainWindow(theme: 'system' | 'dark' | 'light'): BrowserWindow {
       ? {
           titleBarOverlay: {
             color: bg,
-            symbolColor: bg === '#212121' ? '#ececec' : '#0d0d0d',
-            height: 44
+            symbolColor,
+            height: TITLE_BAR_OVERLAY_HEIGHT
           }
         }
       : {}),
@@ -311,6 +339,7 @@ void app.whenReady().then(() => {
       getHeadCommit,
       getWorkingDiffStats
     },
+    planSyncService,
     onTeamEvent: emitTeamEvent,
     onWorkEvent: emitWorkEvent,
     onPmEvent: emitPmEvent
@@ -344,8 +373,24 @@ void app.whenReady().then(() => {
     emitWorkEvent,
     emitPmEvent,
     dataDir,
-    getWindow: () => mainWindow
+    getWindow: () => mainWindow,
+    onThemeChanged: (theme) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        applyWindowChromeTheme(win, theme)
+      }
+    }
   })
+
+  const onNativeThemeUpdated = (): void => {
+    if (engine?.getAppSettings().theme === 'system') {
+      for (const win of BrowserWindow.getAllWindows()) {
+        applyWindowChromeTheme(win, 'system')
+      }
+    }
+  }
+  nativeThemeListener = onNativeThemeUpdated
+  nativeTheme.on('updated', onNativeThemeUpdated)
+
   mainWindow = createMainWindow(settings.theme)
   appUpdateService.startBackgroundCheck()
 
@@ -363,6 +408,10 @@ app.on('window-all-closed', () => {
 })
 
 app.on('before-quit', () => {
+  if (nativeThemeListener) {
+    nativeTheme.off('updated', nativeThemeListener)
+    nativeThemeListener = null
+  }
   unregisterIpc?.()
   unregisterIpc = null
   if (appUpdateService) {

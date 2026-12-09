@@ -104,6 +104,8 @@ const KNOWN_ROOT_FILENAMES = new Set([
 
 const BUILTIN_SLASH_CHIP_CATEGORIES: Readonly<Record<string, SlashCommandCategory>> = {
   team: 'workbench',
+  clear: 'workbench',
+  proto: 'workbench',
   plan: 'agent',
   goal: 'skill',
   compact: 'agent',

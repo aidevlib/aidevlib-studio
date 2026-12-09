@@ -23,6 +23,7 @@ import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { ToastViewport, showToast } from '@/components/ui/toast'
+import { subscribeWindowChromeInsets } from '@/lib/window-chrome'
 
 function ConcurrentExecutionDialog(): React.JSX.Element {
   const concurrentConflict = useWorkStore((s) => s.concurrentConflict)
@@ -98,6 +99,7 @@ const LazyProjectCommandCenter = lazy(() => import('@/modules/pm/ProjectCommandC
 
 export function App(): React.JSX.Element {
   const bootstrapped = useWorkbenchStore((s) => s.bootstrapped)
+  const platform = useWorkbenchStore((s) => s.platform)
   const sidebarOpen = useWorkbenchStore((s) => s.sidebarOpen)
   const settingsTheme = useWorkbenchStore((s) => s.settings.theme)
   const activeProjectId = useWorkbenchStore((s) => s.activeProjectId)
@@ -124,6 +126,10 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     return initUpdateStore()
   }, [initUpdateStore])
+
+  useEffect(() => {
+    return subscribeWindowChromeInsets(platform)
+  }, [platform])
 
   // Track <main> chat stage width so Overview auto-hides when narrowed (< 920px)
   // and auto-restores whenever width reaches standard (>= 920px) if user pinned it open.

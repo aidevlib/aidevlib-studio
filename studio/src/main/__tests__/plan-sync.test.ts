@@ -12,10 +12,12 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  classifyBlockerTier,
   computeContentHash,
   discoverCandidatePlanFiles,
   extractMarkdownCheckboxes,
   parseMarkdownFrontmatter,
+  parsePlanBundle,
   parsePlanMarkdown,
   resolveInRepo
 } from '../services/plan-importer'
@@ -964,6 +966,252 @@ describe('PlanFileSyncService', () => {
     await wait(120)
 
     service.unwatchProject('proj-1')
+    service.dispose()
+  })
+
+  it('filters archive/ and *-run/ by default, aggregates triad bundles, and parses triad metadata/blockers/ACs', async () => {
+    const repoDir = makeTempDir('wb-triad-')
+    const plansDir = join(repoDir, '.coding', 'plans')
+    const runDir = join(plansDir, 'int1a-auth-run', 'data-design-draft')
+    const archiveDir = join(plansDir, 'archive')
+    mkdirSync(runDir, { recursive: true })
+    mkdirSync(archiveDir, { recursive: true })
+
+    writeFileSync(
+      join(plansDir, 'int1a-auth-run', 'freeze.json'),
+      JSON.stringify({ frozen_at: '2026-12-08T10:00:00Z' }),
+      'utf8'
+    )
+    writeFileSync(join(runDir, 'draft.md'), '# Draft Artifact\n- [ ] Ignore run artifact\n', 'utf8')
+    writeFileSync(join(archiveDir, 'old-plan.md'), '# Archived Plan\n- [ ] Archived task\n', 'utf8')
+
+    writeFileSync(
+      join(plansDir, 'int1a-auth.md'),
+      [
+        '---',
+        'plan_format: 3',
+        'handoff_status: ready',
+        '---',
+        '# INT-1a 开放认证能力需求契约',
+        '',
+        '## 目标',
+        '实现安全令牌校验与路由接入。'
+      ].join('\n'),
+      'utf8'
+    )
+
+    writeFileSync(
+      join(plansDir, 'int1a-auth-impl.md'),
+      [
+        '---',
+        'status: blocked',
+        'plan: .coding/plans/int1a-auth.md',
+        '---',
+        '# INT-1a 实施计划',
+        '',
+        '> - `$SEC` = `apps/server/src/security`',
+        '> 依赖图：T1 -> T2',
+        '',
+        '## 1. 任务包',
+        '- [ ] **T1** Token 校验核心',
+        '  - 修改：`$SEC/token.ts`',
+        '  - 冒烟：AC-01',
+        '  - 依据：契约 §2.1',
+        '  - 不做：不改历史登录 Cookie',
+        '- [ ] **T2** 接入认证路由',
+        '  - 依赖：T1',
+        '  - 新增：`$SEC/routes.ts`',
+        '  - 参考：`$SEC/sample.ts`',
+        '  - 完成标志：通过 AC-02',
+        '',
+        '## 2. 自查要点',
+        '| 编号 | 核对要点 | 证据/结论 |',
+        '| --- | --- | --- |',
+        '| S1 | 路由前缀保持一致 | src/routes.ts:12 |',
+        '| S2 | 错误码对齐文档 | - |',
+        '',
+        '## 3. 开工核对',
+        '- 需要猜的地方：',
+        '  - 多租户 token 过期契约未定：需确认业务语义后拍板',
+        '- 与现有代码对不上：',
+        '  - starter-auth 工具方法签名变更'
+      ].join('\n'),
+      'utf8'
+    )
+
+    writeFileSync(
+      join(plansDir, 'int1a-auth-accept.md'),
+      [
+        '# INT-1a 验收清单',
+        '',
+        '### AC-01 [API][P0] 校验有效 Token',
+        '- 依据：契约 §2.1',
+        '- 前置：已创建测试租户',
+        '- 操作：',
+        '  1. 携带有效 Token 请求 `/api/auth/verify`',
+        '- 期望：返回 200 及租户上下文',
+        '- 证据：待验证',
+        '',
+        '### AC-02 [UI][P1] 无效 Token 返回 401',
+        '- 结论：通过',
+        '- 操作：携带过期 Token 访问接口',
+        '- 期望：返回 401',
+        '- 证据：vitest pass'
+      ].join('\n'),
+      'utf8'
+    )
+
+    // 1. Discovery skips archive/ by default & always skips *-run/, aggregates triad to -impl.md
+    const activeCandidates = await discoverCandidatePlanFiles(repoDir)
+    expect(activeCandidates).toHaveLength(1)
+    expect(activeCandidates[0]).toMatchObject({
+      relPath: '.coding/plans/int1a-auth-impl.md',
+      tier: 'triad',
+      isArchived: false,
+      bundle: {
+        specPath: '.coding/plans/int1a-auth.md',
+        implPath: '.coding/plans/int1a-auth-impl.md',
+        acceptPath: '.coding/plans/int1a-auth-accept.md',
+        freezePath: '.coding/plans/int1a-auth-run/freeze.json',
+        handoffStatus: 'ready',
+        implStatus: 'blocked',
+        frozenAt: '2026-12-08T10:00:00Z'
+      }
+    })
+
+    // includeArchived: true reveals archive/ but still excludes *-run/
+    const withArchive = await discoverCandidatePlanFiles(repoDir, { includeArchived: true })
+    expect(withArchive.map((c) => c.relPath)).toEqual([
+      '.coding/plans/int1a-auth-impl.md',
+      '.coding/plans/archive/old-plan.md'
+    ])
+    expect(withArchive.find((c) => c.relPath.includes('archive/'))?.isArchived).toBe(true)
+
+    // 2. parsePlanBundle parses aliases, dependencies, selfChecks, blockers (Tier A/B/C), acceptanceCases
+    const parsedBundle = await parsePlanBundle(repoDir, '.coding/plans/int1a-auth-impl.md')
+    expect(parsedBundle.tier).toBe('triad')
+    expect(parsedBundle.detectedFormat).toBe('triad')
+    expect(parsedBundle.dependencyOrder).toEqual(['T1', 'T2'])
+    expect(parsedBundle.tasks).toHaveLength(2)
+    expect(parsedBundle.tasks[0]).toMatchObject({
+      code: 'T1',
+      modifyFiles: ['apps/server/src/security/token.ts'],
+      smokeAcs: ['AC-01'],
+      basis: '契约 §2.1',
+      outOfScope: '不改历史登录 Cookie'
+    })
+    expect(parsedBundle.tasks[1]).toMatchObject({
+      code: 'T2',
+      dependsOn: ['T1'],
+      createFiles: ['apps/server/src/security/routes.ts'],
+      refFiles: ['apps/server/src/security/sample.ts'],
+      smokeAcs: ['AC-02']
+    })
+    expect(parsedBundle.selfChecks).toHaveLength(2)
+    expect(parsedBundle.selfChecks?.[0]).toMatchObject({ code: 'S1', isDone: true })
+    expect(parsedBundle.selfChecks?.[1]).toMatchObject({ code: 'S2', isDone: false })
+
+    expect(parsedBundle.blockers).toHaveLength(2)
+    expect(parsedBundle.blockers?.[0]?.tier).toBe('tier_c')
+    expect(parsedBundle.blockers?.[1]?.tier).toBe('tier_b')
+    expect(classifyBlockerTier('文件名重名冲突', '补齐导出列名', 'guess')).toBe('tier_a')
+
+    expect(parsedBundle.acceptanceCases).toHaveLength(2)
+    expect(parsedBundle.acceptanceCases?.[0]).toMatchObject({
+      code: 'AC-01',
+      category: 'API',
+      priority: 'p0',
+      status: 'pending'
+    })
+    expect(parsedBundle.acceptanceCases?.[1]).toMatchObject({
+      code: 'AC-02',
+      category: 'UI',
+      priority: 'p1',
+      status: 'passed'
+    })
+
+    // 3. PlanFileSyncService normalizes triad sourcePath to -impl.md & persists structured metaJson
+    const repo = new InMemoryPlanSyncRepo()
+    repo.addProject('proj-triad', repoDir)
+    const service = new PlanFileSyncService({ repo })
+    activeServices.push(service)
+
+    // Pass specPath `.md` — service canonicalizes bound sourcePath to `-impl.md`
+    const imported = await service.importPlanFromFile('proj-triad', '.coding/plans/int1a-auth.md')
+    expect(imported.plan.sourcePath).toBe('.coding/plans/int1a-auth-impl.md')
+    const workItems = repo.listWorkItemsByPlan('proj-triad', imported.plan.id)
+    expect(workItems).toHaveLength(2)
+    const t2Meta = JSON.parse(workItems[1]!.metaJson) as Record<string, unknown>
+    expect(t2Meta.dependsOn).toEqual(['T1'])
+    expect(t2Meta.createFiles).toEqual(['apps/server/src/security/routes.ts'])
+    expect(t2Meta.smokeAcs).toEqual(['AC-02'])
+    service.dispose()
+  })
+
+  it('surgically writes Verifier AC conclusions & evidence into -accept.md without triggering watcher loops', async () => {
+    const repoDir = makeTempDir('wb-accept-wb-')
+    const plansDir = join(repoDir, '.coding', 'plans')
+    mkdirSync(plansDir, { recursive: true })
+
+    writeFileSync(
+      join(plansDir, 'demo-triad.md'),
+      '---\nplan_format: 3\n---\n# Demo Triad\n\n## 目标\n测试验收回写\n',
+      'utf8'
+    )
+    writeFileSync(
+      join(plansDir, 'demo-triad-impl.md'),
+      '---\nstatus: active\nplan: .coding/plans/demo-triad.md\n---\n# Demo Impl\n\n- [ ] **T1** Core\n',
+      'utf8'
+    )
+    const acceptPath = join(plansDir, 'demo-triad-accept.md')
+    writeFileSync(
+      acceptPath,
+      [
+        '# Demo 验收清单',
+        '',
+        '### AC-01 [UI][P0] 首屏渲染完整',
+        '- 依据：契约 §1',
+        '- 操作：打开页面',
+        '- 期望：显示清单',
+        '- 证据：待验证',
+        '',
+        '### AC-02 [API][P1] 权限拦截',
+        '- 结论：待验收',
+        '- 证据：暂无',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+
+    const repo = new InMemoryPlanSyncRepo()
+    repo.addProject('proj-ac', repoDir)
+    const events: PlanSyncedEvent[] = []
+    const service = new PlanFileSyncService({
+      repo,
+      onSynced: (e) => events.push(e)
+    })
+    activeServices.push(service)
+
+    const imported = await service.importPlanFromFile('proj-ac', '.coding/plans/demo-triad-impl.md')
+    events.length = 0
+
+    const writeRes = await service.writeAcceptanceEvidenceToFile('proj-ac', imported.plan.id, [
+      { code: 'AC-01', status: 'passed', evidence: 'vitest + e2e green' },
+      { code: 'AC-02', status: 'failed', evidence: '403 missing header check' }
+    ])
+
+    expect(writeRes.updatedCount).toBe(2)
+    expect(writeRes.acceptPath).toBe('.coding/plans/demo-triad-accept.md')
+    expect(events.some((e) => e.direction === 'db_to_file')).toBe(true)
+
+    const updatedRaw = readFileSync(acceptPath, 'utf8')
+    expect(updatedRaw).toContain('- 依据：契约 §1')
+    expect(updatedRaw).toContain('- 操作：打开页面')
+    expect(updatedRaw).toContain('- 结论：通过')
+    expect(updatedRaw).toContain('- 证据：vitest + e2e green')
+    expect(updatedRaw).toContain('- 结论：失败')
+    expect(updatedRaw).toContain('- 证据：403 missing header check')
+
     service.dispose()
   })
 })

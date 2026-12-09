@@ -11,6 +11,7 @@ import type {
   BotMessageFilter,
   BotMessageRecord,
   BotRecord,
+  ClearThreadContextResult,
   CreateBotEscalationInput,
   CreateBotInput,
   CreateBotMessageInput,
@@ -38,8 +39,11 @@ import type {
   PrototypeRevisionRecord,
   ProviderId,
   ProviderProbeInfo,
+  QuestionAnswer,
+  QuestionRequestMeta,
   ReorderWorkItemEntry,
   ResolveApprovalInput,
+  ResolveQuestionInput,
   SendTurnInput,
   SlashCommandItem,
   SpecPackageFilter,
@@ -47,6 +51,8 @@ import type {
   ThreadKind,
   ThreadRecord,
   ThreadTranscript,
+  ToolCallMeta,
+  TurnExecutionMode,
   TurnItemRecord,
   TurnUsage,
   UpdateBotEscalationPatch,
@@ -65,6 +71,7 @@ import type {
 } from './types.js'
 import { WorkbenchDb } from './storage/workbench-db.js'
 import { ProviderRegistry } from './adapters/provider-registry.js'
+import { summarizeQuestionAnswers } from './adapters/acp/acp-form-elicitation.js'
 import { createDeltaCoalescer } from './coalescer/delta-coalescer.js'
 
 export interface AgentChatEngineOptions {
@@ -77,6 +84,14 @@ interface PendingApprovalEntry {
   itemId: string
   approval: ApprovalMeta
   reply: (optionId: string) => void
+}
+
+interface PendingQuestionEntry {
+  threadId: string
+  turnId: string
+  itemId: string
+  question: QuestionRequestMeta
+  reply: (answers: QuestionAnswer[] | null) => void
 }
 
 interface ActiveRunState {
@@ -98,6 +113,7 @@ export class AgentChatEngine {
   private readonly listeners = new Set<(event: EngineStreamEvent) => void>()
   private readonly activeRuns = new Map<string, ActiveRunState>()
   private readonly pendingApprovals = new Map<string, PendingApprovalEntry>()
+  private readonly pendingQuestions = new Map<string, PendingQuestionEntry>()
 
   constructor(options: AgentChatEngineOptions) {
     this.db = new WorkbenchDb(options.dbPath)
@@ -358,6 +374,60 @@ export class AgentChatEngine {
     await this.stopTurn(threadId)
     await this.registry.disposeThread(threadId)
     this.db.deleteThread(threadId)
+  }
+
+  async clearThreadContext(threadId: string): Promise<ClearThreadContextResult> {
+    const thread = this.db.getThread(threadId)
+    if (!thread) {
+      throw new Error(`Thread not found: ${threadId}`)
+    }
+    if (this.activeRuns.has(threadId)) {
+      return { cleared: false, dividerTurn: null, reason: 'running' }
+    }
+
+    const transcript = this.db.getThreadTranscript(threadId)
+    const turns = transcript?.turns ?? []
+    let lastDividerIndex = -1
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const turn = turns[i]!
+      if (turn.role === 'system' && turn.userText === 'context_cleared') {
+        lastDividerIndex = i
+        break
+      }
+    }
+    const activeSlice = turns.slice(lastDividerIndex + 1)
+    const hasConversationTurns = activeSlice.some(
+      (t) => t.role === 'user' || t.role === 'assistant'
+    )
+    if (!hasConversationTurns && thread.nativeSessionId === null) {
+      return { cleared: false, dividerTurn: null, reason: 'empty' }
+    }
+
+    let previousUsage: TurnUsage | null = null
+    for (let i = activeSlice.length - 1; i >= 0; i--) {
+      const turn = activeSlice[i]!
+      if (turn.role === 'assistant' && turn.usage) {
+        previousUsage = turn.usage
+        break
+      }
+    }
+
+    await this.registry.disposeThread(threadId)
+    const updatedThread = this.db.updateThread(threadId, { nativeSessionId: null }) ?? thread
+    const dividerTurn = this.db.createTurn({
+      threadId,
+      role: 'system',
+      provider: updatedThread.provider,
+      modelId: updatedThread.modelId,
+      effort: updatedThread.effort,
+      status: 'completed',
+      userText: 'context_cleared',
+      usage: previousUsage
+    })
+
+    this.emit({ type: 'thread.updated', thread: updatedThread })
+    this.emit({ type: 'thread.context_cleared', threadId, dividerTurn })
+    return { cleared: true, dividerTurn }
   }
 
   getThreadTranscript(threadId: string): ThreadTranscript | null {
@@ -744,6 +814,7 @@ export class AgentChatEngine {
       provider,
       modelId,
       effort,
+      executionMode: input.executionMode ?? 'default',
       abortController,
       startedAt
     })
@@ -761,7 +832,53 @@ export class AgentChatEngine {
         pending.reply('__cancelled__')
       }
     }
+    // Cancel any pending questions belonging to this thread
+    for (const [reqId, pending] of [...this.pendingQuestions]) {
+      if (pending.threadId === threadId) {
+        this.resolveQuestion({ threadId, requestId: reqId, cancelled: true })
+      }
+    }
     active.abortController.abort()
+  }
+
+  resolveQuestion(input: ResolveQuestionInput): boolean {
+    const pending = this.pendingQuestions.get(input.requestId)
+    if (!pending || pending.threadId !== input.threadId) {
+      return false
+    }
+    this.pendingQuestions.delete(input.requestId)
+
+    const cancelled = input.cancelled === true || !input.answers || input.answers.length === 0
+    const answerSummary = cancelled
+      ? undefined
+      : summarizeQuestionAnswers(pending.question.questions, input.answers!)
+    const updatedMeta: QuestionRequestMeta = {
+      ...pending.question,
+      cancelled,
+      ...(cancelled ? {} : { answers: input.answers, answerSummary })
+    }
+    const title =
+      pending.question.title?.trim() || pending.question.questions[0]?.prompt || 'Agent 提问'
+
+    const updatedItem = this.db.upsertTurnItem({
+      id: pending.itemId,
+      turnId: pending.turnId,
+      kind: 'question',
+      status: cancelled ? 'cancelled' : 'completed',
+      text: title,
+      meta: updatedMeta as unknown as Record<string, unknown>
+    })
+
+    this.emit({
+      type: 'question.resolved',
+      threadId: pending.threadId,
+      turnId: pending.turnId,
+      requestId: input.requestId,
+      item: updatedItem
+    })
+
+    pending.reply(cancelled ? null : input.answers!)
+    return true
   }
 
   resolveApproval(input: ResolveApprovalInput): boolean {
@@ -817,17 +934,31 @@ export class AgentChatEngine {
     provider: ProviderId
     modelId: string | null
     effort: EffortLevel | null
+    executionMode: TurnExecutionMode
     abortController: AbortController
     startedAt: number
   }): Promise<void> {
-    const { thread, cwd, assistantTurnId, provider, modelId, effort, abortController, startedAt } =
-      args
+    const {
+      thread,
+      cwd,
+      assistantTurnId,
+      provider,
+      modelId,
+      effort,
+      executionMode,
+      abortController,
+      startedAt
+    } = args
 
     let nextItemSeq = 1
     let activeTextItemId: string | null = null
     let activeThinkingItemId: string | null = null
     let thinkingStartedAt: number | null = null
     const toolItemIds = new Map<string, string>()
+    const activeToolStates = new Map<
+      string,
+      { itemId: string; seq: number; meta: ToolCallMeta; status: 'running' | 'completed' | 'error' }
+    >()
     const liveItemMeta = new Map<string, { kind: TurnItemRecord['kind']; seq: number; meta: Record<string, unknown> | null }>()
     const latestTexts = new Map<string, string>()
     let finalUsage: TurnUsage | null = null
@@ -902,6 +1033,28 @@ export class AgentChatEngine {
       }
     }
 
+    const sealRunningToolCalls = (finalStatus: 'completed' | 'error'): void => {
+      for (const entry of activeToolStates.values()) {
+        if (entry.status !== 'running') continue
+        entry.status = finalStatus
+        const persisted = this.db.upsertTurnItem({
+          id: entry.itemId,
+          turnId: assistantTurnId,
+          seq: entry.seq,
+          kind: 'tool_call',
+          status: finalStatus,
+          text: entry.meta.title,
+          meta: entry.meta as unknown as Record<string, unknown>
+        })
+        this.emit({
+          type: 'item.updated',
+          threadId: thread.id,
+          turnId: assistantTurnId,
+          item: persisted
+        })
+      }
+    }
+
     try {
       const adapter = this.registry.get(provider)
       const result = await adapter.runTurn({
@@ -911,6 +1064,7 @@ export class AgentChatEngine {
         attachments: args.attachments ?? [],
         modelId,
         effort,
+        executionMode,
         nativeSessionId: thread.nativeSessionId,
         signal: abortController.signal,
         callbacks: {
@@ -972,11 +1126,46 @@ export class AgentChatEngine {
               text: toolCall.title,
               meta: toolCall as unknown as Record<string, unknown>
             })
+            activeToolStates.set(itemId, {
+              itemId,
+              seq: seq ?? persisted.seq,
+              meta: toolCall,
+              status: toolCall.status
+            })
             this.emit({
               type: 'item.updated',
               threadId: thread.id,
               turnId: assistantTurnId,
               item: persisted
+            })
+          },
+          onQuestionRequest: (question, reply) => {
+            sealActiveStreamingItems()
+            const itemId = randomUUID()
+            const seq = nextItemSeq++
+            const title = question.title?.trim() || question.questions[0]?.prompt || 'Agent 提问'
+            const persisted = this.db.upsertTurnItem({
+              id: itemId,
+              turnId: assistantTurnId,
+              seq,
+              kind: 'question',
+              status: 'waiting_question',
+              text: title,
+              meta: question as unknown as Record<string, unknown>
+            })
+            this.pendingQuestions.set(question.requestId, {
+              threadId: thread.id,
+              turnId: assistantTurnId,
+              itemId,
+              question,
+              reply
+            })
+            this.emit({
+              type: 'question.requested',
+              threadId: thread.id,
+              turnId: assistantTurnId,
+              item: persisted,
+              question
             })
           },
           onApprovalRequest: (approval, reply) => {
@@ -1009,12 +1198,19 @@ export class AgentChatEngine {
             })
           },
           onUsage: (usage) => {
-            finalUsage = usage
+            finalUsage = { ...(finalUsage ?? {}), ...usage }
+            this.emit({
+              type: 'turn.usage',
+              threadId: thread.id,
+              turnId: assistantTurnId,
+              usage: finalUsage
+            })
           }
         }
       })
 
       sealActiveStreamingItems()
+      sealRunningToolCalls(result.stopped ? 'error' : 'completed')
       const durationMs = Date.now() - startedAt
       const status = result.stopped ? 'stopped' : 'completed'
       const usage = result.usage ?? finalUsage
@@ -1034,6 +1230,7 @@ export class AgentChatEngine {
       })
     } catch (error) {
       sealActiveStreamingItems()
+      sealRunningToolCalls('error')
       const message = error instanceof Error ? error.message : String(error)
       const durationMs = Date.now() - startedAt
 
@@ -1061,6 +1258,11 @@ export class AgentChatEngine {
         recoverable: true
       })
     } finally {
+      for (const [reqId, pending] of [...this.pendingQuestions]) {
+        if (pending.turnId === assistantTurnId) {
+          this.resolveQuestion({ threadId: thread.id, requestId: reqId, cancelled: true })
+        }
+      }
       coalescer.dispose()
       if (this.activeRuns.get(thread.id)?.turnId === assistantTurnId) {
         this.activeRuns.delete(thread.id)

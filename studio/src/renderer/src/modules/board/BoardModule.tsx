@@ -11,6 +11,8 @@ import {
   Layers,
   List,
   Loader2,
+  Maximize2,
+  Play,
   Plus,
   RefreshCw,
   Search,
@@ -27,7 +29,11 @@ import type {
   WorkItemRecord,
   WorkItemStatus
 } from '@aidevlib/agent-chat-engine'
-import type { TeamRunRecord } from '@shared/ipc-contract'
+import type {
+  PlanBundleInspection,
+  ResolveTriadBlockerInput,
+  TeamRunRecord
+} from '@shared/ipc-contract'
 import type { WorkbenchModuleProps } from '@/modules/module-registry'
 import { useTeamStore, type TeamDetailTab } from '@/store/team-store'
 import { useWorkStore } from '@/store/work-store'
@@ -53,24 +59,38 @@ import {
   WORK_ITEM_KIND_ORDER,
   WORK_ITEM_PRIORITIES,
   WORK_ITEM_PRIORITY_ORDER,
+  parseWorkItemMeta,
   type BoardLaneStatus
 } from '@/components/work/work-types'
 import { cn } from '@/lib/cn'
 import { BoardListView } from './BoardListView'
 import { ImportPlanDialog } from './ImportPlanDialog'
 import { KanbanBoardView } from './KanbanBoardView'
+import { TriadAutopilotDialog } from './TriadAutopilotDialog'
+import {
+  TriadAcceptanceView,
+  TriadBlockerBanner,
+  TriadSelfCheckView,
+  TriadSpecContractView
+} from './TriadBundleViews'
+import { getUnmetDependencies } from './board-utils'
 
 type BoardViewMode = 'kanban' | 'list'
+type TriadSubTab = 'board' | 'spec' | 'accept' | 'self_check'
 
 export default function BoardModule({
   activeProject,
-  host
-}: WorkbenchModuleProps): React.JSX.Element {
+  host,
+  fullScreen = false
+}: WorkbenchModuleProps & { fullScreen?: boolean }): React.JSX.Element {
   const plans = useWorkStore((s) => s.plans)
   const workItems = useWorkStore((s) => s.workItems)
+  const workStoreProjectId = useWorkStore((s) => s.projectId)
   const loading = useWorkStore((s) => s.loading)
   const selectedPlanId = useWorkStore((s) => s.selectedPlanId)
   const launchingWorkItemIds = useWorkStore((s) => s.launchingWorkItemIds)
+
+  const loadProjectWork = useWorkStore((s) => s.loadProjectWork)
 
   const setSelectedPlanId = useWorkStore((s) => s.setSelectedPlanId)
   const openWorkItemDetail = useWorkStore((s) => s.openWorkItemDetail)
@@ -86,23 +106,38 @@ export default function BoardModule({
   const loadProjectTeamData = useTeamStore((s) => s.loadProjectTeamData)
   const openTeamRunDetail = useTeamStore((s) => s.openTeamRunDetail)
   const startTeamPlanning = useTeamStore((s) => s.startTeamPlanning)
+  const resolveTriadBlocker = useTeamStore((s) => s.resolveTriadBlocker)
+
+  const [autopilotDialogOpen, setAutopilotDialogOpen] = useState(false)
 
   const preferencesByProject = useWorkbenchStore((s) => s.preferencesByProject)
   const appSettings = useWorkbenchStore((s) => s.settings)
+  const openCommandCenter = useWorkbenchStore((s) => s.openCommandCenter)
+  const closeCommandCenter = useWorkbenchStore((s) => s.closeCommandCenter)
 
   const [viewMode, setViewMode] = useState<BoardViewMode>('kanban')
+  const [triadSubTab, setTriadSubTab] = useState<TriadSubTab>('board')
   const [searchQuery, setSearchQuery] = useState('')
   const [kindFilter, setKindFilter] = useState<'all' | WorkItemKind>('all')
   const [priorityFilter, setPriorityFilter] = useState<'all' | WorkItemPriority>('all')
+  const [moduleTagFilter, setModuleTagFilter] = useState<'all' | string>('all')
   const [onlyBlocked, setOnlyBlocked] = useState(false)
   const [importDialogOpen, setImportDialogOpen] = useState(false)
+  const [bundleInspectionState, setBundleInspectionState] = useState<{
+    planId: string
+    key: string
+    data: PlanBundleInspection
+  } | null>(null)
   const [syncingPlan, setSyncingPlan] = useState(false)
 
   useEffect(() => {
     if (activeProject?.id) {
       void loadProjectTeamData(activeProject.id)
+      if (fullScreen && workStoreProjectId !== activeProject.id) {
+        void loadProjectWork(activeProject.id)
+      }
     }
-  }, [activeProject?.id, loadProjectTeamData])
+  }, [activeProject?.id, fullScreen, workStoreProjectId, loadProjectTeamData, loadProjectWork])
 
   const projectTeamRuns = useMemo<TeamRunRecord[]>(() => {
     if (!activeProject) return []
@@ -132,6 +167,11 @@ export default function BoardModule({
       if (run.workItemId && !map[run.workItemId]) {
         map[run.workItemId] = run
       }
+      for (const step of run.steps) {
+        if (step.workItemId && !map[step.workItemId]) {
+          map[step.workItemId] = run
+        }
+      }
     }
     return map
   }, [projectTeamRuns])
@@ -140,6 +180,82 @@ export default function BoardModule({
     () => (selectedPlanId ? (plans.find((p) => p.id === selectedPlanId) ?? null) : null),
     [plans, selectedPlanId]
   )
+
+  const activeTriadRun = useMemo<TeamRunRecord | null>(() => {
+    if (!selectedPlan) return null
+    const matching = projectTeamRuns.filter((r) => r.planId === selectedPlan.id)
+    if (matching.length === 0) return null
+    return (
+      matching.find(
+        (r) =>
+          r.status === 'running' ||
+          r.status === 'planning' ||
+          r.status === 'awaiting_run' ||
+          r.status === 'awaiting_approval' ||
+          r.status === 'awaiting_manual'
+      ) ??
+      matching[0] ??
+      null
+    )
+  }, [projectTeamRuns, selectedPlan])
+
+  const handleResolveTriadBlocker = useCallback(
+    async (input: ResolveTriadBlockerInput): Promise<void> => {
+      try {
+        await resolveTriadBlocker(input)
+        host.showToast('已处理阻断并更新协同状态', 'success')
+      } catch (err) {
+        host.showToast(err instanceof Error ? err.message : '处理阻断失败', 'error')
+      }
+    },
+    [resolveTriadBlocker, host]
+  )
+
+  const bundleKey =
+    activeProject?.id && selectedPlan?.sourcePath
+      ? `${activeProject.id}:${selectedPlan.id}:${selectedPlan.contentHash ?? ''}`
+      : null
+
+  useEffect(() => {
+    if (!bundleKey || !activeProject?.id || !selectedPlan?.id) return
+    let cancelled = false
+    void window.workbenchApi
+      .inspectPlanBundle(activeProject.id, selectedPlan.id)
+      .then((result) => {
+        if (cancelled) return
+        if (result) {
+          setBundleInspectionState({
+            planId: selectedPlan.id,
+            key: bundleKey,
+            data: result
+          })
+        } else {
+          setBundleInspectionState((prev) => (prev?.planId === selectedPlan.id ? null : prev))
+        }
+      })
+      .catch(() => {
+        // Keep last valid inspection on transient error
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [bundleKey, activeProject?.id, selectedPlan?.id])
+
+  const activeBundleInspection =
+    selectedPlan && bundleInspectionState?.planId === selectedPlan.id
+      ? bundleInspectionState.data
+      : null
+  const isBundleRefreshing =
+    Boolean(bundleKey) &&
+    activeBundleInspection !== null &&
+    bundleInspectionState?.key !== bundleKey
+  const isTriadBundle = Boolean(
+    activeBundleInspection &&
+      (activeBundleInspection.tier === 'triad' ||
+        (activeBundleInspection.acceptanceCases?.length ?? 0) > 0 ||
+        (activeBundleInspection.selfChecks?.length ?? 0) > 0)
+  )
+  const effectiveTriadSubTab: TriadSubTab = isTriadBundle ? triadSubTab : 'board'
 
   const taskCountByPlanId = useMemo(() => {
     const counts = new Map<string, number>()
@@ -164,7 +280,35 @@ export default function BoardModule({
     return count
   }, [scopedItems])
 
+  const availableModuleTags = useMemo(() => {
+    const tags = new Set<string>()
+    for (const item of scopedItems) {
+      const trimmed = item.moduleTag.trim()
+      if (trimmed) tags.add(trimmed)
+    }
+    return Array.from(tags).sort((a, b) => a.localeCompare(b))
+  }, [scopedItems])
+
+  const effectiveModuleTagFilter =
+    moduleTagFilter !== 'all' && availableModuleTags.includes(moduleTagFilter)
+      ? moduleTagFilter
+      : 'all'
+
   const effectiveOnlyBlocked = onlyBlocked && blockedCount > 0
+
+  const unmetDepsByItemId = useMemo<Record<string, string[]>>(() => {
+    const map: Record<string, string[]> = {}
+    for (const item of scopedItems) {
+      const meta = parseWorkItemMeta(item.metaJson)
+      if (meta.dependsOn && meta.dependsOn.length > 0) {
+        const unmet = getUnmetDependencies(meta.dependsOn, scopedItems)
+        if (unmet.length > 0) {
+          map[item.id] = unmet
+        }
+      }
+    }
+    return map
+  }, [scopedItems])
 
   const filteredItems = useMemo(() => {
     const normalizedQuery = searchQuery.trim().toLowerCase()
@@ -172,6 +316,8 @@ export default function BoardModule({
       if (effectiveOnlyBlocked && item.status !== 'blocked') return false
       if (kindFilter !== 'all' && item.kind !== kindFilter) return false
       if (priorityFilter !== 'all' && item.priority !== priorityFilter) return false
+      if (effectiveModuleTagFilter !== 'all' && item.moduleTag.trim() !== effectiveModuleTagFilter)
+        return false
       if (normalizedQuery) {
         const haystack =
           `${item.code} ${item.title} ${item.moduleTag} ${item.descriptionMd}`.toLowerCase()
@@ -179,18 +325,27 @@ export default function BoardModule({
       }
       return true
     })
-  }, [scopedItems, effectiveOnlyBlocked, kindFilter, priorityFilter, searchQuery])
+  }, [
+    scopedItems,
+    effectiveOnlyBlocked,
+    kindFilter,
+    priorityFilter,
+    effectiveModuleTagFilter,
+    searchQuery
+  ])
 
   const hasActiveFilters =
     searchQuery.trim().length > 0 ||
     kindFilter !== 'all' ||
     priorityFilter !== 'all' ||
+    effectiveModuleTagFilter !== 'all' ||
     effectiveOnlyBlocked
 
   const handleClearFilters = useCallback(() => {
     setSearchQuery('')
     setKindFilter('all')
     setPriorityFilter('all')
+    setModuleTagFilter('all')
     setOnlyBlocked(false)
   }, [])
 
@@ -294,6 +449,60 @@ export default function BoardModule({
     },
     [requestLaunchExecution, host]
   )
+
+  const handleLaunchPlanPreflight = useCallback(
+    (item: WorkItemRecord) => {
+      void requestLaunchExecution(
+        {
+          workItemId: item.id,
+          mode: 'plan_preflight',
+          executionMode: 'plan',
+          reuseExistingThread: Boolean(item.activeThreadId)
+        },
+        { openIn: 'copilot' }
+      )
+        .then((result) => {
+          if (result) {
+            host.showToast(`已发起 ${item.code} 只读 Plan 预检`, 'success')
+          }
+        })
+        .catch((err: unknown) => {
+          host.showToast(err instanceof Error ? err.message : '启动 Plan 预检失败', 'error')
+        })
+    },
+    [requestLaunchExecution, host]
+  )
+
+  const handleHandOffBlockersToLead = useCallback(() => {
+    if (!selectedPlan || !activeBundleInspection) return
+    const blockersText = (activeBundleInspection.blockers ?? [])
+      .map(
+        (b, idx) =>
+          `${idx + 1}. [${b.tier}] ${b.title}${b.detail ? ` — ${b.detail}` : ''} (L${b.sourceLine})`
+      )
+      .join('\n')
+    const prompt = [
+      `请作为主控修订当前三件套计划中的开工核对阻断/待确认问题，并在核对代码后同步更新相关文档：`,
+      `- 计划：${selectedPlan.code} · ${selectedPlan.title}`,
+      activeBundleInspection.bundle?.specPath
+        ? `- 需求契约：${activeBundleInspection.bundle.specPath}`
+        : null,
+      activeBundleInspection.bundle?.implPath
+        ? `- 实施计划：${activeBundleInspection.bundle.implPath}`
+        : activeBundleInspection.canonicalSourcePath
+          ? `- 实施计划：${activeBundleInspection.canonicalSourcePath}`
+          : null,
+      blockersText ? `\n阻断清单：\n${blockersText}` : '\n当前实施计划状态为 blocked。',
+      `\n请逐条确认决策、消除互相矛盾或需猜测的要求，并更新对应三件套文档。`
+    ]
+      .filter(Boolean)
+      .join('\n')
+    host.openAssistantWithPrompt(prompt)
+    if (fullScreen) {
+      closeCommandCenter()
+    }
+    host.showToast('已将阻断清单填入主控对话输入框', 'success')
+  }, [selectedPlan, activeBundleInspection, host, fullScreen, closeCommandCenter])
 
   const handleLaunchTeam = useCallback(
     (item: WorkItemRecord) => {
@@ -510,6 +719,18 @@ export default function BoardModule({
 
           {/* Right-aligned Primary Actions */}
           <div className="flex shrink-0 items-center gap-1.5">
+            {!fullScreen && activeProject && (
+              <Tooltip content="在项目管理中全屏展开看板" side="bottom">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="全屏展开看板"
+                  onClick={() => openCommandCenter('board', activeProject.id)}
+                >
+                  <Maximize2 className="size-3.5" />
+                </Button>
+              </Tooltip>
+            )}
             <Button variant="soft" size="sm" onClick={() => setImportDialogOpen(true)}>
               <FileDown className="size-3.5" />
               <span>导入 .md</span>
@@ -635,6 +856,49 @@ export default function BoardModule({
                 ))}
               </DropdownMenuContent>
             </DropdownMenu>
+
+            {/* Module Tag Filter */}
+            {availableModuleTags.length > 0 && (
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <button
+                      type="button"
+                      className={cn(
+                        'inline-flex h-8 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2.5 text-xs font-medium transition-colors duration-140 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
+                        effectiveModuleTagFilter !== 'all'
+                          ? 'bg-[var(--surface-active)] text-[var(--text-primary)]'
+                          : 'bg-[var(--surface-pill)] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                      )}
+                    >
+                      <span className="max-w-[110px] truncate">
+                        {effectiveModuleTagFilter === 'all'
+                          ? '模块'
+                          : `#${effectiveModuleTagFilter}`}
+                      </span>
+                      <ChevronDown className="size-3 text-[var(--text-tertiary)]" />
+                    </button>
+                  }
+                />
+                <DropdownMenuContent side="bottom" align="start" className="max-h-60 overflow-y-auto">
+                  <DropdownMenuItem onClick={() => setModuleTagFilter('all')}>
+                    <span className="flex-1">全部模块</span>
+                    {effectiveModuleTagFilter === 'all' && (
+                      <Check className="size-3.5 text-[var(--text-primary)]" />
+                    )}
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  {availableModuleTags.map((tag) => (
+                    <DropdownMenuItem key={tag} onClick={() => setModuleTagFilter(tag)}>
+                      <span className="flex-1">#{tag}</span>
+                      {effectiveModuleTagFilter === tag && (
+                        <Check className="size-3.5 text-[var(--text-primary)]" />
+                      )}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
 
             {/* Subtle Blocked Toggle Pill whenever any item in current scope is blocked */}
             {blockedCount > 0 && (
@@ -770,59 +1034,148 @@ export default function BoardModule({
           </div>
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col">
-          {/* Subtle non-intrusive filter-empty notice in Kanban mode */}
-          {viewMode === 'kanban' &&
-            !effectiveOnlyBlocked &&
-            hasActiveFilters &&
-            filteredItems.length === 0 && (
-              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-whisper)] bg-[var(--surface-sidebar)]/65 px-4 py-2 text-xs text-[var(--text-secondary)]">
-                <div className="flex items-center gap-2">
-                  <AlertCircle className="size-3.5 text-[var(--text-tertiary)]" />
-                  <span>当前筛选条件下没有匹配的工作项</span>
-                </div>
-                <Button variant="ghost" size="sm" className="h-7 px-2" onClick={handleClearFilters}>
-                  清除筛选
-                </Button>
-              </div>
-            )}
+        <div
+          className={cn(
+            'flex min-h-0 flex-1 flex-col transition-opacity duration-150',
+            isBundleRefreshing && 'opacity-70'
+          )}
+        >
+          {activeBundleInspection && (
+            <TriadBlockerBanner
+              inspection={activeBundleInspection}
+              activeTriadRun={activeTriadRun}
+              onHandOffToLead={handleHandOffBlockersToLead}
+              onResolveBlocker={handleResolveTriadBlocker}
+              onOpenTeamRun={handleOpenTeamRun}
+            />
+          )}
 
-          {viewMode === 'kanban' ? (
-            <KanbanBoardView
-              items={filteredItems}
-              allWorkItems={workItems}
-              host={host}
-              launchingWorkItemIds={launchingWorkItemIds}
-              teamRunsByWorkItemId={teamRunsByWorkItemId}
-              onlyBlocked={effectiveOnlyBlocked}
-              isRefreshing={isRefreshing}
-              onExitBlockedOnly={() => setOnlyBlocked(false)}
-              onCreateInLane={handleCreateInLane}
-              onOpenDetail={openWorkItemDetail}
-              onOpenTeamRun={handleOpenTeamRun}
-              onMoveStatus={(item, nextStatus) => {
-                void handleMoveStatus(item, nextStatus)
-              }}
-              onDelete={handleDeleteWorkItem}
-              onLaunchAgent={handleLaunchAgent}
-              onLaunchTeam={handleLaunchTeam}
-            />
+          {isTriadBundle && activeBundleInspection && (
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-whisper)] px-4 py-1.5">
+              <Tabs
+                value={effectiveTriadSubTab}
+                onValueChange={(value) => setTriadSubTab(value as TriadSubTab)}
+              >
+                <TabsList size="sm" variant="pill">
+                  <TabsTab value="board">实施看板 ({scopedItems.length})</TabsTab>
+                  <TabsTab value="spec">需求契约</TabsTab>
+                  <TabsTab value="accept">
+                    验收测试 ({activeBundleInspection.acceptanceCases?.length ?? 0})
+                  </TabsTab>
+                  <TabsTab value="self_check">
+                    自查门禁 ({activeBundleInspection.selfChecks?.length ?? 0})
+                  </TabsTab>
+                </TabsList>
+              </Tabs>
+              <div className="flex items-center gap-2">
+                {activeBundleInspection.bundle?.handoffStatus && (
+                  <span className="text-[11px] text-[var(--text-tertiary)]">
+                    交接：{activeBundleInspection.bundle.handoffStatus}
+                  </span>
+                )}
+                {activeTriadRun &&
+                (activeTriadRun.status === 'running' ||
+                  activeTriadRun.status === 'planning' ||
+                  activeTriadRun.status === 'awaiting_run' ||
+                  activeTriadRun.status === 'awaiting_approval' ||
+                  activeTriadRun.status === 'awaiting_manual') ? (
+                  <Button
+                    variant="soft"
+                    size="sm"
+                    className="h-7 gap-1 px-2.5 text-xs"
+                    onClick={() =>
+                      handleOpenTeamRun(
+                        activeTriadRun.id,
+                        activeTriadRun.pendingApproval || activeTriadRun.activeBlocker
+                          ? 'plan'
+                          : 'board'
+                      )
+                    }
+                  >
+                    <Users className="size-3.5" />
+                    <span>查看闭环协同板</span>
+                  </Button>
+                ) : selectedPlan?.sourcePath ? (
+                  <Button
+                    variant="soft"
+                    size="sm"
+                    className="h-7 gap-1 px-2.5 text-xs"
+                    onClick={() => setAutopilotDialogOpen(true)}
+                  >
+                    <Play className="size-3.5" />
+                    <span>启动三角色闭环</span>
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+          )}
+
+          {effectiveTriadSubTab === 'spec' && activeBundleInspection ? (
+            <TriadSpecContractView inspection={activeBundleInspection} host={host} />
+          ) : effectiveTriadSubTab === 'accept' && activeBundleInspection ? (
+            <TriadAcceptanceView cases={activeBundleInspection.acceptanceCases ?? []} />
+          ) : effectiveTriadSubTab === 'self_check' && activeBundleInspection ? (
+            <TriadSelfCheckView checks={activeBundleInspection.selfChecks ?? []} />
           ) : (
-            <BoardListView
-              items={filteredItems}
-              host={host}
-              launchingWorkItemIds={launchingWorkItemIds}
-              teamRunsByWorkItemId={teamRunsByWorkItemId}
-              isRefreshing={isRefreshing}
-              hasActiveFilters={hasActiveFilters}
-              onClearFilters={handleClearFilters}
-              onOpenDetail={openWorkItemDetail}
-              onOpenTeamRun={handleOpenTeamRun}
-              onMoveStatus={handleMoveStatus}
-              onDelete={handleDeleteWorkItem}
-              onLaunchAgent={handleLaunchAgent}
-              onLaunchTeam={handleLaunchTeam}
-            />
+            <>
+              {/* Subtle non-intrusive filter-empty notice in Kanban mode */}
+              {viewMode === 'kanban' &&
+                !effectiveOnlyBlocked &&
+                hasActiveFilters &&
+                filteredItems.length === 0 && (
+                  <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-whisper)] bg-[var(--surface-sidebar)]/65 px-4 py-2 text-xs text-[var(--text-secondary)]">
+                    <div className="flex items-center gap-2">
+                      <AlertCircle className="size-3.5 text-[var(--text-tertiary)]" />
+                      <span>当前筛选条件下没有匹配的工作项</span>
+                    </div>
+                    <Button variant="ghost" size="sm" className="h-7 px-2" onClick={handleClearFilters}>
+                      清除筛选
+                    </Button>
+                  </div>
+                )}
+
+              {viewMode === 'kanban' ? (
+                <KanbanBoardView
+                  items={filteredItems}
+                  allWorkItems={workItems}
+                  host={host}
+                  launchingWorkItemIds={launchingWorkItemIds}
+                  teamRunsByWorkItemId={teamRunsByWorkItemId}
+                  unmetDepsByItemId={unmetDepsByItemId}
+                  onlyBlocked={effectiveOnlyBlocked}
+                  isRefreshing={isRefreshing}
+                  onExitBlockedOnly={() => setOnlyBlocked(false)}
+                  onCreateInLane={handleCreateInLane}
+                  onOpenDetail={openWorkItemDetail}
+                  onOpenTeamRun={handleOpenTeamRun}
+                  onMoveStatus={(item, nextStatus) => {
+                    void handleMoveStatus(item, nextStatus)
+                  }}
+                  onDelete={handleDeleteWorkItem}
+                  onLaunchAgent={handleLaunchAgent}
+                  onLaunchPlanPreflight={handleLaunchPlanPreflight}
+                  onLaunchTeam={handleLaunchTeam}
+                />
+              ) : (
+                <BoardListView
+                  items={filteredItems}
+                  host={host}
+                  launchingWorkItemIds={launchingWorkItemIds}
+                  teamRunsByWorkItemId={teamRunsByWorkItemId}
+                  unmetDepsByItemId={unmetDepsByItemId}
+                  isRefreshing={isRefreshing}
+                  hasActiveFilters={hasActiveFilters}
+                  onClearFilters={handleClearFilters}
+                  onOpenDetail={openWorkItemDetail}
+                  onOpenTeamRun={handleOpenTeamRun}
+                  onMoveStatus={handleMoveStatus}
+                  onDelete={handleDeleteWorkItem}
+                  onLaunchAgent={handleLaunchAgent}
+                  onLaunchPlanPreflight={handleLaunchPlanPreflight}
+                  onLaunchTeam={handleLaunchTeam}
+                />
+              )}
+            </>
           )}
         </div>
       )}
@@ -833,6 +1186,14 @@ export default function BoardModule({
         project={activeProject}
         plans={plans}
         host={host}
+      />
+
+      <TriadAutopilotDialog
+        open={autopilotDialogOpen}
+        onOpenChange={setAutopilotDialogOpen}
+        project={activeProject}
+        plan={selectedPlan}
+        inspection={activeBundleInspection}
       />
     </div>
   )

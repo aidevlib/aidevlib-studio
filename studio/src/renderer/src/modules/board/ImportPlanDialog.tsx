@@ -62,6 +62,7 @@ function ImportPlanDialogBody({
   const [previewRetryNonce, setPreviewRetryNonce] = useState(0)
 
   const [planTitle, setPlanTitle] = useState('')
+  const [includeArchived, setIncludeArchived] = useState(false)
   const [importing, setImporting] = useState(false)
   const [picking, setPicking] = useState(false)
 
@@ -93,7 +94,7 @@ function ImportPlanDialogBody({
     let cancelled = false
 
     void window.workbenchApi
-      .discoverPlanFiles(project.id)
+      .discoverPlanFiles(project.id, { includeArchived })
       .then((files) => {
         if (cancelled || token !== discoverTokenRef.current) return
         setCandidates(files)
@@ -110,26 +111,31 @@ function ImportPlanDialogBody({
     return () => {
       cancelled = true
     }
-  }, [project.id])
+  }, [project.id, includeArchived])
 
-  const handleRefreshDiscoveries = useCallback(async () => {
-    const token = ++discoverTokenRef.current
-    setDiscovering(true)
-    setDiscoverError(null)
-    try {
-      const files = await window.workbenchApi.discoverPlanFiles(project.id)
-      if (token !== discoverTokenRef.current) return
-      setCandidates(files)
-      setSelectedRelPath((prev) => prev ?? files[0]?.relPath ?? null)
-    } catch (err) {
-      if (token !== discoverTokenRef.current) return
-      setDiscoverError(err instanceof Error ? err.message : '扫描本地计划文件失败')
-    } finally {
-      if (token === discoverTokenRef.current) {
-        setDiscovering(false)
+  const handleRefreshDiscoveries = useCallback(
+    async (nextIncludeArchived = includeArchived) => {
+      const token = ++discoverTokenRef.current
+      setDiscovering(true)
+      setDiscoverError(null)
+      try {
+        const files = await window.workbenchApi.discoverPlanFiles(project.id, {
+          includeArchived: nextIncludeArchived
+        })
+        if (token !== discoverTokenRef.current) return
+        setCandidates(files)
+        setSelectedRelPath((prev) => prev ?? files[0]?.relPath ?? null)
+      } catch (err) {
+        if (token !== discoverTokenRef.current) return
+        setDiscoverError(err instanceof Error ? err.message : '扫描本地计划文件失败')
+      } finally {
+        if (token === discoverTokenRef.current) {
+          setDiscovering(false)
+        }
       }
-    }
-  }, [project.id])
+    },
+    [project.id, includeArchived]
+  )
 
   useEffect(() => {
     if (!selectedRelPath) return
@@ -281,15 +287,34 @@ function ImportPlanDialogBody({
 
           <div className="flex h-8 shrink-0 items-center justify-between px-3 text-[11px] font-medium text-[var(--text-tertiary)] select-none">
             <span>自动发现 ({allCandidates.length})</span>
-            <button
-              type="button"
-              aria-label="重新扫描计划文档"
-              disabled={discovering}
-              onClick={() => void handleRefreshDiscoveries()}
-              className="inline-flex size-5 cursor-pointer items-center justify-center rounded text-[var(--text-tertiary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:opacity-40"
-            >
-              <RefreshCw className={cn('size-3', discovering && 'animate-spin')} />
-            </button>
+            <div className="-m-1 flex items-center gap-1 p-1">
+              <button
+                type="button"
+                aria-pressed={includeArchived}
+                onClick={() => {
+                  const next = !includeArchived
+                  setIncludeArchived(next)
+                  void handleRefreshDiscoveries(next)
+                }}
+                className={cn(
+                  'cursor-pointer rounded px-1.5 py-0.5 text-[10.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
+                  includeArchived
+                    ? 'bg-[var(--surface-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-secondary)]'
+                )}
+              >
+                含归档
+              </button>
+              <button
+                type="button"
+                aria-label="重新扫描计划文档"
+                disabled={discovering}
+                onClick={() => void handleRefreshDiscoveries()}
+                className="inline-flex size-5 cursor-pointer items-center justify-center rounded text-[var(--text-tertiary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:opacity-40"
+              >
+                <RefreshCw className={cn('size-3', discovering && 'animate-spin')} />
+              </button>
+            </div>
           </div>
 
           <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-2 pt-1 pb-3">
@@ -329,6 +354,21 @@ function ImportPlanDialogBody({
                         <span className="min-w-0 flex-1 truncate text-[12.5px] text-[var(--text-primary)]">
                           {candidate.title || fileNameFromRelPath(candidate.relPath)}
                         </span>
+                        {candidate.tier === 'triad' && (
+                          <span className="shrink-0 rounded bg-[var(--surface-pill)] px-1 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                            三件套
+                          </span>
+                        )}
+                        {candidate.bundle?.implStatus === 'blocked' && (
+                          <span className="shrink-0 rounded bg-rose-500/10 px-1 py-0.5 text-[10px] font-medium text-rose-600 dark:text-rose-400">
+                            已阻塞
+                          </span>
+                        )}
+                        {candidate.isArchived && (
+                          <span className="shrink-0 rounded bg-[var(--surface-pill)] px-1 py-0.5 text-[10px] text-[var(--text-tertiary)]">
+                            归档
+                          </span>
+                        )}
                         {boundPlan && (
                           <span className="shrink-0 rounded bg-[var(--surface-pill)] px-1 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
                             已绑定
@@ -412,7 +452,28 @@ function ImportPlanDialogBody({
                 <div className="flex flex-wrap items-center divide-x divide-[var(--border-whisper)] text-xs text-[var(--text-secondary)]">
                   <span className="pr-2.5">{formatPlanImportFormat(preview.detectedFormat)}</span>
                   <span className="px-2.5 tabular-nums">{preview.tasks.length} 个任务</span>
-                  <span className="pl-2.5 tabular-nums">{totalStepCount} 个步骤</span>
+                  <span className="px-2.5 tabular-nums">{totalStepCount} 个步骤</span>
+                  {preview.bundle?.handoffStatus && (
+                    <span className="px-2.5">交接: {preview.bundle.handoffStatus}</span>
+                  )}
+                  {preview.bundle?.implStatus && (
+                    <span className="px-2.5">实施: {preview.bundle.implStatus}</span>
+                  )}
+                  {(preview.acceptanceCases?.length ?? 0) > 0 && (
+                    <span className="px-2.5 tabular-nums">
+                      {preview.acceptanceCases?.length} 个验收项
+                    </span>
+                  )}
+                  {(preview.selfChecks?.length ?? 0) > 0 && (
+                    <span className="px-2.5 tabular-nums">
+                      {preview.selfChecks?.length} 条自查
+                    </span>
+                  )}
+                  {(preview.blockers?.length ?? 0) > 0 && (
+                    <span className="pl-2.5 font-medium text-rose-600 dark:text-rose-400 tabular-nums">
+                      {preview.blockers?.length} 处阻塞
+                    </span>
+                  )}
                 </div>
 
                 {preview.goal.trim().length > 0 && (

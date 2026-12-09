@@ -5,7 +5,9 @@ import type {
   PostTeamBoardMessageInput,
   ProjectChangeLogRecord,
   ResolveTeamApprovalInput,
+  ResolveTriadBlockerInput,
   StartTeamPlanningInput,
+  StartTriadAutopilotInput,
   SwitchTeamStepModelInput,
   TeamProjectSettings,
   TeamRoleConfig,
@@ -42,6 +44,8 @@ interface TeamState {
     configs: TeamRoleConfig[]
   }>
   startTeamPlanning: (input: StartTeamPlanningInput) => Promise<TeamRunRecord>
+  startTriadAutopilot: (input: StartTriadAutopilotInput) => Promise<TeamRunRecord>
+  resolveTriadBlocker: (input: ResolveTriadBlockerInput) => Promise<TeamRunRecord | null>
   updateTeamPlanStep: (
     runId: string,
     stepId: string,
@@ -302,6 +306,20 @@ export const useTeamStore = create<TeamState>((set, get) => ({
     const run = await window.workbenchApi.startTeamPlanning(input)
     set((state) => mergeRunIntoState(state, run))
     return run
+  },
+
+  startTriadAutopilot: async (input) => {
+    const run = await window.workbenchApi.startTriadAutopilot(input)
+    set((state) => mergeRunIntoState(state, run))
+    return run
+  },
+
+  resolveTriadBlocker: async (input) => {
+    const updated = await window.workbenchApi.resolveTriadBlocker(input)
+    if (updated) {
+      set((state) => mergeRunIntoState(state, updated))
+    }
+    return updated
   },
 
   updateTeamPlanStep: async (runId, stepId, patch) => {

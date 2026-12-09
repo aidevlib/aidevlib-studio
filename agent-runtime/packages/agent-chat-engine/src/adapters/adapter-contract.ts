@@ -10,8 +10,11 @@ import type {
   ModelOption,
   ProviderId,
   ProviderProbeInfo,
+  QuestionAnswer,
+  QuestionRequestMeta,
   SlashCommandItem,
   ToolCallMeta,
+  TurnExecutionMode,
   TurnUsage
 } from '../types.js'
 
@@ -81,6 +84,10 @@ export interface AdapterTurnCallbacks {
     approval: ApprovalMeta,
     reply: (optionId: string) => void
   ) => void
+  onQuestionRequest: (
+    question: QuestionRequestMeta,
+    reply: (answers: QuestionAnswer[] | null) => void
+  ) => void
   onUsage?: (usage: TurnUsage) => void
 }
 
@@ -91,6 +98,7 @@ export interface AdapterRunTurnRequest {
   attachments: ChatAttachment[]
   modelId: string | null
   effort: EffortLevel | null
+  executionMode?: TurnExecutionMode
   nativeSessionId: string | null
   signal: AbortSignal
   callbacks: AdapterTurnCallbacks

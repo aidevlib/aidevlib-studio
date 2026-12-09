@@ -9,10 +9,15 @@ import type {
   ModelOption,
   ProviderId,
   ProviderProbeInfo,
+  QuestionAnswer,
+  QuestionField,
+  QuestionRequestMeta,
   SlashCommandItem,
   ToolCallMeta,
+  TurnExecutionMode,
   TurnUsage
 } from '../../types.js'
+import { parseAcpFormElicitation } from './acp-form-elicitation.js'
 import { discoverLocalSlashCommands } from '../../discovery/slash-command-scanner.js'
 import {
   buildAugmentedPath,
@@ -35,6 +40,7 @@ const EFFORT_LABELS: Readonly<Record<EffortLevel, string>> = {
 interface AcpProviderLaunchConfig {
   providerId: Exclude<ProviderId, 'claude' | 'codex'>
   args: readonly string[]
+  supportsFormElicitation: boolean
   fallbackModels: readonly ModelOption[]
 }
 
@@ -42,13 +48,15 @@ const ACP_LAUNCH_CONFIGS: Readonly<Record<AcpProviderLaunchConfig['providerId'],
   antigravity: {
     providerId: 'antigravity',
     args: ['acp'],
+    supportsFormElicitation: true,
     fallbackModels: [
       {
         id: 'gemini-4-neon',
         label: 'Gemini 4 Neon',
         provider: 'antigravity',
         efforts: EFFORT_ORDER.map((v) => ({ value: v, label: EFFORT_LABELS[v] })),
-        defaultEffort: 'high'
+        defaultEffort: 'high',
+        contextWindow: 1_000_000
       },
       {
         id: 'gemini-4-carbon',
@@ -59,45 +67,51 @@ const ACP_LAUNCH_CONFIGS: Readonly<Record<AcpProviderLaunchConfig['providerId'],
           { value: 'medium', label: 'Med' },
           { value: 'high', label: 'High' }
         ],
-        defaultEffort: 'high'
+        defaultEffort: 'high',
+        contextWindow: 1_000_000
       },
       {
         id: 'claude-opus-5-5',
         label: 'Claude Opus 5.5',
         provider: 'antigravity',
         efforts: EFFORT_ORDER.map((v) => ({ value: v, label: EFFORT_LABELS[v] })),
-        defaultEffort: 'high'
+        defaultEffort: 'high',
+        contextWindow: 200_000
       },
       {
         id: 'claude-sonnet-5-5',
         label: 'Claude Sonnet 5.5',
         provider: 'antigravity',
         efforts: EFFORT_ORDER.map((v) => ({ value: v, label: EFFORT_LABELS[v] })),
-        defaultEffort: 'high'
+        defaultEffort: 'high',
+        contextWindow: 200_000
       }
     ]
   },
   cursor: {
     providerId: 'cursor',
     args: ['acp'],
+    supportsFormElicitation: false,
     fallbackModels: [
-      { id: 'auto', label: 'Auto', provider: 'cursor', efforts: [] },
-      { id: 'claude-4.5-sonnet', label: 'Claude 4.5 Sonnet', provider: 'cursor', efforts: [] },
-      { id: 'gpt-5', label: 'GPT-5', provider: 'cursor', efforts: [] }
+      { id: 'auto', label: 'Auto', provider: 'cursor', efforts: [], contextWindow: 200_000 },
+      { id: 'claude-4.5-sonnet', label: 'Claude 4.5 Sonnet', provider: 'cursor', efforts: [], contextWindow: 200_000 },
+      { id: 'gpt-5', label: 'GPT-5', provider: 'cursor', efforts: [], contextWindow: 272_000 }
     ]
   },
   opencode: {
     providerId: 'opencode',
     args: ['acp'],
+    supportsFormElicitation: true,
     fallbackModels: [
-      { id: 'default', label: 'OpenCode Default', provider: 'opencode', efforts: [] }
+      { id: 'default', label: 'OpenCode Default', provider: 'opencode', efforts: [], contextWindow: 200_000 }
     ]
   },
   kimi: {
     providerId: 'kimi',
     args: ['acp'],
+    supportsFormElicitation: true,
     fallbackModels: [
-      { id: 'kimi-k2', label: 'Kimi K2', provider: 'kimi', efforts: [] }
+      { id: 'kimi-k2', label: 'Kimi K2', provider: 'kimi', efforts: [], contextWindow: 128_000 }
     ]
   }
 }
@@ -121,6 +135,11 @@ interface ActiveAcpSession {
   cwd: string
   hasModelConfigOption: boolean
   hasThoughtLevelOption: boolean
+  hasModeConfigOption: boolean
+  modeConfigId: string | null
+  planModeValue: string | null
+  defaultModeValue: string | null
+  lastAppliedExecutionMode: TurnExecutionMode | null
   activeTurnCallbacks: AdapterRunTurnRequest['callbacks'] | null
   activeUsage: TurnUsage | null
   lastAppliedModel: string | null
@@ -128,8 +147,61 @@ interface ActiveAcpSession {
   toolTitles: Map<string, ToolCallMeta>
 }
 
+const ACP_PLAN_PROMPT_PREFIX =
+  '[PLAN MODE · STRICTLY READ-ONLY] Inspect files and dependencies only. Do NOT modify files or run mutating commands. Output your concrete plan or structured blockers.'
+
+export function applyAcpPlanPromptPrefix(text: string, executionMode?: TurnExecutionMode): string {
+  if (executionMode !== 'plan') return text
+  const trimmed = text.trimStart()
+  if (trimmed.startsWith('/plan') || trimmed.startsWith(ACP_PLAN_PROMPT_PREFIX)) {
+    return text
+  }
+  return `${ACP_PLAN_PROMPT_PREFIX}\n\n${text}`
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null
+}
+
+export function parseAcpUsageUpdate(update: Record<string, unknown>): TurnUsage | null {
+  const used = typeof update.used === 'number' && Number.isFinite(update.used) ? update.used : undefined
+  const size =
+    typeof update.size === 'number' && Number.isFinite(update.size) && update.size > 0
+      ? update.size
+      : undefined
+  if (used === undefined && size === undefined) return null
+  return {
+    ...(used !== undefined ? { inputTokens: used, contextTokens: used } : {}),
+    ...(size !== undefined ? { contextWindow: size } : {})
+  }
+}
+
+export function parseAcpPromptResponseUsage(
+  usageRec: Record<string, unknown>,
+  prev: TurnUsage | null
+): TurnUsage {
+  const inputTokens = typeof usageRec.inputTokens === 'number' ? usageRec.inputTokens : prev?.inputTokens
+  const outputTokens = typeof usageRec.outputTokens === 'number' ? usageRec.outputTokens : prev?.outputTokens
+  const cachedInputTokens =
+    typeof usageRec.cachedReadTokens === 'number'
+      ? usageRec.cachedReadTokens
+      : typeof usageRec.cachedInputTokens === 'number'
+        ? usageRec.cachedInputTokens
+        : prev?.cachedInputTokens
+  const totalFromPrompt =
+    typeof usageRec.inputTokens === 'number'
+      ? usageRec.inputTokens + (typeof cachedInputTokens === 'number' ? cachedInputTokens : 0)
+      : undefined
+  const contextTokens = prev?.contextTokens ?? totalFromPrompt
+  const contextWindow = prev?.contextWindow
+  return {
+    ...(prev ?? {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(contextTokens !== undefined ? { contextTokens } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {})
+  }
 }
 
 function normalizeEffortValue(raw: string): EffortLevel | null {
@@ -157,6 +229,10 @@ function parseModelsFromSessionResult(
   models: ModelOption[]
   hasModelConfigOption: boolean
   hasThoughtLevelOption: boolean
+  hasModeConfigOption: boolean
+  modeConfigId: string | null
+  planModeValue: string | null
+  defaultModeValue: string | null
 } {
   const configOptions = Array.isArray(result.configOptions)
     ? (result.configOptions as RawConfigOption[])
@@ -167,6 +243,20 @@ function parseModelsFromSessionResult(
   const thoughtConfig = configOptions.find(
     (opt) => opt.id === 'thought_level' || opt.category === 'thought_level' || opt.id === 'reasoning_effort'
   )
+  const modeConfig = configOptions.find(
+    (opt) => opt.category === 'mode' || opt.id === 'mode'
+  )
+  const modeOptions = modeConfig?.options ?? []
+  const planModeValue =
+    modeOptions.find((o) => typeof o.value === 'string' && o.value.toLowerCase() === 'plan')?.value ??
+    null
+  const defaultModeValue =
+    modeOptions.find((o) =>
+      typeof o.value === 'string' && ['default', 'code', 'agent'].includes(o.value.toLowerCase())
+    )?.value ??
+    (typeof modeConfig?.currentValue === 'string' && modeConfig.currentValue !== planModeValue
+      ? modeConfig.currentValue
+      : null)
 
   const rawModelsObj = asRecord(result.models)
   const availableModels = Array.isArray(rawModelsObj?.availableModels)
@@ -258,7 +348,11 @@ function parseModelsFromSessionResult(
   return {
     models,
     hasModelConfigOption: Boolean(modelConfig),
-    hasThoughtLevelOption: Boolean(thoughtConfig)
+    hasThoughtLevelOption: Boolean(thoughtConfig),
+    hasModeConfigOption: Boolean(modeConfig),
+    modeConfigId: modeConfig?.id ?? null,
+    planModeValue,
+    defaultModeValue
   }
 }
 
@@ -420,6 +514,10 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     request.callbacks.onSessionId?.(session.sessionId)
 
     await this.applyModelAndEffort(session, request.modelId, request.effort)
+    const appliedModeOverRpc = await this.applyExecutionMode(
+      session,
+      request.executionMode ?? 'default'
+    )
 
     session.activeTurnCallbacks = request.callbacks
     session.activeUsage = null
@@ -445,10 +543,13 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
           fileHints.push(attachment.path)
         }
       }
-      const promptText =
+      const rawPromptText =
         fileHints.length > 0
           ? `${request.text}\n\n[Referenced files: ${fileHints.join(', ')}]`
           : request.text
+      const promptText = appliedModeOverRpc
+        ? rawPromptText
+        : applyAcpPlanPromptPrefix(rawPromptText, request.executionMode)
       promptBlocks.push({ type: 'text', text: promptText })
 
       const response = (await session.peer.request(
@@ -463,10 +564,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       const stopReason = typeof response?.stopReason === 'string' ? response.stopReason : ''
       const usageRec = asRecord(response?.usage)
       if (usageRec) {
-        session.activeUsage = {
-          inputTokens: typeof usageRec.inputTokens === 'number' ? usageRec.inputTokens : undefined,
-          outputTokens: typeof usageRec.outputTokens === 'number' ? usageRec.outputTokens : undefined
-        }
+        session.activeUsage = parseAcpPromptResponseUsage(usageRec, session.activeUsage)
       }
 
       return {
@@ -540,6 +638,11 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       cwd,
       hasModelConfigOption: parsed.hasModelConfigOption,
       hasThoughtLevelOption: parsed.hasThoughtLevelOption,
+      hasModeConfigOption: parsed.hasModeConfigOption,
+      modeConfigId: parsed.modeConfigId,
+      planModeValue: parsed.planModeValue,
+      defaultModeValue: parsed.defaultModeValue,
+      lastAppliedExecutionMode: null,
       activeTurnCallbacks: null,
       activeUsage: null,
       lastAppliedModel: null,
@@ -611,7 +714,8 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
           protocolVersion: 1,
           clientCapabilities: {
             fs: { readTextFile: false, writeTextFile: false },
-            terminal: false
+            terminal: false,
+            ...(this.config.supportsFormElicitation ? { elicitation: { form: {} } } : {})
           },
           clientInfo: { name: 'aidevlib-studio', version: '0.1.0' }
         },
@@ -723,6 +827,31 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     session.lastAppliedEffort = effort
   }
 
+  private async applyExecutionMode(
+    session: ActiveAcpSession,
+    executionMode: TurnExecutionMode
+  ): Promise<boolean> {
+    const targetValue =
+      executionMode === 'plan' ? session.planModeValue : session.defaultModeValue
+    if (!session.hasModeConfigOption || !session.modeConfigId || !targetValue) {
+      return false
+    }
+    if (session.lastAppliedExecutionMode === executionMode) {
+      return true
+    }
+    try {
+      await session.peer.request(
+        'session/set_config_option',
+        { sessionId: session.sessionId, configId: session.modeConfigId, value: targetValue },
+        10_000
+      )
+      session.lastAppliedExecutionMode = executionMode
+      return true
+    } catch {
+      return false
+    }
+  }
+
   private parseAvailableCommandsNotification(method: string, params: unknown): SlashCommandItem[] {
     if (method !== 'session/update') return []
     const rec = asRecord(params)
@@ -817,11 +946,11 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     }
 
     if (kind === 'usage_update') {
-      const usage: TurnUsage = {
-        inputTokens: typeof update.used === 'number' ? update.used : undefined
+      const usage = parseAcpUsageUpdate(update)
+      if (usage) {
+        session.activeUsage = { ...(session.activeUsage ?? {}), ...usage }
+        callbacks.onUsage?.(session.activeUsage)
       }
-      session.activeUsage = { ...session.activeUsage, ...usage }
-      callbacks.onUsage?.(session.activeUsage)
     }
   }
 
@@ -833,7 +962,84 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     const session = this.sessions.get(threadId)
     const callbacks = session?.activeTurnCallbacks
     if (!session || !callbacks) {
-      return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+      return Promise.resolve(
+        method === 'elicitation/create'
+          ? { action: 'cancel' }
+          : { outcome: { outcome: 'cancelled' } }
+      )
+    }
+
+    if (method === 'elicitation/create') {
+      const parsed = parseAcpFormElicitation(params, {
+        stripGenericMessage: this.providerId === 'antigravity'
+      })
+      if (!parsed) {
+        return Promise.resolve({ action: 'decline' })
+      }
+      const meta: QuestionRequestMeta = {
+        requestId: randomUUID(),
+        ...(parsed.title ? { title: parsed.title } : {}),
+        questions: parsed.questions
+      }
+      return new Promise<unknown>((resolve) => {
+        callbacks.onQuestionRequest(meta, (answers: QuestionAnswer[] | null) => {
+          resolve(parsed.formatReply(answers))
+        })
+      })
+    }
+
+    if (method === 'cursor/ask_question') {
+      const rec = asRecord(params)
+      const rawQuestions = Array.isArray(rec?.questions) ? rec.questions : []
+      const questions: QuestionField[] = []
+      for (const rawQ of rawQuestions) {
+        const q = asRecord(rawQ)
+        const id = typeof q?.id === 'string' ? q.id : ''
+        const prompt = typeof q?.prompt === 'string' ? q.prompt : ''
+        const rawOpts = Array.isArray(q?.options) ? q.options : []
+        const options = rawOpts
+          .map((rawO) => {
+            const o = asRecord(rawO)
+            if (!o || typeof o.id !== 'string' || typeof o.label !== 'string') return null
+            return { id: o.id, label: o.label }
+          })
+          .filter((o): o is { id: string; label: string } => o !== null)
+        if (!id || !prompt || options.length === 0) continue
+        questions.push({
+          id,
+          prompt,
+          multiSelect: q?.allowMultiple === true,
+          options,
+          allowOther: false,
+          required: true
+        })
+      }
+      if (questions.length === 0) {
+        return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+      }
+      const title = typeof rec?.title === 'string' && rec.title.trim() ? rec.title.trim() : undefined
+      const meta: QuestionRequestMeta = {
+        requestId: randomUUID(),
+        ...(title ? { title } : {}),
+        questions
+      }
+      return new Promise<unknown>((resolve) => {
+        callbacks.onQuestionRequest(meta, (answers: QuestionAnswer[] | null) => {
+          if (!answers || answers.length === 0) {
+            resolve({ outcome: { outcome: 'cancelled' } })
+            return
+          }
+          resolve({
+            outcome: {
+              outcome: 'answered',
+              answers: answers.map((a) => ({
+                questionId: a.questionId,
+                selectedOptionIds: a.optionIds
+              }))
+            }
+          })
+        })
+      })
     }
 
     if (method === 'session/request_permission') {
@@ -843,6 +1049,55 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       const fields = extractCommandFields(toolCall?.rawInput)
       const title =
         (typeof toolCall?.title === 'string' && toolCall.title.trim()) || '请求执行工具'
+
+      const isAntigravityQuestion =
+        this.providerId === 'antigravity' &&
+        typeof toolCall?.toolCallId === 'string' &&
+        toolCall.toolCallId.startsWith('interaction_')
+      const isCursorQuestionFallback =
+        this.providerId === 'cursor' &&
+        rawOptions.some((rawOpt) => asRecord(rawOpt)?.optionId === '__ask_question_skip__')
+
+      if (isAntigravityQuestion || isCursorQuestionFallback) {
+        const contentText = extractToolOutput(undefined, toolCall?.content)
+        const promptText = (isCursorQuestionFallback && contentText) || title || 'Question'
+        const questionOptions = rawOptions
+          .map((rawOpt) => {
+            const o = asRecord(rawOpt)
+            if (!o || typeof o.optionId !== 'string') return null
+            return {
+              id: o.optionId,
+              label: typeof o.name === 'string' && o.name.trim() ? o.name : o.optionId
+            }
+          })
+          .filter((o): o is { id: string; label: string } => o !== null)
+
+        if (questionOptions.length > 0) {
+          const meta: QuestionRequestMeta = {
+            requestId: randomUUID(),
+            questions: [
+              {
+                id: 'q1',
+                prompt: promptText,
+                multiSelect: false,
+                options: questionOptions,
+                allowOther: false,
+                required: true
+              }
+            ]
+          }
+          return new Promise<unknown>((resolve) => {
+            callbacks.onQuestionRequest(meta, (answers: QuestionAnswer[] | null) => {
+              const chosenId = answers?.[0]?.optionIds[0]
+              if (!chosenId) {
+                resolve({ outcome: { outcome: 'cancelled' } })
+                return
+              }
+              resolve({ outcome: { outcome: 'selected', optionId: chosenId } })
+            })
+          })
+        }
+      }
 
       let warning: string | undefined
       const options: ApprovalOption[] = []

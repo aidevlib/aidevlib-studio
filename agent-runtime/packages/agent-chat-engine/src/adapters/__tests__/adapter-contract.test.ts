@@ -5,6 +5,22 @@ import {
   pickPreferredExecutable,
   resolveSafeSpawnCwd
 } from '../adapter-contract.js'
+import {
+  applyAcpPlanPromptPrefix,
+  parseAcpPromptResponseUsage,
+  parseAcpUsageUpdate
+} from '../acp/acp-adapter.js'
+import {
+  isClaudeMutatingTool,
+  parseClaudeAssistantUsage,
+  parseClaudeResultUsage,
+  resolveClaudePermissionMode
+} from '../claude/claude-sdk-adapter.js'
+import {
+  buildCodexThreadStartParams,
+  buildCodexTurnStartParams,
+  parseCodexUsageNotification
+} from '../codex/codex-app-server-adapter.js'
 
 describe('Windows CLI executable resolution & .cmd shell guard', () => {
   it('prefers .exe > .cmd > .bat over extensionless shims on win32', () => {
@@ -41,5 +57,140 @@ describe('Windows CLI executable resolution & .cmd shell guard', () => {
     expect(resolveSafeSpawnCwd('/nonexistent/path/that/was/deleted-12345')).toBe(homedir())
     expect(resolveSafeSpawnCwd('')).toBe(homedir())
     expect(resolveSafeSpawnCwd(homedir())).toBe(homedir())
+  })
+})
+
+describe('Adapter usage & contextWindow parsing', () => {
+  it('extracts both used and size from ACP usage_update and preserves them in prompt response', () => {
+    const stepUsage = parseAcpUsageUpdate({ used: 42_000, size: 1_000_000 })
+    expect(stepUsage).toEqual({
+      inputTokens: 42_000,
+      contextTokens: 42_000,
+      contextWindow: 1_000_000
+    })
+
+    const finalUsage = parseAcpPromptResponseUsage(
+      { inputTokens: 1200, outputTokens: 350, cachedReadTokens: 40_800 },
+      stepUsage
+    )
+    expect(finalUsage).toEqual({
+      inputTokens: 1200,
+      outputTokens: 350,
+      cachedInputTokens: 40_800,
+      contextTokens: 42_000,
+      contextWindow: 1_000_000
+    })
+  })
+
+  it('computes Claude per-step contextTokens and preserves contextWindow from result.modelUsage', () => {
+    const step1 = parseClaudeAssistantUsage(
+      {
+        input_tokens: 800,
+        output_tokens: 150,
+        cache_read_input_tokens: 18_000,
+        cache_creation_input_tokens: 2_200
+      },
+      null
+    )
+    expect(step1.contextTokens).toBe(21_000)
+
+    const resultUsage = parseClaudeResultUsage(
+      {
+        usage: {
+          input_tokens: 1600,
+          output_tokens: 500,
+          cache_read_input_tokens: 36_000,
+          cache_creation_input_tokens: 2_200
+        },
+        modelUsage: {
+          'claude-sonnet-4-5': {
+            contextWindow: 200_000,
+            inputTokens: 1600,
+            outputTokens: 500
+          }
+        }
+      },
+      step1
+    )
+    expect(resultUsage).toMatchObject({
+      outputTokens: 500,
+      contextTokens: 21_000,
+      contextWindow: 200_000
+    })
+  })
+
+  it('extracts Codex tokenUsage & modelContextWindow notifications', () => {
+    const parsed = parseCodexUsageNotification(
+      {
+        tokenUsage: {
+          modelContextWindow: 272_000,
+          last: {
+            inputTokens: 14_500,
+            cachedInputTokens: 10_000,
+            outputTokens: 420,
+            totalTokens: 24_500
+          },
+          total: {
+            inputTokens: 28_000,
+            outputTokens: 980
+          }
+        }
+      },
+      null
+    )
+    expect(parsed).toEqual({
+      inputTokens: 14_500,
+      cachedInputTokens: 10_000,
+      outputTokens: 980,
+      contextTokens: 24_500,
+      contextWindow: 272_000
+    })
+  })
+})
+
+describe('Adapter read-only Plan mode helpers', () => {
+  it('resolves Claude permissionMode and detects mutating tools', () => {
+    expect(resolveClaudePermissionMode('plan')).toBe('plan')
+    expect(resolveClaudePermissionMode('default')).toBe('default')
+    expect(resolveClaudePermissionMode(undefined)).toBe('default')
+
+    expect(isClaudeMutatingTool('Edit')).toBe(true)
+    expect(isClaudeMutatingTool('Write')).toBe(true)
+    expect(isClaudeMutatingTool('MultiEdit')).toBe(true)
+    expect(isClaudeMutatingTool('NotebookEdit')).toBe(true)
+    expect(isClaudeMutatingTool('Read')).toBe(false)
+    expect(isClaudeMutatingTool('Grep')).toBe(false)
+  })
+
+  it('wraps ACP fallback prompt only once when plan mode is requested', () => {
+    expect(applyAcpPlanPromptPrefix('Check T1 files', 'default')).toBe('Check T1 files')
+    const wrapped = applyAcpPlanPromptPrefix('Check T1 files', 'plan')
+    expect(wrapped).toContain('[PLAN MODE')
+    expect(wrapped).toContain('Check T1 files')
+    expect(applyAcpPlanPromptPrefix(wrapped, 'plan')).toBe(wrapped)
+    expect(applyAcpPlanPromptPrefix('/plan Check T1 files', 'plan')).toBe('/plan Check T1 files')
+  })
+
+  it('builds Codex read-only sandbox params in plan mode', () => {
+    expect(
+      buildCodexThreadStartParams({ cwd: '/tmp/repo', modelId: 'gpt-5.3-codex', executionMode: 'plan' })
+    ).toEqual({
+      cwd: '/tmp/repo',
+      model: 'gpt-5.3-codex',
+      sandbox: 'read-only'
+    })
+
+    const turnParams = buildCodexTurnStartParams({
+      threadId: 'th-1',
+      text: 'Verify blockers',
+      effort: 'high',
+      executionMode: 'plan'
+    })
+    expect(turnParams).toMatchObject({
+      threadId: 'th-1',
+      effort: 'high',
+      sandbox: 'read-only'
+    })
+    expect((turnParams.input as Array<{ text: string }>)[0]?.text).toContain('Verify blockers')
   })
 })

@@ -335,7 +335,7 @@ export function RightWorkspaceDrawer(): React.JSX.Element | null {
       />
 
       {/* SINGLE 44px Unified Header — View & Plugin Switcher Dropdown + Width/Close controls */}
-      <header className="app-drag flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-whisper)] bg-[var(--surface-canvas)] px-3 select-none">
+      <header className="app-drag flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-whisper)] bg-[var(--surface-canvas)] pl-3 pr-[calc(0.75rem+var(--wb-titlebar-inset-right,0px))] select-none">
         <div className="app-no-drag flex min-w-0 items-center">
           <DropdownMenu>
             <DropdownMenuTrigger

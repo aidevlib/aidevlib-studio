@@ -24,6 +24,11 @@
 :root,
 .light {
   color-scheme: light;
+  --wb-chat-max-w: 64rem;
+  --wb-composer-max-w: 64rem;
+  --wb-titlebar-inset-left: 0px;
+  --wb-titlebar-inset-right: 0px;
+  --wb-titlebar-overlay-height: 0px;
   --surface-sidebar: #f9f9f9;
   --surface-canvas: #ffffff;
   --surface-elevated: #ffffff;
@@ -327,7 +332,8 @@ body,
 }
 
 .wb-prose table {
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
   border-collapse: collapse;
   margin: 1em 0;
   font-size: 0.92em;
@@ -338,11 +344,20 @@ body,
   text-align: left;
   padding: 0.55em 0.75em;
   border-bottom: 1px solid var(--border-whisper);
+  vertical-align: top;
 }
 
 .wb-prose th {
+  white-space: nowrap;
   font-weight: 600;
   color: var(--text-secondary);
+}
+
+.wb-prose td {
+  word-break: normal;
+  overflow-wrap: break-word;
+  min-width: 5.5rem;
+  max-width: 28rem;
 }
 
 .wb-prose img {

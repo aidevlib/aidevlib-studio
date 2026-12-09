@@ -3,6 +3,7 @@ import {
   Check,
   CheckSquare,
   ChevronRight,
+  ClipboardCheck,
   ExternalLink,
   FileDiff,
   Loader2,
@@ -43,6 +44,7 @@ export interface BoardListViewProps {
   host: WorkbenchModuleHostApi
   launchingWorkItemIds: Record<string, boolean>
   teamRunsByWorkItemId: Record<string, TeamRunRecord>
+  unmetDepsByItemId?: Record<string, string[]>
   isRefreshing: boolean
   hasActiveFilters: boolean
   onClearFilters: () => void
@@ -51,6 +53,7 @@ export interface BoardListViewProps {
   onMoveStatus: (item: WorkItemRecord, nextStatus: WorkItemStatus) => Promise<void>
   onDelete: (item: WorkItemRecord) => void
   onLaunchAgent: (item: WorkItemRecord) => void
+  onLaunchPlanPreflight?: (item: WorkItemRecord) => void
   onLaunchTeam: (item: WorkItemRecord) => void
 }
 
@@ -66,6 +69,7 @@ export function BoardListView({
   host,
   launchingWorkItemIds,
   teamRunsByWorkItemId,
+  unmetDepsByItemId,
   isRefreshing,
   hasActiveFilters,
   onClearFilters,
@@ -74,6 +78,7 @@ export function BoardListView({
   onMoveStatus,
   onDelete,
   onLaunchAgent,
+  onLaunchPlanPreflight,
   onLaunchTeam
 }: BoardListViewProps): React.JSX.Element {
   const rowFeedback = useKeyedZoneFeedback()
@@ -229,6 +234,21 @@ export function BoardListView({
                       {meta.orphaned && (
                         <span className="shrink-0 rounded-md bg-amber-500/[0.08] px-1.5 py-0.5 text-[11px] text-amber-600 dark:bg-amber-500/[0.14] dark:text-amber-400">
                           文档已移除
+                        </span>
+                      )}
+                      {(unmetDepsByItemId?.[item.id]?.length ?? 0) > 0 && (
+                        <span className="shrink-0 rounded-md bg-amber-500/[0.1] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-amber-700 dark:bg-amber-500/[0.18] dark:text-amber-300">
+                          前置: {(unmetDepsByItemId?.[item.id] ?? []).join(', ')}
+                        </span>
+                      )}
+                      {(meta.smokeAcs?.length ?? 0) > 0 && (
+                        <span className="shrink-0 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                          {meta.smokeAcs?.length} AC
+                        </span>
+                      )}
+                      {meta.planPreflightAt && (
+                        <span className="shrink-0 rounded-md bg-sky-500/[0.1] px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700 dark:bg-sky-500/[0.18] dark:text-sky-300">
+                          已预检
                         </span>
                       )}
                     </div>
@@ -397,6 +417,12 @@ export function BoardListView({
                               <ExternalLink className="size-3.5 text-[var(--text-secondary)]" />
                               查看详情
                             </DropdownMenuItem>
+                            {onLaunchPlanPreflight && item.status !== 'done' && (
+                              <DropdownMenuItem onClick={() => onLaunchPlanPreflight(item)}>
+                                <ClipboardCheck className="size-3.5 text-sky-600 dark:text-sky-400" />
+                                Plan 模式预检（只读）
+                              </DropdownMenuItem>
+                            )}
                             {teamRun ? (
                               <DropdownMenuItem onClick={() => onOpenTeamRun(teamRun.id, 'board')}>
                                 <Users className="size-3.5 text-violet-600 dark:text-violet-400" />

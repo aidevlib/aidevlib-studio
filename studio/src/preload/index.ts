@@ -32,12 +32,14 @@ const workbenchApi: WorkbenchApi = {
   renameThread: (threadId, title) => ipcRenderer.invoke('threads:rename', threadId, title),
   pinThread: (threadId, pinned) => ipcRenderer.invoke('threads:pin', threadId, pinned),
   deleteThread: (threadId) => ipcRenderer.invoke('threads:delete', threadId),
+  clearThreadContext: (threadId) => ipcRenderer.invoke('threads:clearContext', threadId),
   getThreadTranscript: (threadId) => ipcRenderer.invoke('threads:getTranscript', threadId),
 
   // Chat streaming
   sendTurn: (input) => ipcRenderer.invoke('chat:sendTurn', input),
   stopTurn: (threadId) => ipcRenderer.invoke('chat:stopTurn', threadId),
   resolveApproval: (input) => ipcRenderer.invoke('chat:resolveApproval', input),
+  resolveQuestion: (input) => ipcRenderer.invoke('chat:resolveQuestion', input),
   onEngineEvent: (listener) => {
     const wrapped = (_event: Electron.IpcRendererEvent, payload: EngineStreamEvent): void => {
       listener(payload)
@@ -85,12 +87,15 @@ const workbenchApi: WorkbenchApi = {
   createPlan: (input) => ipcRenderer.invoke('plans:create', input),
   updatePlan: (planId, patch) => ipcRenderer.invoke('plans:update', planId, patch),
   deletePlan: (planId) => ipcRenderer.invoke('plans:delete', planId),
-  discoverPlanFiles: (projectId) => ipcRenderer.invoke('plans:discoverFiles', projectId),
+  discoverPlanFiles: (projectId, options) =>
+    ipcRenderer.invoke('plans:discoverFiles', projectId, options),
   previewPlanFile: (projectId, relPath) =>
     ipcRenderer.invoke('plans:previewFile', projectId, relPath),
   importPlanFile: (projectId, relPath, options) =>
     ipcRenderer.invoke('plans:importFile', projectId, relPath, options),
   syncPlanFile: (projectId, planId) => ipcRenderer.invoke('plans:syncFile', projectId, planId),
+  inspectPlanBundle: (projectId, planId) =>
+    ipcRenderer.invoke('plans:inspectBundle', projectId, planId),
   pickPlanMarkdownFile: (projectId) => ipcRenderer.invoke('plans:pickFile', projectId),
 
   // Work Items, Steps & Entity Links
@@ -212,6 +217,8 @@ const workbenchApi: WorkbenchApi = {
     ipcRenderer.invoke('team:listRuns', projectId, sourceThreadId),
   getTeamRun: (runId) => ipcRenderer.invoke('team:getRun', runId),
   startTeamPlanning: (input) => ipcRenderer.invoke('team:startPlanning', input),
+  startTriadAutopilot: (input) => ipcRenderer.invoke('team:startTriadAutopilot', input),
+  resolveTriadBlocker: (input) => ipcRenderer.invoke('team:resolveTriadBlocker', input),
   updateTeamPlanStep: (runId, stepId, patch) =>
     ipcRenderer.invoke('team:updatePlanStep', runId, stepId, patch),
   switchTeamStepModel: (input) => ipcRenderer.invoke('team:switchStepModel', input),

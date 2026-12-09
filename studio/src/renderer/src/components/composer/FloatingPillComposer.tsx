@@ -7,7 +7,9 @@ import {
   AtSign,
   ChevronDown,
   Command,
+  Eraser,
   ImagePlus,
+  Palette,
   Plus,
   SlidersHorizontal,
   Sparkles,
@@ -25,8 +27,12 @@ import type {
 import type { ProjectFileEntry } from '@shared/ipc-contract'
 import { getComposerDraftKey, useWorkbenchStore } from '@/store/workbench-store'
 import { useTeamStore } from '@/store/team-store'
+import { hasPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { ModelPickerPopover } from './ModelPickerPopover'
 import { EffortSlider } from './EffortSlider'
+import { ContextUsageBadge } from './ContextUsageBadge'
+import { computeActiveContextUsage } from './context-usage'
+import { ImageLightbox } from '@/components/chat/ImageLightbox'
 import {
   FileMentionChip,
   SlashCommandChip,
@@ -64,12 +70,25 @@ const WORKBENCH_SLASH_COMMANDS: readonly SlashCommandItem[] = [
     category: 'workbench',
     source: 'workbench'
   },
+  {
+    name: 'clear',
+    description: '清除当前对话上下文（保留历史聊天记录并插入分割线）',
+    category: 'workbench',
+    source: 'workbench'
+  },
   { name: 'new', description: '开启一条新对话', category: 'workbench', source: 'workbench' },
   { name: 'model', description: '切换供应商、模型或推理强度', category: 'workbench', source: 'workbench' },
   { name: 'files', description: '打开右侧工程文件目录与查看器', category: 'workbench', source: 'workbench' },
   { name: 'git', description: '打开右侧 Git 分支、改动与提交记录', category: 'workbench', source: 'workbench' },
   { name: 'term', description: '打开右侧内置本地终端', category: 'workbench', source: 'workbench' }
 ]
+
+const PROTOTYPE_SLASH_COMMAND: SlashCommandItem = {
+  name: 'proto',
+  description: '新建交互原型设计（PC / iOS）',
+  category: 'workbench',
+  source: 'workbench'
+}
 
 const PROJECT_ONLY_WORKBENCH_COMMANDS = new Set(['team', 'files', 'git', 'term'])
 
@@ -90,6 +109,14 @@ interface FloatingPillComposerProps {
 }
 
 const EMPTY_ATTACHMENTS: ChatAttachment[] = []
+
+function formatAttachmentBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return ''
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`
+}
 
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -113,6 +140,7 @@ export function FloatingPillComposer({
   const activeThreadId = useWorkbenchStore((s) => s.activeThreadId)
   const projects = useWorkbenchStore((s) => s.projects)
   const threads = useWorkbenchStore((s) => s.threads)
+  const activeTurns = useWorkbenchStore((s) => s.activeTurns)
   const preferencesByProject = useWorkbenchStore((s) => s.preferencesByProject)
   const modelsByProvider = useWorkbenchStore((s) => s.modelsByProvider)
   const settings = useWorkbenchStore((s) => s.settings)
@@ -123,13 +151,17 @@ export function FloatingPillComposer({
 
   const sendTurn = useWorkbenchStore((s) => s.sendTurn)
   const stopActiveTurn = useWorkbenchStore((s) => s.stopActiveTurn)
+  const clearActiveThreadContext = useWorkbenchStore((s) => s.clearActiveThreadContext)
   const updateActiveSelection = useWorkbenchStore((s) => s.updateActiveSelection)
   const createThreadInProject = useWorkbenchStore((s) => s.createThreadInProject)
+  const openCreatePrototypeDialog = useWorkbenchStore((s) => s.openCreatePrototypeDialog)
+  const addProjectByDialog = useWorkbenchStore((s) => s.addProjectByDialog)
   const renameThread = useWorkbenchStore((s) => s.renameThread)
   const setRightDrawerTab = useWorkbenchStore((s) => s.setRightDrawerTab)
   const setComposerDraftText = useWorkbenchStore((s) => s.setComposerDraftText)
   const setComposerDraftAttachments = useWorkbenchStore((s) => s.setComposerDraftAttachments)
   const clearComposerDraft = useWorkbenchStore((s) => s.clearComposerDraft)
+  const prototypeExtEnabled = hasPrototypeExtension()
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null
   const activeThread = threads.find((t) => t.id === activeThreadId) ?? null
@@ -148,6 +180,7 @@ export function FloatingPillComposer({
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
   const [plusMenuOpen, setPlusMenuOpen] = useState(false)
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
+  const [previewImage, setPreviewImage] = useState<{ src: string; name: string } | null>(null)
 
   // @ file mention state
   const [mentionQuery, setMentionQuery] = useState<string | null>(null)
@@ -194,6 +227,10 @@ export function FloatingPillComposer({
         merged.push(wb)
       }
     }
+    if (prototypeExtEnabled && !seen.has(PROTOTYPE_SLASH_COMMAND.name)) {
+      seen.add(PROTOTYPE_SLASH_COMMAND.name)
+      merged.push(PROTOTYPE_SLASH_COMMAND)
+    }
     for (const item of cliCommands) {
       if (!seen.has(item.name)) {
         seen.add(item.name)
@@ -201,7 +238,7 @@ export function FloatingPillComposer({
       }
     }
     return merged
-  }, [cliCommands, activeProject])
+  }, [cliCommands, activeProject, prototypeExtEnabled])
 
   const filteredSlash = useMemo<SlashCommandItem[]>(() => {
     if (slashQuery === null) return []
@@ -228,6 +265,8 @@ export function FloatingPillComposer({
   const knownCommandCategories = useMemo(() => {
     const map = new Map<string, SlashCommandCategory>()
     map.set('team', 'workbench')
+    map.set('clear', 'workbench')
+    map.set('proto', 'workbench')
     for (const item of cliCommands) {
       map.set(
         item.name.toLowerCase(),
@@ -522,6 +561,40 @@ export function FloatingPillComposer({
     [editor]
   )
 
+  const handleOpenNewPrototype = useCallback(() => {
+    const targetId = activeProject?.id ?? projects[0]?.id
+    if (!targetId) {
+      showToast('请先添加一个本地工程后再新建原型设计', 'info')
+      void addProjectByDialog({ createThread: false })
+      return
+    }
+    openCreatePrototypeDialog(targetId)
+  }, [activeProject?.id, addProjectByDialog, openCreatePrototypeDialog, projects])
+
+  const handleClearContext = useCallback(async () => {
+    if (isRunning) {
+      showToast('请先停止当前生成后再清除上下文', 'info')
+      return
+    }
+    if (!activeThreadId) {
+      showToast('当前对话暂无可清除的上下文', 'info')
+      return
+    }
+    try {
+      const res = await clearActiveThreadContext()
+      if (res.cleared) {
+        showToast('已清除上下文，历史聊天记录已保留', 'success')
+        onAfterSend?.()
+      } else if (res.reason === 'running') {
+        showToast('请先停止当前生成后再清除上下文', 'info')
+      } else {
+        showToast('当前对话暂无可清除的上下文', 'info')
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '清除上下文失败', 'error')
+    }
+  }, [activeThreadId, clearActiveThreadContext, isRunning, onAfterSend])
+
   const selectSlashCommand = useCallback(
     (item: SlashCommandItem) => {
       if (!editor) return
@@ -550,7 +623,11 @@ export function FloatingPillComposer({
           return
         }
         editor.chain().focus().deleteRange({ from: deleteFrom, to: from }).run()
-        if (item.name === 'new') {
+        if (item.name === 'clear') {
+          void handleClearContext()
+        } else if (item.name === 'proto') {
+          handleOpenNewPrototype()
+        } else if (item.name === 'new') {
           void createThreadInProject(activeProjectId)
         } else if (item.name === 'model') {
           setModelPickerOpen(true)
@@ -580,11 +657,19 @@ export function FloatingPillComposer({
         ])
         .run()
     },
-    [activeProjectId, createThreadInProject, editor, setRightDrawerTab]
+    [
+      activeProjectId,
+      createThreadInProject,
+      editor,
+      handleClearContext,
+      handleOpenNewPrototype,
+      setRightDrawerTab
+    ]
   )
 
   const handleFilesSelected = useCallback(async (files: FileList | File[]) => {
     const incoming = Array.from(files)
+    if (incoming.length === 0) return
     const next: ChatAttachment[] = []
     for (const file of incoming) {
       if (file.type.startsWith('image/')) {
@@ -603,6 +688,8 @@ export function FloatingPillComposer({
       const key = draftKeyRef.current
       const prev = useWorkbenchStore.getState().composerDraftsByKey[key]?.attachments ?? []
       setComposerDraftAttachments(key, [...prev, ...next])
+    } else {
+      showToast('当前仅支持图片附件；工程文件请使用 @ 引用', 'info')
     }
   }, [setComposerDraftAttachments])
 
@@ -612,6 +699,34 @@ export function FloatingPillComposer({
     const key = draftKeyRef.current
     const currentAtts = useWorkbenchStore.getState().composerDraftsByKey[key]?.attachments ?? []
     if (!text && currentAtts.length === 0) return
+
+    if (/^\/clear$/i.test(text) && currentAtts.length === 0) {
+      isHydratingDraftRef.current = true
+      try {
+        editor.commands.clearContent(false)
+      } finally {
+        isHydratingDraftRef.current = false
+      }
+      clearComposerDraft(key)
+      setMentionQuery(null)
+      setSlashQuery(null)
+      await handleClearContext()
+      return
+    }
+
+    if (/^\/proto(?:type)?$/i.test(text) && currentAtts.length === 0 && prototypeExtEnabled) {
+      isHydratingDraftRef.current = true
+      try {
+        editor.commands.clearContent(false)
+      } finally {
+        isHydratingDraftRef.current = false
+      }
+      clearComposerDraft(key)
+      setMentionQuery(null)
+      setSlashQuery(null)
+      handleOpenNewPrototype()
+      return
+    }
 
     // Intercept Workbench-native /team multi-agent collaboration command before single-CLI sendTurn
     const teamMatch = /^\/team(?:\s+([\s\S]*))?$/i.exec(text)
@@ -730,9 +845,12 @@ export function FloatingPillComposer({
     createThreadInProject,
     editor,
     effort,
+    handleClearContext,
+    handleOpenNewPrototype,
     isRunning,
     modelId,
     onAfterSend,
+    prototypeExtEnabled,
     provider,
     renameThread,
     sendTurn
@@ -772,10 +890,33 @@ export function FloatingPillComposer({
     }
   })
 
-  const activeModels = modelsByProvider[provider] ?? []
+  const activeModels = useMemo(
+    () => modelsByProvider[provider] ?? [],
+    [modelsByProvider, provider]
+  )
   const activeModelObj = activeModels.find((m) => m.id === modelId) ?? activeModels[0]
   const showEffortPill = Boolean(activeModelObj && activeModelObj.efforts.length > 0 && effort)
   const canSend = (hasText || attachments.length > 0) && !isRunning
+  const supportsCompact = useMemo(
+    () => cliCommands.some((c) => c.name.toLowerCase() === 'compact'),
+    [cliCommands]
+  )
+  const contextUsageSummary = useMemo(
+    () =>
+      computeActiveContextUsage(
+        activeThreadId ? activeTurns : [],
+        provider,
+        modelId,
+        activeModels
+      ),
+    [activeModels, activeThreadId, activeTurns, modelId, provider]
+  )
+
+  const handleCompactContext = useCallback(async () => {
+    if (isRunning || !activeThreadId) return
+    await sendTurn('/compact')
+    onAfterSend?.()
+  }, [activeThreadId, isRunning, onAfterSend, sendTurn])
 
   const insertTriggerChar = useCallback(
     (char: '@' | '/') => {
@@ -812,8 +953,9 @@ export function FloatingPillComposer({
   return (
     <div
       className={cn(
-        'relative mx-auto w-full max-w-[48rem]',
-        compact ? 'px-2.5 pb-2.5' : centered ? 'px-4' : 'px-4 pb-2.5'
+        'relative mx-auto w-full',
+        compact ? 'max-w-[48rem] px-2.5 pb-2.5' : 'max-w-[var(--wb-composer-max-w,64rem)]',
+        !compact && (centered ? 'px-4' : 'px-4 pb-2.5')
       )}
     >
       {/* Fixed-height @ file mention popup */}
@@ -895,6 +1037,10 @@ export function FloatingPillComposer({
                   >
                     {item.name === 'team' ? (
                       <Users className="size-3.5 shrink-0 text-violet-600 dark:text-violet-400" />
+                    ) : item.name === 'clear' ? (
+                      <Eraser className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
+                    ) : item.name === 'proto' ? (
+                      <Palette className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
                     ) : item.category === 'skill' ? (
                       <Sparkles className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
                     ) : item.category === 'agent' ? (
@@ -939,6 +1085,10 @@ export function FloatingPillComposer({
         onPaste={(e) => {
           const files = e.clipboardData?.files
           if (files && files.length > 0) {
+            const hasImage = Array.from(files).some((f) => f.type.startsWith('image/'))
+            if (hasImage) {
+              e.preventDefault()
+            }
             void handleFilesSelected(files)
           }
         }}
@@ -983,37 +1133,74 @@ export function FloatingPillComposer({
 
         {/* Attachment strip inside top of composer */}
         {attachments.length > 0 && (
-          <div className={cn('flex flex-wrap items-center gap-2', compact ? 'px-3 pt-2.5' : 'px-4 pt-3')}>
-            {attachments.map((att) => (
-              <div
-                key={att.id}
-                className="group relative flex items-center gap-1.5 rounded-xl bg-[var(--surface-pill)] p-1 pr-2 text-xs text-[var(--text-primary)]"
-              >
-                {att.kind === 'image' && att.base64 ? (
-                  <img
-                    src={`data:${att.mimeType};base64,${att.base64}`}
-                    alt={att.name}
-                    className="size-10 rounded-lg object-cover"
-                  />
-                ) : (
-                  <FileTypeIcon name={att.name} className="ml-1 size-3.5 shrink-0" />
-                )}
-                <span className="max-w-[140px] truncate">{att.name}</span>
-                <button
-                  type="button"
-                  aria-label="移除附件"
-                  onClick={() =>
-                    setComposerDraftAttachments(
-                      draftKey,
-                      attachments.filter((item) => item.id !== att.id)
-                    )
-                  }
-                  className="ml-0.5 inline-flex size-5 cursor-pointer items-center justify-center rounded-full text-[var(--text-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+          <div
+            className={cn(
+              'thin-scroll flex items-center gap-2 overflow-x-auto border-b border-[var(--border-whisper)]',
+              compact ? 'px-3 pt-2.5 pb-2' : 'px-3.5 pt-3 pb-2.5'
+            )}
+          >
+            {attachments.map((att) => {
+              if (att.kind === 'image' && att.base64) {
+                const dataSrc = `data:${att.mimeType};base64,${att.base64}`
+                const sizeText = formatAttachmentBytes(att.sizeBytes)
+                const tooltipText = sizeText ? `${att.name} · ${sizeText}` : att.name
+                return (
+                  <div key={att.id} className="group relative shrink-0">
+                    <Tooltip content={tooltipText}>
+                      <button
+                        type="button"
+                        aria-label={`预览图片 ${att.name}`}
+                        onClick={() => setPreviewImage({ src: dataSrc, name: att.name })}
+                        className="block size-14 cursor-zoom-in overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-pill)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                      >
+                        <img
+                          src={dataSrc}
+                          alt={att.name}
+                          className="size-full object-cover transition-opacity duration-150 group-hover:opacity-92"
+                        />
+                      </button>
+                    </Tooltip>
+                    <button
+                      type="button"
+                      aria-label="移除图片"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setComposerDraftAttachments(
+                          draftKey,
+                          attachments.filter((item) => item.id !== att.id)
+                        )
+                      }}
+                      className="absolute top-1 right-1 inline-flex size-[18px] cursor-pointer items-center justify-center rounded-full bg-black/60 text-white opacity-0 backdrop-blur-xs transition-opacity duration-120 group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-black/80 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                    >
+                      <X className="size-2.5 stroke-[2.4]" />
+                    </button>
+                  </div>
+                )
+              }
+
+              return (
+                <div
+                  key={att.id}
+                  className="group relative flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--surface-pill)] py-1 pr-1.5 pl-2 text-xs text-[var(--text-primary)]"
                 >
-                  <X className="size-3" />
-                </button>
-              </div>
-            ))}
+                  <FileTypeIcon name={att.name} className="size-3.5 shrink-0" />
+                  <span className="max-w-[140px] truncate">{att.name}</span>
+                  <button
+                    type="button"
+                    aria-label="移除附件"
+                    onClick={() =>
+                      setComposerDraftAttachments(
+                        draftKey,
+                        attachments.filter((item) => item.id !== att.id)
+                      )
+                    }
+                    className="inline-flex size-4 cursor-pointer items-center justify-center rounded-full text-[var(--text-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <X className="size-3" />
+                  </button>
+                </div>
+              )
+            })}
           </div>
         )}
 
@@ -1088,6 +1275,13 @@ export function FloatingPillComposer({
                     <span className="font-mono text-[11px] text-[var(--text-tertiary)]">@</span>
                   </DropdownMenuItem>
                 )}
+                {prototypeExtEnabled && (
+                  <DropdownMenuItem onClick={handleOpenNewPrototype}>
+                    <Palette className="size-4 text-[var(--text-secondary)]" />
+                    <span className="flex-1">新建原型设计</span>
+                    <span className="font-mono text-[11px] text-[var(--text-tertiary)]">/proto</span>
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
                   onClick={() => {
@@ -1145,6 +1339,17 @@ export function FloatingPillComposer({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {settings.showContextUsage && (
+              <ContextUsageBadge
+                summary={contextUsageSummary}
+                compact={compact}
+                isRunning={isRunning}
+                supportsCompact={supportsCompact}
+                onClearContext={handleClearContext}
+                onCompactContext={handleCompactContext}
+              />
+            )}
+
             {isRunning ? (
               <Tooltip content="停止生成（Esc）">
                 <button
@@ -1184,6 +1389,16 @@ export function FloatingPillComposer({
           {captionHint}
         </p>
       )}
+
+      <ImageLightbox
+        open={previewImage !== null}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) setPreviewImage(null)
+        }}
+        src={previewImage?.src ?? null}
+        alt={previewImage?.name}
+        title={previewImage?.name}
+      />
     </div>
   )
 }

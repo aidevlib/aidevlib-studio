@@ -9,6 +9,7 @@ import type {
   BotRecord,
   BotStatus,
   ChangedFileStat,
+  ClearThreadContextResult,
   CreateBotInput,
   CreateEntityLinkInput,
   CreateMilestoneInput,
@@ -35,6 +36,7 @@ import type {
   ProviderProbeInfo,
   ReorderWorkItemEntry,
   ResolveApprovalInput,
+  ResolveQuestionInput,
   SendTurnInput,
   SlashCommandItem,
   SpecPackageFilter,
@@ -44,6 +46,7 @@ import type {
   ThreadKind,
   ThreadRecord,
   ThreadTranscript,
+  TurnExecutionMode,
   UpdateBotPatch,
   UpdateMilestonePatch,
   UpdatePlanPatch,
@@ -73,6 +76,7 @@ export type {
   AppUpdateProgress,
   AppUpdateState,
   AppUpdateStatus,
+  ClearThreadContextResult,
   ReleaseNoteEntry
 }
 
@@ -185,13 +189,58 @@ export type TerminalStreamEvent =
 
 // ---- Phase 2: Plans, Work Items, Sync & Execution ----
 
-export type PlanImportFormat = 'antigravity' | 'claude' | 'checklist' | 'generic'
+export type PlanImportFormat = 'triad' | 'antigravity' | 'claude' | 'checklist' | 'generic'
+export type PlanTier = 'plan' | 'triad'
+export type PlanBlockerTier = 'tier_a' | 'tier_b' | 'tier_c'
+
+export interface PlanBundlePaths {
+  specPath?: string
+  implPath?: string
+  acceptPath?: string
+  freezePath?: string
+  handoffStatus?: string
+  implStatus?: string
+  frozenAt?: string
+}
+
+export interface ParsedAcceptanceCase {
+  code: string
+  title: string
+  category?: string
+  priority: WorkItemPriority
+  basis?: string
+  precondition?: string
+  stepsMd: string
+  expectedMd: string
+  evidenceMd?: string
+  status: 'pending' | 'passed' | 'failed' | 'limited'
+  sourceLine: number
+}
+
+export interface ParsedSelfCheckItem {
+  code: string
+  requirement: string
+  evidence: string
+  isDone: boolean
+  sourceLine: number
+}
+
+export interface ParsedBlockerItem {
+  category: 'guess' | 'conflict' | 'mismatch' | 'general'
+  title: string
+  detail: string
+  tier: PlanBlockerTier
+  sourceLine: number
+}
 
 export interface CandidatePlanFile {
   relPath: string
   title: string
   mtimeMs: number
   size: number
+  tier?: PlanTier
+  isArchived?: boolean
+  bundle?: PlanBundlePaths
 }
 
 export interface ParsedPlanStep {
@@ -213,6 +262,13 @@ export interface ParsedPlanTask {
   moduleTag: string
   sourceLine: number
   steps: ParsedPlanStep[]
+  dependsOn?: string[]
+  modifyFiles?: string[]
+  createFiles?: string[]
+  refFiles?: string[]
+  outOfScope?: string
+  smokeAcs?: string[]
+  basis?: string
 }
 
 export interface ParsedPlanDocument {
@@ -224,6 +280,18 @@ export interface ParsedPlanDocument {
   suggestedCode: string
   sourcePath?: string
   tasks: ParsedPlanTask[]
+  tier?: PlanTier
+  bundle?: PlanBundlePaths
+  dependencyOrder?: string[]
+  selfChecks?: ParsedSelfCheckItem[]
+  blockers?: ParsedBlockerItem[]
+  acceptanceCases?: ParsedAcceptanceCase[]
+  specMarkdown?: string
+}
+
+export interface PlanBundleInspection extends ParsedPlanDocument {
+  planId: string
+  canonicalSourcePath: string
 }
 
 export interface PlanSyncResult {
@@ -239,11 +307,12 @@ export interface PlanSyncResult {
   orphanedTaskIds: string[]
 }
 
-export type WorkExecutionMode = 'implement' | 'fix_bug' | 'decompose_plan'
+export type WorkExecutionMode = 'implement' | 'fix_bug' | 'decompose_plan' | 'plan_preflight'
 
 export interface LaunchWorkItemExecutionInput {
   workItemId: string
   mode?: WorkExecutionMode
+  executionMode?: TurnExecutionMode
   provider?: ProviderId
   modelId?: string | null
   effort?: EffortLevel | null
@@ -564,8 +633,59 @@ export interface TeamPendingApproval {
   title: string
   command?: string
   detail: string
+  kind?: 'tool_approval' | 'tier_b_patch'
+  blockerId?: string
+  affectedFiles?: string[]
   options: Array<{ id: string; label: string; kind?: string }>
   createdAt: number
+}
+
+export interface TriadAutopilotPolicy {
+  autoHealTierA: boolean
+  requireTierBApproval: boolean
+  runPreflight: boolean
+  maxAutoHealPerStep: number
+  maxReviewRounds: number
+  enforceFileScopeGuard: boolean
+  tokenBudgetSoftLimit?: number | null
+}
+
+export interface StartTriadAutopilotInput {
+  projectId: string
+  planId: string
+  executionMode?: TeamExecutionMode
+  policy?: Partial<TriadAutopilotPolicy>
+  preferredProvider?: ProviderId
+  preferredModelId?: string | null
+  preferredEffort?: EffortLevel | null
+}
+
+export interface TriadBlockerEscalation {
+  id: string
+  stepId: string
+  stepTitle: string
+  tier: PlanBlockerTier
+  category: ParsedBlockerItem['category']
+  title: string
+  detail: string
+  proposalMd?: string
+  affectedFiles?: string[]
+  suggestedOptions?: Array<{ id: string; label: string; description?: string }>
+  createdAt: number
+}
+
+export interface ResolveTriadBlockerInput {
+  runId: string
+  blockerId: string
+  action: 'approve_patch' | 'apply_decision' | 'skip_step' | 'manual_takeover'
+  decisionText?: string
+  selectedOptionId?: string
+}
+
+export interface TriadAcceptanceOutcome {
+  code: string
+  status: 'passed' | 'failed' | 'limited'
+  evidence: string
 }
 
 export interface TeamPlanStep {
@@ -592,7 +712,15 @@ export interface TeamPlanStep {
   status: TeamStepStatus
   roundCount?: number
   threadId: string | null
+  workItemId?: string | null
   workItemStepId: string | null
+  stepKind?: 'preflight' | 'implement' | 'verify'
+  executionMode?: TurnExecutionMode
+  outOfScope?: string
+  smokeAcs?: string[]
+  autoHealCount?: number
+  lastBlockerHash?: string | null
+  scopeViolationFiles?: string[]
   summary: string
   error: string | null
   startedAt: number | null
@@ -623,6 +751,8 @@ export interface TeamBoardMessage {
     | 'gate'
     | 'approval'
     | 'manual'
+    | 'blocked'
+    | 'heal'
     | 'error'
     | 'delivery'
   content: string
@@ -653,6 +783,10 @@ export interface TeamRunRecord {
   reviewRoundCount?: number
   peerAskCount?: number
   dynamicRoster?: boolean
+  triadBundle?: PlanBundlePaths | null
+  autopilotPolicy?: TriadAutopilotPolicy
+  activeBlocker?: TriadBlockerEscalation | null
+  acceptanceOutcomes?: TriadAcceptanceOutcome[]
   userPrompt: string
   title: string
   summary: string
@@ -798,12 +932,14 @@ export interface WorkbenchApi {
   renameThread(threadId: string, title: string): Promise<ThreadRecord | null>
   pinThread(threadId: string, pinned: boolean): Promise<ThreadRecord | null>
   deleteThread(threadId: string): Promise<void>
+  clearThreadContext(threadId: string): Promise<ClearThreadContextResult>
   getThreadTranscript(threadId: string): Promise<ThreadTranscript | null>
 
   // Chat streaming
   sendTurn(input: SendTurnInput): Promise<{ userTurnId: string; assistantTurnId: string }>
   stopTurn(threadId: string): Promise<void>
   resolveApproval(input: ResolveApprovalInput): Promise<boolean>
+  resolveQuestion(input: ResolveQuestionInput): Promise<boolean>
   onEngineEvent(listener: (event: EngineStreamEvent) => void): () => void
 
   // Providers & models
@@ -843,14 +979,18 @@ export interface WorkbenchApi {
   createPlan(input: CreatePlanInput): Promise<PlanRecord>
   updatePlan(planId: string, patch: UpdatePlanPatch): Promise<PlanRecord | null>
   deletePlan(planId: string): Promise<void>
-  discoverPlanFiles(projectId: string): Promise<CandidatePlanFile[]>
+  discoverPlanFiles(
+    projectId: string,
+    options?: { includeArchived?: boolean }
+  ): Promise<CandidatePlanFile[]>
   previewPlanFile(projectId: string, relPath: string): Promise<ParsedPlanDocument>
   importPlanFile(
     projectId: string,
     relPath: string,
-    options?: { title?: string; activate?: boolean }
+    options?: { title?: string; activate?: boolean; syncSpecPackage?: boolean }
   ): Promise<PlanSyncResult>
   syncPlanFile(projectId: string, planId: string): Promise<PlanSyncResult>
+  inspectPlanBundle(projectId: string, planId: string): Promise<PlanBundleInspection | null>
   pickPlanMarkdownFile(projectId: string): Promise<string | null>
 
   // Work Items, Steps & Entity Links
@@ -966,6 +1106,8 @@ export interface WorkbenchApi {
   listTeamRuns(projectId?: string | null, sourceThreadId?: string | null): Promise<TeamRunRecord[]>
   getTeamRun(runId: string): Promise<TeamRunRecord | null>
   startTeamPlanning(input: StartTeamPlanningInput): Promise<TeamRunRecord>
+  startTriadAutopilot(input: StartTriadAutopilotInput): Promise<TeamRunRecord>
+  resolveTriadBlocker(input: ResolveTriadBlockerInput): Promise<TeamRunRecord | null>
   updateTeamPlanStep(
     runId: string,
     stepId: string,

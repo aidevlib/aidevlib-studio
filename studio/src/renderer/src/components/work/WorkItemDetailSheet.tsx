@@ -6,6 +6,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ClipboardCheck,
   FileDiff,
   FileText,
   GitCommitHorizontal,
@@ -29,6 +30,7 @@ import type {
 import { useWorkStore } from '@/store/work-store'
 import { useTeamStore } from '@/store/team-store'
 import { useWorkbenchStore } from '@/store/workbench-store'
+import { getUnmetDependencies } from '@/modules/board/board-utils'
 import { TEAM_RUN_STATUS_META } from '@/modules/team/team-constants'
 import {
   Sheet,
@@ -95,6 +97,7 @@ function WorkItemDetailContent({
   onClose
 }: WorkItemDetailContentProps): React.JSX.Element {
   const updateWorkItem = useWorkStore((s) => s.updateWorkItem)
+  const workItems = useWorkStore((s) => s.workItems)
   const deleteWorkItem = useWorkStore((s) => s.deleteWorkItem)
   const createStep = useWorkStore((s) => s.createStep)
   const toggleStep = useWorkStore((s) => s.toggleStep)
@@ -121,6 +124,23 @@ function WorkItemDetailContent({
   }, [item.id, teamRunsById])
 
   const parsedMeta = useMemo(() => parseWorkItemMeta(item.metaJson), [item.metaJson])
+  const planScopedItems = useMemo(
+    () => (item.planId ? workItems.filter((w) => w.planId === item.planId) : workItems),
+    [workItems, item.planId]
+  )
+  const unmetDeps = useMemo(
+    () => getUnmetDependencies(parsedMeta.dependsOn, planScopedItems),
+    [parsedMeta.dependsOn, planScopedItems]
+  )
+  const hasTriadMeta =
+    (parsedMeta.dependsOn?.length ?? 0) > 0 ||
+    (parsedMeta.smokeAcs?.length ?? 0) > 0 ||
+    (parsedMeta.modifyFiles?.length ?? 0) > 0 ||
+    (parsedMeta.createFiles?.length ?? 0) > 0 ||
+    (parsedMeta.refFiles?.length ?? 0) > 0 ||
+    Boolean(parsedMeta.outOfScope) ||
+    Boolean(parsedMeta.basis) ||
+    Boolean(parsedMeta.planPreflightAt)
   const changedFiles = useMemo(
     () => parseChangedFiles(item.changedFilesJson),
     [item.changedFilesJson]
@@ -319,6 +339,23 @@ function WorkItemDetailContent({
       }
     } catch (err) {
       feedback.triggerError(err instanceof Error ? err.message : '启动 Agent 执行失败')
+    }
+  }
+
+  const handleLaunchPlanPreflight = async (): Promise<void> => {
+    try {
+      const result = await requestLaunchExecution({
+        workItemId: item.id,
+        mode: 'plan_preflight',
+        executionMode: 'plan',
+        reuseExistingThread: Boolean(item.activeThreadId)
+      })
+      if (result) {
+        showToast(`已发起 ${item.code} 只读 Plan 预检`, 'success')
+        onClose()
+      }
+    } catch (err) {
+      feedback.triggerError(err instanceof Error ? err.message : '启动 Plan 预检失败')
     }
   }
 
@@ -694,6 +731,127 @@ function WorkItemDetailContent({
             className="thin-scroll min-h-[72px] w-full resize-y rounded-lg bg-[var(--surface-pill)]/55 px-3 py-2 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:bg-[var(--surface-pill)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
           />
         </SheetSection>
+
+        {/* Section 2.5 (Triad / Structured Plan Meta): Dependencies, Target Files, OutOfScope, ACs */}
+        {hasTriadMeta && (
+          <SheetSection heading="结构化约束与范围">
+            <div className="space-y-2.5 text-xs">
+              {parsedMeta.planPreflightAt && (
+                <div className="flex items-center gap-2 text-[11.5px] text-sky-700 dark:text-sky-300">
+                  <ClipboardCheck className="size-3.5 shrink-0" />
+                  <span>
+                    已完成只读 Plan 预检（
+                    {new Date(parsedMeta.planPreflightAt).toLocaleString('zh-CN', {
+                      month: 'numeric',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit'
+                    })}
+                    ）
+                  </span>
+                </div>
+              )}
+
+              {(parsedMeta.dependsOn?.length ?? 0) > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] text-[var(--text-tertiary)]">前置依赖</div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {parsedMeta.dependsOn?.map((dep) => {
+                      const isUnmet = unmetDeps.includes(dep)
+                      return (
+                        <span
+                          key={dep}
+                          className={cn(
+                            'rounded-md px-1.5 py-0.5 font-mono text-[11px]',
+                            isUnmet
+                              ? 'bg-amber-500/[0.12] font-medium text-amber-700 dark:bg-amber-500/[0.2] dark:text-amber-300'
+                              : 'bg-emerald-500/[0.1] text-emerald-700 dark:bg-emerald-500/[0.16] dark:text-emerald-300'
+                          )}
+                        >
+                          {dep}
+                          {isUnmet ? ' (未完成)' : ' ✓'}
+                        </span>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {(parsedMeta.smokeAcs?.length ?? 0) > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] text-[var(--text-tertiary)]">关联冒烟 AC</div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {parsedMeta.smokeAcs?.map((ac) => (
+                      <span
+                        key={ac}
+                        className="rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]"
+                      >
+                        {ac}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(parsedMeta.modifyFiles?.length ?? 0) > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] text-[var(--text-tertiary)]">计划修改文件</div>
+                  <div className="space-y-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                    {parsedMeta.modifyFiles?.map((f) => (
+                      <div key={f} className="truncate">
+                        {f}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(parsedMeta.createFiles?.length ?? 0) > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] text-[var(--text-tertiary)]">计划新建文件</div>
+                  <div className="space-y-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                    {parsedMeta.createFiles?.map((f) => (
+                      <div key={f} className="truncate">
+                        {f}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(parsedMeta.refFiles?.length ?? 0) > 0 && (
+                <div className="space-y-1">
+                  <div className="text-[11px] text-[var(--text-tertiary)]">只读参考文件</div>
+                  <div className="space-y-0.5 font-mono text-[11px] text-[var(--text-tertiary)]">
+                    {parsedMeta.refFiles?.map((f) => (
+                      <div key={f} className="truncate">
+                        {f}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {parsedMeta.basis && (
+                <div className="space-y-0.5">
+                  <div className="text-[11px] text-[var(--text-tertiary)]">实现依据</div>
+                  <div className="leading-relaxed text-[var(--text-secondary)]">
+                    {parsedMeta.basis}
+                  </div>
+                </div>
+              )}
+
+              {parsedMeta.outOfScope && (
+                <div className="space-y-0.5">
+                  <div className="text-[11px] text-[var(--text-tertiary)]">边界 / 不修改</div>
+                  <div className="leading-relaxed text-[var(--text-secondary)]">
+                    {parsedMeta.outOfScope}
+                  </div>
+                </div>
+              )}
+            </div>
+          </SheetSection>
+        )}
 
         {/* Section 3 (Bug only): Severity, Repro Steps, Error Log, Root Cause */}
         {item.kind === 'bug' && (
@@ -1117,21 +1275,32 @@ function WorkItemDetailContent({
 
         <div className="flex items-center gap-2">
           {canLaunch && (
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={isLaunching}
-              onClick={() => void handleLaunchAgent()}
-            >
-              {isLaunching ? (
-                <Loader2 className="size-3.5 animate-spin" />
-              ) : item.kind === 'bug' ? (
-                <Wrench className="size-3.5" />
-              ) : (
-                <Sparkles className="size-3.5" />
-              )}
-              {item.kind === 'bug' ? 'Agent 定位修复' : '交给 Agent 实施'}
-            </Button>
+            <>
+              <Button
+                variant="soft"
+                size="sm"
+                disabled={isLaunching}
+                onClick={() => void handleLaunchPlanPreflight()}
+              >
+                <ClipboardCheck className="size-3.5" />
+                Plan 预检
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={isLaunching}
+                onClick={() => void handleLaunchAgent()}
+              >
+                {isLaunching ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : item.kind === 'bug' ? (
+                  <Wrench className="size-3.5" />
+                ) : (
+                  <Sparkles className="size-3.5" />
+                )}
+                {item.kind === 'bug' ? 'Agent 定位修复' : '交给 Agent 实施'}
+              </Button>
+            </>
           )}
 
           {item.status === 'in_progress' && (

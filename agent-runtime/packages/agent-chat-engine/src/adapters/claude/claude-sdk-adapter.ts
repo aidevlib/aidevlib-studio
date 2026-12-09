@@ -7,7 +7,12 @@ import type {
   EffortLevel,
   ModelOption,
   ProviderProbeInfo,
+  QuestionAnswer,
+  QuestionField,
+  QuestionOption,
+  QuestionRequestMeta,
   ToolCallMeta,
+  TurnExecutionMode,
   TurnUsage
 } from '../../types.js'
 import {
@@ -16,6 +21,21 @@ import {
   type AdapterRunTurnRequest,
   type StructuredAgentAdapter
 } from '../adapter-contract.js'
+
+const CLAUDE_MUTATING_TOOLS: ReadonlySet<string> = new Set([
+  'Edit',
+  'Write',
+  'MultiEdit',
+  'NotebookEdit'
+])
+
+export function resolveClaudePermissionMode(executionMode?: TurnExecutionMode): 'plan' | 'default' {
+  return executionMode === 'plan' ? 'plan' : 'default'
+}
+
+export function isClaudeMutatingTool(toolName: string): boolean {
+  return CLAUDE_MUTATING_TOOLS.has(toolName.trim())
+}
 
 const STANDARD_CLAUDE_EFFORTS = [
   { value: 'low' as const, label: 'Low' },
@@ -73,28 +93,32 @@ function readLocalClaudeModels(): ModelOption[] {
       label: defaultSettingModel ? `Default (${prettyClaudeModelName(defaultSettingModel)})` : `Default (${sonnetLabel})`,
       provider: 'claude',
       efforts: STANDARD_CLAUDE_EFFORTS,
-      defaultEffort: 'high'
+      defaultEffort: 'high',
+      contextWindow: 200_000
     },
     {
       id: 'sonnet',
       label: sonnetLabel,
       provider: 'claude',
       efforts: STANDARD_CLAUDE_EFFORTS,
-      defaultEffort: 'high'
+      defaultEffort: 'high',
+      contextWindow: 200_000
     },
     {
       id: 'opus',
       label: opusLabel,
       provider: 'claude',
       efforts: STANDARD_CLAUDE_EFFORTS,
-      defaultEffort: 'high'
+      defaultEffort: 'high',
+      contextWindow: 200_000
     },
     {
       id: 'haiku',
       label: haikuLabel,
       provider: 'claude',
       efforts: STANDARD_CLAUDE_EFFORTS.slice(0, 3),
-      defaultEffort: 'medium'
+      defaultEffort: 'medium',
+      contextWindow: 200_000
     }
   ]
 
@@ -107,7 +131,8 @@ function readLocalClaudeModels(): ModelOption[] {
       label: fableName,
       provider: 'claude',
       efforts: STANDARD_CLAUDE_EFFORTS,
-      defaultEffort: 'high'
+      defaultEffort: 'high',
+      contextWindow: 200_000
     })
   }
 
@@ -116,6 +141,84 @@ function readLocalClaudeModels(): ModelOption[] {
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null
+}
+
+export function parseClaudeAssistantUsage(
+  usageRec: Record<string, unknown>,
+  prev: TurnUsage | null
+): TurnUsage {
+  const inputTokens = typeof usageRec.input_tokens === 'number' ? usageRec.input_tokens : undefined
+  const outputTokens = typeof usageRec.output_tokens === 'number' ? usageRec.output_tokens : undefined
+  const cachedInputTokens =
+    typeof usageRec.cache_read_input_tokens === 'number'
+      ? usageRec.cache_read_input_tokens
+      : undefined
+  const cacheCreationInputTokens =
+    typeof usageRec.cache_creation_input_tokens === 'number'
+      ? usageRec.cache_creation_input_tokens
+      : undefined
+  const stepContext =
+    (inputTokens ?? 0) + (cachedInputTokens ?? 0) + (cacheCreationInputTokens ?? 0)
+
+  return {
+    ...(prev ?? {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
+    ...(stepContext > 0 ? { contextTokens: stepContext } : {})
+  }
+}
+
+export function parseClaudeResultUsage(
+  msg: Record<string, unknown>,
+  prev: TurnUsage | null
+): TurnUsage | null {
+  const usageRec = asRecord(msg.usage)
+  const modelUsageRec = asRecord(msg.modelUsage)
+
+  let contextWindow = prev?.contextWindow
+  if (modelUsageRec) {
+    for (const val of Object.values(modelUsageRec)) {
+      const entry = asRecord(val)
+      if (typeof entry?.contextWindow === 'number' && entry.contextWindow > 0) {
+        contextWindow = entry.contextWindow
+        break
+      }
+    }
+  }
+
+  if (!usageRec && contextWindow === undefined) {
+    return prev
+  }
+
+  const inputTokens =
+    typeof usageRec?.input_tokens === 'number' ? usageRec.input_tokens : prev?.inputTokens
+  const outputTokens =
+    typeof usageRec?.output_tokens === 'number' ? usageRec.output_tokens : prev?.outputTokens
+  const cachedInputTokens =
+    typeof usageRec?.cache_read_input_tokens === 'number'
+      ? usageRec.cache_read_input_tokens
+      : prev?.cachedInputTokens
+  const cacheCreationInputTokens =
+    typeof usageRec?.cache_creation_input_tokens === 'number'
+      ? usageRec.cache_creation_input_tokens
+      : prev?.cacheCreationInputTokens
+
+  // Prefer the latest single-step assistant context occupancy; fall back to result totals if unavailable.
+  const fallbackContext =
+    (inputTokens ?? 0) + (cachedInputTokens ?? 0) + (cacheCreationInputTokens ?? 0)
+  const contextTokens = prev?.contextTokens ?? (fallbackContext > 0 ? fallbackContext : undefined)
+
+  return {
+    ...(prev ?? {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
+    ...(contextTokens !== undefined ? { contextTokens } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {})
+  }
 }
 
 function classifyClaudeToolKind(name: string): ToolCallMeta['kind'] {
@@ -151,6 +254,49 @@ function summarizeClaudeToolInput(
     title: toolName,
     inputSummary: JSON.stringify(input).slice(0, 200)
   }
+}
+
+function parseClaudeQuestionTool(
+  toolInput: Record<string, unknown>
+): { fields: QuestionField[]; keys: string[] } | null {
+  const rawQuestions = Array.isArray(toolInput.questions) ? toolInput.questions : []
+  if (rawQuestions.length === 0) return null
+  const fields: QuestionField[] = []
+  const keys: string[] = []
+  for (let i = 0; i < rawQuestions.length; i++) {
+    const q = asRecord(rawQuestions[i])
+    if (!q) continue
+    const prompt = typeof q.question === 'string' && q.question.trim() ? q.question.trim() : ''
+    const header = typeof q.header === 'string' && q.header.trim() ? q.header.trim() : undefined
+    const rawOpts = Array.isArray(q.options) ? q.options : []
+    const options: QuestionOption[] = []
+    for (let j = 0; j < rawOpts.length; j++) {
+      const o = asRecord(rawOpts[j])
+      const label = typeof o?.label === 'string' ? o.label.trim() : ''
+      if (!label) continue
+      const description =
+        typeof o?.description === 'string' && o.description.trim()
+          ? o.description.trim()
+          : undefined
+      options.push({
+        id: `o${j + 1}`,
+        label,
+        ...(description ? { description } : {})
+      })
+    }
+    const key = prompt || header || `question-${i + 1}`
+    keys.push(key)
+    fields.push({
+      id: `q${i + 1}`,
+      ...(header ? { header } : {}),
+      prompt: prompt || header || key,
+      multiSelect: q.multiSelect === true,
+      options,
+      allowOther: true,
+      required: false
+    })
+  }
+  return fields.length > 0 ? { fields, keys } : null
 }
 
 export class ClaudeSdkAdapter implements StructuredAgentAdapter {
@@ -239,11 +385,64 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
       pathToClaudeCodeExecutable: probe.executablePath,
       includePartialMessages: true,
       abortController,
-      permissionMode: 'default',
+      permissionMode: resolveClaudePermissionMode(request.executionMode),
       canUseTool: async (
         toolName: string,
         toolInput: Record<string, unknown>
       ): Promise<Record<string, unknown>> => {
+        if (toolName === 'AskUserQuestion') {
+          const parsedQuestions = parseClaudeQuestionTool(toolInput)
+          if (parsedQuestions) {
+            const meta: QuestionRequestMeta = {
+              requestId: randomUUID(),
+              questions: parsedQuestions.fields
+            }
+            const answers = await new Promise<QuestionAnswer[] | null>((resolve) => {
+              request.callbacks.onQuestionRequest(meta, resolve)
+            })
+            if (answers === null) {
+              return {
+                behavior: 'deny',
+                message: 'The user dismissed these questions without answering. End your turn and wait for them.'
+              }
+            }
+            const answersMap: Record<string, string | string[]> = {}
+            for (let i = 0; i < parsedQuestions.fields.length; i++) {
+              const field = parsedQuestions.fields[i]!
+              const key = parsedQuestions.keys[i]!
+              const answer = answers.find((entry) => entry.questionId === field.id)
+              if (!answer) continue
+              const selectedLabels = answer.optionIds
+                .map((optId) => field.options.find((opt) => opt.id === optId)?.label)
+                .filter((lbl): lbl is string => Boolean(lbl))
+              const other = answer.otherText?.trim()
+              if (selectedLabels.length === 0 && !other) continue
+              if (field.multiSelect) {
+                answersMap[key] = [...selectedLabels, ...(other ? [other] : [])]
+              } else {
+                const value = other || selectedLabels[0]
+                if (value) answersMap[key] = value
+              }
+            }
+            if (Object.keys(answersMap).length === 0) {
+              return {
+                behavior: 'deny',
+                message: 'The user dismissed these questions without answering. End your turn and wait for them.'
+              }
+            }
+            return {
+              behavior: 'allow',
+              updatedInput: { ...toolInput, answers: answersMap }
+            }
+          }
+        }
+        if (request.executionMode === 'plan' && isClaudeMutatingTool(toolName)) {
+          return {
+            behavior: 'deny',
+            message:
+              'Plan mode is strictly read-only. Do not modify files; summarize your plan or blockers instead.'
+          }
+        }
         if (allowedForThread.has(toolName)) {
           return { behavior: 'allow', updatedInput: toolInput }
         }
@@ -322,6 +521,11 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
 
         if (msgType === 'assistant') {
           const inner = asRecord(msg.message)
+          const msgUsage = asRecord(inner?.usage)
+          if (msgUsage) {
+            usage = parseClaudeAssistantUsage(msgUsage, usage)
+            request.callbacks.onUsage?.(usage)
+          }
           const content = Array.isArray(inner?.content) ? inner.content : []
           for (const block of content) {
             const b = asRecord(block)
@@ -389,16 +593,9 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
         }
 
         if (msgType === 'result') {
-          const usageRec = asRecord(msg.usage)
-          if (usageRec) {
-            usage = {
-              inputTokens: typeof usageRec.input_tokens === 'number' ? usageRec.input_tokens : undefined,
-              outputTokens: typeof usageRec.output_tokens === 'number' ? usageRec.output_tokens : undefined,
-              cachedInputTokens:
-                typeof usageRec.cache_read_input_tokens === 'number'
-                  ? usageRec.cache_read_input_tokens
-                  : undefined
-            }
+          const parsedResultUsage = parseClaudeResultUsage(msg, usage)
+          if (parsedResultUsage) {
+            usage = parsedResultUsage
             request.callbacks.onUsage?.(usage)
           }
           if (msg.is_error === true && typeof msg.result === 'string' && msg.result.trim()) {

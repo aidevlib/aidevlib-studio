@@ -5,7 +5,49 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 
 export type PlanTaskStatus = 'planning' | 'todo' | 'in_progress' | 'in_review' | 'done' | 'blocked'
 export type PlanTaskPriority = 'p0' | 'p1' | 'p2' | 'p3'
-export type PlanImportFormat = 'antigravity' | 'claude' | 'checklist' | 'generic'
+export type PlanImportFormat = 'triad' | 'antigravity' | 'claude' | 'checklist' | 'generic'
+export type PlanTier = 'plan' | 'triad'
+export type PlanBlockerTier = 'tier_a' | 'tier_b' | 'tier_c'
+
+export interface PlanBundlePaths {
+  specPath?: string
+  implPath?: string
+  acceptPath?: string
+  freezePath?: string
+  handoffStatus?: string
+  implStatus?: string
+  frozenAt?: string
+}
+
+export interface ParsedAcceptanceCase {
+  code: string
+  title: string
+  category?: string
+  priority: PlanTaskPriority
+  basis?: string
+  precondition?: string
+  stepsMd: string
+  expectedMd: string
+  evidenceMd?: string
+  status: 'pending' | 'passed' | 'failed' | 'limited'
+  sourceLine: number
+}
+
+export interface ParsedSelfCheckItem {
+  code: string
+  requirement: string
+  evidence: string
+  isDone: boolean
+  sourceLine: number
+}
+
+export interface ParsedBlockerItem {
+  category: 'guess' | 'conflict' | 'mismatch' | 'general'
+  title: string
+  detail: string
+  tier: PlanBlockerTier
+  sourceLine: number
+}
 
 export interface ParsedPlanStep {
   code?: string
@@ -28,6 +70,13 @@ export interface ParsedPlanTask {
   /** 1-based line number in the original full Markdown file (including frontmatter). */
   sourceLine: number
   steps: ParsedPlanStep[]
+  dependsOn?: string[]
+  modifyFiles?: string[]
+  createFiles?: string[]
+  refFiles?: string[]
+  outOfScope?: string
+  smokeAcs?: string[]
+  basis?: string
 }
 
 export interface ParsedPlanDocument {
@@ -40,6 +89,13 @@ export interface ParsedPlanDocument {
   suggestedCode: string
   sourcePath?: string
   tasks: ParsedPlanTask[]
+  tier?: PlanTier
+  bundle?: PlanBundlePaths
+  dependencyOrder?: string[]
+  selfChecks?: ParsedSelfCheckItem[]
+  blockers?: ParsedBlockerItem[]
+  acceptanceCases?: ParsedAcceptanceCase[]
+  specMarkdown?: string
 }
 
 export interface MarkdownCheckboxItem {
@@ -63,6 +119,9 @@ export interface CandidatePlanFile {
   title: string
   mtimeMs: number
   size: number
+  tier?: PlanTier
+  isArchived?: boolean
+  bundle?: PlanBundlePaths
 }
 
 interface NumberedLine {
@@ -363,7 +422,7 @@ export function normalizeTitleForMatch(text: string): string {
 export function suggestPlanCode(title: string): string {
   const trimmed = title.trim()
   const leading = trimmed.match(
-    /^(?:[【[]\s*)?([A-Za-z]\d+(?:\.\d+)?|[A-Za-z]{1,4}-\d+(?:\.\d+)?)(?:\s*[】\]])?(?=\s|$|[:：—\-·._(（]|[\u4e00-\u9fa5])/
+    /^(?:[【[]\s*)?([A-Za-z]\d+[A-Za-z]?(?:\.\d+)?|[A-Za-z]{1,4}-\d+[A-Za-z]?(?:\.\d+)?)(?:\s*[】\]])?(?=\s|$|[:：—\-·._(（]|[\u4e00-\u9fa5])/
   )
   if (leading) {
     return leading[1].toUpperCase()
@@ -818,6 +877,97 @@ function normalizeMarkdownBlock(lines: readonly string[], maxLen = 2000): string
   return joined.length > maxLen ? `${joined.slice(0, maxLen - 1)}…` : joined
 }
 
+function extractPathAliases(body: string): Map<string, string> {
+  const aliases = new Map<string, string>()
+  const lines = body.split(/\r?\n/)
+  const fenceMask = computeFencedLineMask(lines)
+  for (let i = 0; i < lines.length; i++) {
+    if (fenceMask[i]) continue
+    const line = (lines[i] ?? '').replace(/^>\s*/, '').trim()
+    const m = line.match(/^[-*+]\s+`(\$[A-Za-z0-9_]+)`\s*=\s*`([^`]+)`/)
+    if (m?.[1] && m[2]) {
+      aliases.set(m[1], m[2].replace(/\/+$/, ''))
+    }
+  }
+  return aliases
+}
+
+function expandAliasPath(rawPath: string, aliases?: ReadonlyMap<string, string>): string {
+  let resolved = rawPath.trim()
+  if (aliases && aliases.size > 0 && resolved.startsWith('$')) {
+    const slashIdx = resolved.indexOf('/')
+    const aliasKey = slashIdx >= 0 ? resolved.slice(0, slashIdx) : resolved
+    const replacement = aliases.get(aliasKey)
+    if (replacement) {
+      resolved = slashIdx >= 0 ? `${replacement}${resolved.slice(slashIdx)}` : replacement
+    }
+  }
+  return resolved
+}
+
+function extractFilePathsFromLine(
+  text: string,
+  aliases?: ReadonlyMap<string, string>
+): string[] {
+  const paths: string[] = []
+  const seen = new Set<string>()
+  const codeSpanRe = /`([^`]+)`/g
+  let m: RegExpExecArray | null
+  while ((m = codeSpanRe.exec(text)) !== null) {
+    const raw = m[1].trim()
+    if (!raw) continue
+    if (
+      raw.startsWith('$') ||
+      raw.includes('/') ||
+      /\.(?:java|ts|tsx|js|jsx|mjs|cjs|sql|py|xml|json|yml|yaml|md|css|html)$/i.test(raw)
+    ) {
+      const expanded = expandAliasPath(raw, aliases)
+      if (!seen.has(expanded)) {
+        seen.add(expanded)
+        paths.push(expanded)
+      }
+    }
+  }
+  return paths
+}
+
+function extractTaskDependencies(raw: string, ownCode?: string): string[] {
+  const trimmed = cleanInlineMd(raw)
+  if (!trimmed || /^(?:无|none|n\/a|-)$/i.test(trimmed)) return []
+  const deps: string[] = []
+  const seen = new Set<string>()
+  const ownUpper = ownCode?.toUpperCase()
+  const re = /\b((?:T|WP|TASK)[-_]?\d+)\b/gi
+  let m: RegExpExecArray | null
+  while ((m = re.exec(trimmed)) !== null) {
+    const code = m[1].toUpperCase()
+    if (code === ownUpper || seen.has(code)) continue
+    seen.add(code)
+    deps.push(code)
+  }
+  return deps
+}
+
+function extractAcceptanceRefs(text: string): string[] {
+  const refs: string[] = []
+  const seen = new Set<string>()
+  const re = /\b(AC[-_]\d+)\b/gi
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text)) !== null) {
+    const code = m[1].toUpperCase().replace('_', '-')
+    if (!seen.has(code)) {
+      seen.add(code)
+      refs.push(code)
+    }
+  }
+  return refs
+}
+
+function inferInlineModuleTag(title: string): string {
+  const m = title.match(/^([a-z][a-z0-9_-]{1,24})(?:\s*[-/]\s*[a-z][a-z0-9_-]{1,24})?\s*[:：]/i)
+  return m?.[1] ? m[1].toLowerCase() : ''
+}
+
 /**
  * Extracts nested task checkboxes such as:
  * - [ ] T-01 Backend setup
@@ -827,14 +977,15 @@ function normalizeMarkdownBlock(lines: readonly string[], maxLen = 2000): string
  */
 function extractNestedCheckboxTasks(
   lines: readonly NumberedLine[],
-  defaultModuleTag: string
+  defaultModuleTag: string,
+  pathAliases?: ReadonlyMap<string, string>
 ): ParsedPlanTask[] {
   let hasExplicitTaskCodes = false
   let hasIndentedSubCheckboxes = false
 
   for (const item of lines) {
     if (item.inFence) continue
-    if (/^[-*+]\s+\[[ xX/]\]\s+(?:[【[]\s*)?(?:T|WP|F|B|TASK)[-_]?\d+/i.test(item.text)) {
+    if (/^[-*+]\s+\[[ xX/]\]\s+(?:[*`_【[\s]*)?(?:T|WP|F|B|TASK)[-_]?\d+/i.test(item.text)) {
       hasExplicitTaskCodes = true
     }
     if (/^\s{2,}[-*+]\s+\[[ xX/]\]\s+/.test(item.text)) {
@@ -858,6 +1009,13 @@ function extractNestedCheckboxTasks(
     metaLines: string[]
     acceptanceLines: string[]
     steps: ParsedPlanStep[]
+    dependsOn: string[]
+    modifyFiles: string[]
+    createFiles: string[]
+    refFiles: string[]
+    outOfScope?: string
+    smokeAcs: string[]
+    basis?: string
   }
 
   let current: PendingTask | null = null
@@ -881,13 +1039,20 @@ function extractNestedCheckboxTasks(
     tasks.push({
       ...(current.code ? { code: current.code } : {}),
       title: current.title.slice(0, 160),
-      descriptionMd: normalizeMarkdownBlock(current.metaLines, 1000),
-      acceptanceMd: normalizeMarkdownBlock(current.acceptanceLines, 1000),
+      descriptionMd: normalizeMarkdownBlock(current.metaLines, 4000),
+      acceptanceMd: normalizeMarkdownBlock(current.acceptanceLines, 1500),
       status: inferTaskStatus(steps, current.explicitStatus, current.flag),
       priority: current.priority,
-      moduleTag: current.moduleTag || defaultModuleTag,
+      moduleTag: current.moduleTag || inferInlineModuleTag(current.title) || defaultModuleTag,
       sourceLine: current.sourceLine,
-      steps
+      steps,
+      ...(current.dependsOn.length > 0 ? { dependsOn: current.dependsOn } : {}),
+      ...(current.modifyFiles.length > 0 ? { modifyFiles: current.modifyFiles } : {}),
+      ...(current.createFiles.length > 0 ? { createFiles: current.createFiles } : {}),
+      ...(current.refFiles.length > 0 ? { refFiles: current.refFiles } : {}),
+      ...(current.outOfScope ? { outOfScope: current.outOfScope } : {}),
+      ...(current.smokeAcs.length > 0 ? { smokeAcs: current.smokeAcs } : {}),
+      ...(current.basis ? { basis: current.basis } : {})
     })
     current = null
   }
@@ -910,7 +1075,12 @@ function extractNestedCheckboxTasks(
         sourceLine: item.lineNumber,
         metaLines: [],
         acceptanceLines: [],
-        steps: []
+        steps: [],
+        dependsOn: [],
+        modifyFiles: [],
+        createFiles: [],
+        refFiles: [],
+        smokeAcs: []
       }
       continue
     }
@@ -940,10 +1110,74 @@ function extractNestedCheckboxTasks(
       const content = subBullet[1].trim()
       const acc = content.match(/^(?:完成标志|验收标准|验收|acceptance)\s*[:：]\s*(.+)$/i)
       if (acc) {
-        current.acceptanceLines.push(acc[1].trim())
-      } else {
-        current.metaLines.push(content)
+        const accBody = acc[1].trim()
+        current.acceptanceLines.push(accBody)
+        for (const ac of extractAcceptanceRefs(accBody)) {
+          if (!current.smokeAcs.includes(ac)) current.smokeAcs.push(ac)
+        }
+        continue
       }
+
+      const smoke = content.match(/^(?:冒烟|smoke)\s*[:：]\s*(.+)$/i)
+      if (smoke) {
+        for (const ac of extractAcceptanceRefs(smoke[1])) {
+          if (!current.smokeAcs.includes(ac)) current.smokeAcs.push(ac)
+        }
+        current.metaLines.push(content)
+        continue
+      }
+
+      const depMatch = content.match(/^(?:依赖|depends_on|dependencies)\s*[:：]\s*(.+)$/i)
+      if (depMatch) {
+        for (const dep of extractTaskDependencies(depMatch[1], current.code)) {
+          if (!current.dependsOn.includes(dep)) current.dependsOn.push(dep)
+        }
+        current.metaLines.push(content)
+        continue
+      }
+
+      const basisMatch = content.match(/^(?:依据|basis)\s*[:：]\s*(.+)$/i)
+      if (basisMatch) {
+        current.basis = cleanInlineMd(basisMatch[1])
+        current.metaLines.push(content)
+        continue
+      }
+
+      const modifyMatch = content.match(/^(?:修改|modify)\s*[:：]\s*(.+)$/i)
+      if (modifyMatch) {
+        for (const fp of extractFilePathsFromLine(modifyMatch[1], pathAliases)) {
+          if (!current.modifyFiles.includes(fp)) current.modifyFiles.push(fp)
+        }
+        current.metaLines.push(content)
+        continue
+      }
+
+      const createMatch = content.match(/^(?:新增|create|add)\s*[:：]\s*(.+)$/i)
+      if (createMatch) {
+        for (const fp of extractFilePathsFromLine(createMatch[1], pathAliases)) {
+          if (!current.createFiles.includes(fp)) current.createFiles.push(fp)
+        }
+        current.metaLines.push(content)
+        continue
+      }
+
+      const refMatch = content.match(/^(?:参考样例|参考|reference)\s*[:：]\s*(.+)$/i)
+      if (refMatch) {
+        for (const fp of extractFilePathsFromLine(refMatch[1], pathAliases)) {
+          if (!current.refFiles.includes(fp)) current.refFiles.push(fp)
+        }
+        current.metaLines.push(content)
+        continue
+      }
+
+      const outMatch = content.match(/^(?:不做|out_of_scope|non-goals)\s*[:：]\s*(.+)$/i)
+      if (outMatch) {
+        current.outOfScope = cleanInlineMd(outMatch[1])
+        current.metaLines.push(content)
+        continue
+      }
+
+      current.metaLines.push(content)
     }
   }
 
@@ -1071,12 +1305,16 @@ function sectionChildrenAreTasks(section: Section): boolean {
   return nonMetaChildren.length > 0
 }
 
-function extractTasksFromContainer(container: Section, defaultModuleTag: string): ParsedPlanTask[] {
+function extractTasksFromContainer(
+  container: Section,
+  defaultModuleTag: string,
+  pathAliases?: ReadonlyMap<string, string>
+): ParsedPlanTask[] {
   const tasks: ParsedPlanTask[] = []
 
   // Capture any nested checkbox tasks directly under the container heading before children
   if (container.lines.length > 0) {
-    const nested = extractNestedCheckboxTasks(container.lines, defaultModuleTag)
+    const nested = extractNestedCheckboxTasks(container.lines, defaultModuleTag, pathAliases)
     if (nested.length > 0) {
       tasks.push(...nested)
     }
@@ -1137,6 +1375,275 @@ function parseTaskCompanionMarkdown(taskMarkdown: string, defaultModuleTag: stri
   return tasks
 }
 
+function extractDependencyOrder(body: string): string[] {
+  const lines = body.split(/\r?\n/)
+  const fenceMask = computeFencedLineMask(lines)
+  for (let i = 0; i < lines.length; i++) {
+    if (fenceMask[i]) continue
+    const clean = (lines[i] ?? '').replace(/^>\s*/, '').trim()
+    if (!/(?:依赖图|实施顺序|dependency\s*order)/i.test(clean)) continue
+    const matches = clean.match(/\b(?:T|WP|TASK)[-_]?\d+\b/gi)
+    if (matches && matches.length >= 2) {
+      const seen = new Set<string>()
+      const ordered: string[] = []
+      for (const m of matches) {
+        const upper = m.toUpperCase()
+        if (!seen.has(upper)) {
+          seen.add(upper)
+          ordered.push(upper)
+        }
+      }
+      return ordered
+    }
+  }
+  return []
+}
+
+function extractSelfChecks(tree: { sections: Section[] }): ParsedSelfCheckItem[] {
+  const sec = tree.sections.find((s) => /自查要点|self[- ]?check/i.test(s.heading))
+  if (!sec) return []
+  const items: ParsedSelfCheckItem[] = []
+  for (const line of sec.lines) {
+    if (line.inFence) continue
+    const trimmed = line.text.trim()
+    if (!trimmed.startsWith('|')) continue
+    const cells = trimmed
+      .slice(1, trimmed.endsWith('|') ? -1 : undefined)
+      .split('|')
+      .map((c) => c.trim())
+    if (cells.length < 2) continue
+    const code = cells[0] ?? ''
+    if (!/^[A-Za-z]+\d+$/.test(code)) continue
+    const requirement = cleanInlineMd(cells[1] ?? '')
+    const evidence = cleanInlineMd(cells[2] ?? '')
+    if (!requirement) continue
+    items.push({
+      code: code.toUpperCase(),
+      requirement,
+      evidence,
+      isDone: evidence.length > 0 && !/^(?:-|—|待填|none)$/i.test(evidence),
+      sourceLine: line.lineNumber
+    })
+  }
+  return items
+}
+
+export function classifyBlockerTier(
+  title: string,
+  detail: string,
+  category: ParsedBlockerItem['category']
+): PlanBlockerTier {
+  const haystack = `${title} ${detail}`
+  // Tier C: requires product/contract decision or destructive/architecture choice
+  if (
+    /契约|业务语义|多种方案|删减|破坏性|拍板|设计取舍|缺少后端读\/写|未定义|主体类型确认/.test(
+      haystack
+    ) ||
+    (category === 'guess' && !/重名|同名|命名|别名|路径|包路径|门禁|列名/.test(haystack))
+  ) {
+    return 'tier_c'
+  }
+  // Tier B: small controlled patch in owner-only shared packages / starter libs / gate allowlist
+  if (
+    /packages\/api|packages\/ui|transport\.ts|starter-|底座|工具方法|只读|门禁\s*16|quality:allow|循环依赖/.test(
+      haystack
+    )
+  ) {
+    return 'tier_b'
+  }
+  // Tier A: missing file list, naming collision, package suffix, migration columns, aliases, i18n, pagination
+  return 'tier_a'
+}
+
+function extractBlockers(tree: { sections: Section[] }): ParsedBlockerItem[] {
+  const sec = tree.sections.find((s) => /开工核对|阻塞|blocker/i.test(s.heading))
+  if (!sec) return []
+
+  const items: ParsedBlockerItem[] = []
+  let currentCategory: ParsedBlockerItem['category'] = 'general'
+  let currentItem: {
+    category: ParsedBlockerItem['category']
+    title: string
+    detailLines: string[]
+    sourceLine: number
+  } | null = null
+
+  const flush = (): void => {
+    if (!currentItem) return
+    const detail = currentItem.detailLines.join('\n').trim()
+    const cleanTitle = cleanInlineMd(currentItem.title)
+    if (cleanTitle && !/^(?:无|无[。.]?|none|n\/a)$/i.test(cleanTitle)) {
+      items.push({
+        category: currentItem.category,
+        title: cleanTitle.slice(0, 180),
+        detail,
+        tier: classifyBlockerTier(cleanTitle, detail, currentItem.category),
+        sourceLine: currentItem.sourceLine
+      })
+    }
+    currentItem = null
+  }
+
+  for (const line of sec.lines) {
+    if (line.inFence) continue
+    const raw = line.text
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+
+    const catMatch = trimmed.match(
+      /^[-*+]\s+(需要猜的地方|互相矛盾的要求|与现有代码对不上)\s*[:：]\s*(.*)$/
+    )
+    if (catMatch) {
+      flush()
+      const label = catMatch[1]
+      currentCategory =
+        label === '需要猜的地方'
+          ? 'guess'
+          : label === '互相矛盾的要求'
+            ? 'conflict'
+            : 'mismatch'
+      const inlineRest = catMatch[2]?.trim()
+      if (inlineRest && !/^(?:无|无[。.]?|none|n\/a)$/i.test(inlineRest)) {
+        currentItem = {
+          category: currentCategory,
+          title: inlineRest,
+          detailLines: [],
+          sourceLine: line.lineNumber
+        }
+      }
+      continue
+    }
+
+    const numberedOrBullet = raw.match(/^\s{2,}(?:\d+[.)]|[-*+])\s+(.+)$/)
+    if (numberedOrBullet) {
+      const content = numberedOrBullet[1].trim()
+      // Deeply indented sub-bullet (4+ spaces) belongs to current blocker item's detail
+      if (/^\s{4,}/.test(raw) && currentItem) {
+        currentItem.detailLines.push(cleanInlineMd(content))
+        continue
+      }
+      flush()
+      const splitIdx = content.indexOf('：')
+      const colonIdx = splitIdx >= 0 ? splitIdx : content.indexOf(':')
+      const titlePart = colonIdx > 0 && colonIdx < 120 ? content.slice(0, colonIdx) : content
+      const restPart = colonIdx > 0 && colonIdx < 120 ? content.slice(colonIdx + 1).trim() : ''
+      currentItem = {
+        category: currentCategory,
+        title: titlePart,
+        detailLines: restPart ? [cleanInlineMd(restPart)] : [],
+        sourceLine: line.lineNumber
+      }
+    }
+  }
+  flush()
+  return items
+}
+
+export function parseAcceptanceMarkdown(markdown: string): ParsedAcceptanceCase[] {
+  const { body, bodyStartLine } = parseMarkdownFrontmatter(markdown || '')
+  const tree = parseHeadingTree(body, bodyStartLine)
+  const cases: ParsedAcceptanceCase[] = []
+
+  const visitSections = (sections: readonly Section[]): void => {
+    for (const sec of sections) {
+      const acMatch = sec.rawHeading.match(
+        /^(AC[-_]\d+)\s*(?:\[([^\]]+)\])?\s*(?:\[(P[0-3])\])?\s*(.+)$/i
+      )
+      if (acMatch) {
+        const code = acMatch[1].toUpperCase().replace('_', '-')
+        const category = acMatch[2]?.trim()
+        const priority = (acMatch[3]?.toLowerCase() as PlanTaskPriority | undefined) ?? 'p1'
+        const title = cleanInlineMd(acMatch[4] ?? '')
+
+        let basis: string | undefined
+        let precondition: string | undefined
+        const stepsLines: string[] = []
+        const expectedLines: string[] = []
+        const evidenceLines: string[] = []
+        let activeKey: 'steps' | 'expected' | 'evidence' | null = null
+        let detectedStatus: ParsedAcceptanceCase['status'] = 'pending'
+
+        for (const line of sec.lines) {
+          if (line.inFence) continue
+          const raw = line.text
+          const trimmed = raw.trim()
+          if (!trimmed) continue
+
+          const topField = trimmed.match(
+            /^[-*+]\s+(依据|前置|操作|期望|证据|第\s*\d+\s*轮|结果|结论)\s*(?:（[^）]*）)?\s*[:：]\s*(.*)$/
+          )
+          if (topField) {
+            const key = topField[1]
+            const val = topField[2]?.trim() ?? ''
+            if (key === '依据') {
+              basis = cleanInlineMd(val)
+              activeKey = null
+            } else if (key === '前置') {
+              precondition = cleanInlineMd(val)
+              activeKey = null
+            } else if (key === '操作') {
+              activeKey = 'steps'
+              if (val) stepsLines.push(val)
+            } else if (key === '期望') {
+              activeKey = 'expected'
+              if (val) expectedLines.push(val)
+            } else if (key === '证据') {
+              activeKey = 'evidence'
+              if (val) evidenceLines.push(val)
+            } else {
+              activeKey = 'evidence'
+              if (val) evidenceLines.push(`${key}：${val}`)
+              if (/\bFAIL\b|失败|不通过|缺陷/i.test(val)) {
+                detectedStatus = 'failed'
+              } else if (/\bPASS\b|全部通过|通过/i.test(val) && detectedStatus !== 'failed') {
+                detectedStatus = 'passed'
+              } else if (/受限|未验证|\bSKIP\b/i.test(val) && detectedStatus === 'pending') {
+                detectedStatus = 'limited'
+              }
+            }
+            continue
+          }
+
+          if (activeKey === 'steps') {
+            stepsLines.push(trimmed)
+          } else if (activeKey === 'expected') {
+            expectedLines.push(trimmed)
+          } else if (activeKey === 'evidence') {
+            evidenceLines.push(trimmed)
+            if (/\bFAIL\b|失败|不通过/i.test(trimmed)) {
+              detectedStatus = 'failed'
+            } else if (/\bPASS\b|通过/i.test(trimmed) && detectedStatus !== 'failed') {
+              detectedStatus = 'passed'
+            } else if (/受限|未验证/i.test(trimmed) && detectedStatus === 'pending') {
+              detectedStatus = 'limited'
+            }
+          }
+        }
+
+        cases.push({
+          code,
+          title,
+          ...(category ? { category } : {}),
+          priority,
+          ...(basis ? { basis } : {}),
+          ...(precondition ? { precondition } : {}),
+          stepsMd: stepsLines.join('\n'),
+          expectedMd: expectedLines.join('\n'),
+          ...(evidenceLines.length > 0 ? { evidenceMd: evidenceLines.join('\n') } : {}),
+          status: detectedStatus,
+          sourceLine: sec.sourceLine
+        })
+      }
+      if (sec.children.length > 0) {
+        visitSections(sec.children)
+      }
+    }
+  }
+
+  visitSections(tree.sections)
+  return cases
+}
+
 /**
  * Pure parser for Antigravity, Claude Code, checklist, and generic Markdown plan files.
  * Preserves exact 1-based `sourceLine` numbers (accounting for YAML frontmatter) and ignores
@@ -1150,11 +1657,16 @@ export function parsePlanMarkdown(
   const contentHash = computeContentHash(raw)
   const { frontmatter, body, bodyStartLine } = parseMarkdownFrontmatter(raw)
   const tree = parseHeadingTree(body, bodyStartLine)
+  const pathAliases = extractPathAliases(body)
 
   const bodyLines = body.split(/\r?\n/)
   const fenceMask = computeFencedLineMask(bodyLines)
   const nonFenceBody = bodyLines.filter((_, idx) => !fenceMask[idx]).join('\n')
 
+  const isTriadDoc =
+    frontmatter.plan_format === '3' ||
+    Boolean(frontmatter.plan) ||
+    Boolean(frontmatter.handoff_status)
   const hasAntigravitySignals =
     /^##\s+Proposed Changes\b/im.test(nonFenceBody) ||
     /^####\s+\[(?:MODIFY|NEW|DELETE)\]/im.test(nonFenceBody) ||
@@ -1164,13 +1676,15 @@ export function parsePlanMarkdown(
     /^###\s+(?:T|WP)[-_]?\d+/im.test(nonFenceBody)
   const hasChecklistSignals = /^\s*[-*+]\s+\[[ xX/]\]\s+/m.test(nonFenceBody)
 
-  const detectedFormat: PlanImportFormat = hasAntigravitySignals
-    ? 'antigravity'
-    : hasClaudeSignals
-      ? 'claude'
-      : hasChecklistSignals
-        ? 'checklist'
-        : 'generic'
+  const detectedFormat: PlanImportFormat = isTriadDoc
+    ? 'triad'
+    : hasAntigravitySignals
+      ? 'antigravity'
+      : hasClaudeSignals
+        ? 'claude'
+        : hasChecklistSignals
+          ? 'checklist'
+          : 'generic'
 
   const fallbackTitle = options.sourcePath
     ? basename(options.sourcePath, extname(options.sourcePath))
@@ -1207,7 +1721,7 @@ export function parsePlanMarkdown(
       continue
     }
     if (isChangesContainerHeading(cleanH)) {
-      const extracted = extractTasksFromContainer(sec, defaultModuleTag)
+      const extracted = extractTasksFromContainer(sec, defaultModuleTag, pathAliases)
       if (extracted.length > 0) {
         explicitTasks.push(...extracted)
         hasExplicitTaskContainer = true
@@ -1215,7 +1729,7 @@ export function parsePlanMarkdown(
       continue
     }
 
-    const extracted = extractTasksFromContainer(sec, defaultModuleTag)
+    const extracted = extractTasksFromContainer(sec, defaultModuleTag, pathAliases)
     if (extracted.length > 0) {
       fallbackSectionTasks.push(...extracted)
     }
@@ -1246,7 +1760,7 @@ export function parsePlanMarkdown(
 
   // Fallback for flat checklists / preamble-only plans (no H2/H3 task sections)
   if (tasks.length === 0) {
-    const nestedPreamble = extractNestedCheckboxTasks(tree.preamble, defaultModuleTag)
+    const nestedPreamble = extractNestedCheckboxTasks(tree.preamble, defaultModuleTag, pathAliases)
     if (nestedPreamble.length > 0) {
       tasks = nestedPreamble
     } else {
@@ -1276,6 +1790,10 @@ export function parsePlanMarkdown(
     goal = summarizeLines(tree.preamble, 400)
   }
 
+  const dependencyOrder = extractDependencyOrder(body)
+  const selfChecks = extractSelfChecks(tree)
+  const blockers = extractBlockers(tree)
+
   return {
     title,
     goal,
@@ -1284,7 +1802,11 @@ export function parsePlanMarkdown(
     detectedFormat,
     suggestedCode: suggestPlanCode(title),
     ...(options.sourcePath ? { sourcePath: options.sourcePath } : {}),
-    tasks
+    tasks,
+    tier: isTriadDoc ? 'triad' : 'plan',
+    ...(dependencyOrder.length > 0 ? { dependencyOrder } : {}),
+    ...(selfChecks.length > 0 ? { selfChecks } : {}),
+    ...(blockers.length > 0 ? { blockers } : {})
   }
 }
 
@@ -1318,7 +1840,8 @@ function isTopLevelPlanFileName(fileName: string): boolean {
 async function collectMarkdownFilesInDir(
   projectRoot: string,
   relDir: string,
-  found: Set<string>
+  found: Set<string>,
+  options?: { includeArchived?: boolean }
 ): Promise<void> {
   let startAbs: string
   try {
@@ -1344,6 +1867,11 @@ async function collectMarkdownFilesInDir(
     for (const entry of entries) {
       if (found.size >= MAX_CANDIDATE_FILES) break
       if (IGNORED_SCAN_DIRS.has(entry.name)) continue
+      if (entry.isDirectory()) {
+        const lowerDir = entry.name.toLowerCase()
+        if (/-run$/i.test(entry.name)) continue
+        if (!options?.includeArchived && lowerDir === 'archive') continue
+      }
 
       const entryAbs = join(current.absDir, entry.name)
       const relPath = relative(rootAbs, entryAbs).replaceAll('\\', '/')
@@ -1377,13 +1905,198 @@ async function collectMarkdownFilesInDir(
   }
 }
 
+function cleanTriadDisplayTitle(rawTitle: string): string {
+  return rawTitle
+    .replace(/[（(]设计与契约[^)）]*[)）]\s*$/u, '')
+    .replace(/[:：]\s*(?:任务与回执|用例与验收)\s*$/u, '')
+    .trim()
+}
+
+function splitTriadRole(relPath: string): {
+  dir: string
+  slug: string
+  role: 'spec' | 'impl' | 'accept'
+} {
+  const normalized = relPath.replaceAll('\\', '/')
+  const lastSlash = normalized.lastIndexOf('/')
+  const dir = lastSlash >= 0 ? normalized.slice(0, lastSlash) : ''
+  const fileName = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized
+  const ext = extname(fileName)
+  const stem = ext ? fileName.slice(0, -ext.length) : fileName
+
+  if (/-impl$/i.test(stem)) {
+    return { dir, slug: stem.slice(0, -5), role: 'impl' }
+  }
+  if (/-accept$/i.test(stem)) {
+    return { dir, slug: stem.slice(0, -7), role: 'accept' }
+  }
+  return { dir, slug: stem, role: 'spec' }
+}
+
+async function readFreezeTimestamp(
+  projectRoot: string,
+  dir: string,
+  slug: string
+): Promise<{ freezePath?: string; frozenAt?: string }> {
+  const candidateRel = dir ? `${dir}/${slug}-run/freeze.json` : `${slug}-run/freeze.json`
+  try {
+    const abs = resolveInRepo(projectRoot, candidateRel)
+    const raw = await readFile(abs, 'utf8')
+    const parsed = JSON.parse(raw) as { frozen_at?: unknown }
+    return {
+      freezePath: candidateRel,
+      ...(typeof parsed.frozen_at === 'string' ? { frozenAt: parsed.frozen_at } : {})
+    }
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * Detects whether a given repo-relative Markdown file belongs to a `plan_format: 3`
+ * Triad Bundle (`{slug}.md` + `{slug}-impl.md` + `{slug}-accept.md` + `{slug}-run/freeze.json`).
+ */
+export async function detectPlanBundleForFile(
+  projectRoot: string,
+  relPath: string
+): Promise<PlanBundlePaths | null> {
+  const normalized = relPath.trim().replaceAll('\\', '/').replace(/^\.\//, '')
+  if (!normalized) return null
+
+  const { dir, slug, role } = splitTriadRole(normalized)
+  const makeRel = (suffix: string): string => (dir ? `${dir}/${slug}${suffix}` : `${slug}${suffix}`)
+
+  const candidates = {
+    spec: makeRel('.md'),
+    impl: makeRel('-impl.md'),
+    accept: makeRel('-accept.md')
+  }
+
+  const readIfExists = async (
+    candidateRel: string
+  ): Promise<{ exists: boolean; frontmatter: Record<string, string> }> => {
+    try {
+      const abs = resolveInRepo(projectRoot, candidateRel)
+      const stat = await fsStat(abs)
+      if (!stat.isFile()) return { exists: false, frontmatter: {} }
+      const raw = await readFile(abs, 'utf8')
+      return { exists: true, frontmatter: parseMarkdownFrontmatter(raw).frontmatter }
+    } catch {
+      return { exists: false, frontmatter: {} }
+    }
+  }
+
+  const [specInfo, implInfo, acceptInfo, freezeInfo] = await Promise.all([
+    readIfExists(candidates.spec),
+    readIfExists(candidates.impl),
+    readIfExists(candidates.accept),
+    readFreezeTimestamp(projectRoot, dir, slug)
+  ])
+
+  const fileCount =
+    (specInfo.exists ? 1 : 0) + (implInfo.exists ? 1 : 0) + (acceptInfo.exists ? 1 : 0)
+  const hasTriadMarkers =
+    specInfo.frontmatter.plan_format === '3' ||
+    Boolean(specInfo.frontmatter.handoff_status) ||
+    Boolean(implInfo.frontmatter.plan) ||
+    role === 'impl' ||
+    role === 'accept'
+
+  if (fileCount < 2 && !hasTriadMarkers) {
+    return null
+  }
+
+  return {
+    ...(specInfo.exists ? { specPath: candidates.spec } : {}),
+    ...(implInfo.exists ? { implPath: candidates.impl } : {}),
+    ...(acceptInfo.exists ? { acceptPath: candidates.accept } : {}),
+    ...(freezeInfo.freezePath ? { freezePath: freezeInfo.freezePath } : {}),
+    ...(specInfo.frontmatter.handoff_status
+      ? { handoffStatus: specInfo.frontmatter.handoff_status }
+      : {}),
+    ...(implInfo.frontmatter.status ? { implStatus: implInfo.frontmatter.status } : {}),
+    ...(freezeInfo.frozenAt ? { frozenAt: freezeInfo.frozenAt } : {})
+  }
+}
+
+/**
+ * Parses either a standalone Markdown plan file or a full `plan_format: 3` Triad Bundle
+ * (`spec` + `impl` + `accept` + `freeze.json`), returning unified tasks, dependencies,
+ * self-checks, blockers, and acceptance cases.
+ */
+export async function parsePlanBundle(
+  projectRoot: string,
+  relPath: string
+): Promise<ParsedPlanDocument> {
+  const normalized = relPath.trim().replaceAll('\\', '/').replace(/^\.\//, '')
+  const bundle = await detectPlanBundleForFile(projectRoot, normalized)
+
+  if (!bundle) {
+    const abs = resolveInRepo(projectRoot, normalized)
+    const raw = await readFile(abs, 'utf8')
+    return parsePlanMarkdown(raw, { sourcePath: normalized })
+  }
+
+  const primaryRel = bundle.implPath ?? bundle.specPath ?? normalized
+  const primaryAbs = resolveInRepo(projectRoot, primaryRel)
+  const primaryRaw = await readFile(primaryAbs, 'utf8')
+  const parsed = parsePlanMarkdown(primaryRaw, { sourcePath: primaryRel })
+
+  let title = parsed.title
+  let goal = parsed.goal
+  let specMarkdown: string | undefined
+  if (bundle.specPath) {
+    try {
+      const specAbs = resolveInRepo(projectRoot, bundle.specPath)
+      const specRaw = await readFile(specAbs, 'utf8')
+      specMarkdown = specRaw
+      const specParsed = parsePlanMarkdown(specRaw, { sourcePath: bundle.specPath })
+      if (specParsed.title && (!bundle.implPath || specParsed.title.length >= title.length)) {
+        title = cleanTriadDisplayTitle(specParsed.title)
+      }
+      if (specParsed.goal) {
+        goal = specParsed.goal
+      }
+    } catch {
+      // Ignore unreadable spec companion gracefully
+    }
+  } else {
+    title = cleanTriadDisplayTitle(title)
+  }
+
+  let acceptanceCases: ParsedAcceptanceCase[] = []
+  if (bundle.acceptPath) {
+    try {
+      const acceptAbs = resolveInRepo(projectRoot, bundle.acceptPath)
+      const acceptRaw = await readFile(acceptAbs, 'utf8')
+      acceptanceCases = parseAcceptanceMarkdown(acceptRaw)
+    } catch {
+      // Ignore unreadable acceptance companion gracefully
+    }
+  }
+
+  return {
+    ...parsed,
+    title,
+    goal,
+    detectedFormat: 'triad',
+    suggestedCode: suggestPlanCode(title),
+    tier: 'triad',
+    bundle,
+    ...(acceptanceCases.length > 0 ? { acceptanceCases } : {}),
+    ...(specMarkdown !== undefined ? { specMarkdown } : {})
+  }
+}
+
 /**
  * Discovers candidate Markdown plan files in a project repository:
  * scans `docs/plans`, `.coding/plans`, `plans`, plus top-level `*plan*.md` and `TODO.md`,
- * skipping `node_modules`/`.git`/`dist`/`out` and enforcing `resolveInRepo` containment.
+ * skipping `node_modules`/`.git`/`dist`/`out`/`*-run` (and `archive/` unless `includeArchived`),
+ * aggregating `plan_format: 3` Triad Bundles into a single entry.
  */
 export async function discoverCandidatePlanFiles(
-  projectRoot: string
+  projectRoot: string,
+  options?: { includeArchived?: boolean }
 ): Promise<CandidatePlanFile[]> {
   if (!projectRoot || !projectRoot.trim()) {
     return []
@@ -1394,7 +2107,7 @@ export async function discoverCandidatePlanFiles(
 
   // 1. Scan common plan directories
   for (const dir of CANDIDATE_PLAN_DIRS) {
-    await collectMarkdownFilesInDir(rootAbs, dir, relPaths)
+    await collectMarkdownFilesInDir(rootAbs, dir, relPaths, options)
   }
 
   // 2. Scan top-level *plan*.md and TODO.md
@@ -1417,7 +2130,18 @@ export async function discoverCandidatePlanFiles(
     return []
   }
 
-  const results: CandidatePlanFile[] = []
+  interface ScannedEntry {
+    relPath: string
+    title: string
+    mtimeMs: number
+    size: number
+    frontmatter: Record<string, string>
+    dir: string
+    slug: string
+    role: 'spec' | 'impl' | 'accept'
+  }
+
+  const scanned: ScannedEntry[] = []
   for (const relPath of relPaths) {
     let absPath: string
     try {
@@ -1432,14 +2156,84 @@ export async function discoverCandidatePlanFiles(
       if (targetStat.size > MAX_CANDIDATE_FILE_BYTES) continue
       const content = await readFile(absPath, 'utf8')
       const fallbackName = basename(relPath, extname(relPath))
-      results.push({
+      const { frontmatter } = parseMarkdownFrontmatter(content)
+      const roleInfo = splitTriadRole(relPath)
+      scanned.push({
         relPath,
         title: extractTitleFromMarkdown(content, fallbackName),
         mtimeMs: targetStat.mtimeMs,
-        size: targetStat.size
+        size: targetStat.size,
+        frontmatter,
+        ...roleInfo
       })
     } catch {
       // Skip unreadable or vanished files gracefully
+    }
+  }
+
+  // Group potential triad bundles by (dir + slug)
+  const groups = new Map<string, ScannedEntry[]>()
+  for (const item of scanned) {
+    const key = `${item.dir}\0${item.slug}`
+    const list = groups.get(key)
+    if (list) {
+      list.push(item)
+    } else {
+      groups.set(key, [item])
+    }
+  }
+
+  const results: CandidatePlanFile[] = []
+  for (const group of groups.values()) {
+    const specEntry = group.find((e) => e.role === 'spec')
+    const implEntry = group.find((e) => e.role === 'impl')
+    const acceptEntry = group.find((e) => e.role === 'accept')
+
+    const isTriadGroup =
+      group.length >= 2 ||
+      specEntry?.frontmatter.plan_format === '3' ||
+      Boolean(implEntry?.frontmatter.plan) ||
+      Boolean(implEntry && acceptEntry)
+
+    if (isTriadGroup && (implEntry || specEntry)) {
+      const primary = implEntry ?? specEntry!
+      const freezeInfo = await readFreezeTimestamp(rootAbs, primary.dir, primary.slug)
+      const totalSize = group.reduce((sum, e) => sum + e.size, 0)
+      const latestMtime = Math.max(...group.map((e) => e.mtimeMs))
+      const displayTitle = cleanTriadDisplayTitle(
+        (specEntry?.title || primary.title).trim()
+      )
+      results.push({
+        relPath: primary.relPath,
+        title: displayTitle,
+        mtimeMs: latestMtime,
+        size: totalSize,
+        tier: 'triad',
+        isArchived: /(?:^|\/)archive\//i.test(primary.relPath),
+        bundle: {
+          ...(specEntry ? { specPath: specEntry.relPath } : {}),
+          ...(implEntry ? { implPath: implEntry.relPath } : {}),
+          ...(acceptEntry ? { acceptPath: acceptEntry.relPath } : {}),
+          ...(freezeInfo.freezePath ? { freezePath: freezeInfo.freezePath } : {}),
+          ...(specEntry?.frontmatter.handoff_status
+            ? { handoffStatus: specEntry.frontmatter.handoff_status }
+            : {}),
+          ...(implEntry?.frontmatter.status ? { implStatus: implEntry.frontmatter.status } : {}),
+          ...(freezeInfo.frozenAt ? { frozenAt: freezeInfo.frozenAt } : {})
+        }
+      })
+      continue
+    }
+
+    for (const entry of group) {
+      results.push({
+        relPath: entry.relPath,
+        title: entry.title,
+        mtimeMs: entry.mtimeMs,
+        size: entry.size,
+        tier: 'plan',
+        isArchived: /(?:^|\/)archive\//i.test(entry.relPath)
+      })
     }
   }
 

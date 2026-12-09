@@ -32,6 +32,9 @@ import {
 import { Tooltip } from '@/components/ui/tooltip'
 import { showToast } from '@/components/ui/toast'
 import { cn } from '@/lib/cn'
+import { useWorkbenchHost } from '@/modules/module-registry'
+import { useWorkStore } from '@/store/work-store'
+import BoardModule from '@/modules/board/BoardModule'
 import { ProjectOverviewTab } from './ProjectOverviewTab'
 import { MilestoneDetailView } from './MilestoneDetailView'
 import { SpecPackagesTab } from './SpecPackagesTab'
@@ -94,6 +97,8 @@ export default function ProjectCommandCenter(): React.JSX.Element {
   const [createBotNonce, setCreateBotNonce] = useState(0)
 
   const isMac = platform === 'darwin'
+  const host = useWorkbenchHost()
+  const openCreateWorkItemDialog = useWorkStore((s) => s.openCreateDialog)
   const isBotsTab = commandCenterTab === 'bots'
 
   // Project Management (overview / specs / roles) strictly operates on one explicit project.
@@ -282,6 +287,10 @@ export default function ProjectCommandCenter(): React.JSX.Element {
       case 'specs':
         handleOpenCreateSpec(null)
         return
+      case 'board':
+        if (!ensureProjectOrToast()) return
+        openCreateWorkItemDialog()
+        return
       case 'roles':
         handleOpenCreateRole()
         return
@@ -296,9 +305,11 @@ export default function ProjectCommandCenter(): React.JSX.Element {
       ? '发起 /team'
       : commandCenterTab === 'specs'
         ? '立项新需求'
-        : commandCenterTab === 'roles'
-          ? '添加角色'
-          : '新建 BOT'
+        : commandCenterTab === 'board'
+          ? '新建任务'
+          : commandCenterTab === 'roles'
+            ? '添加角色'
+            : '新建 BOT'
 
   const handleOpenKanban = (projectId?: string | null): void => {
     const targetId = projectId ?? kanbanTargetProjectId
@@ -342,8 +353,8 @@ export default function ProjectCommandCenter(): React.JSX.Element {
       {/* Unified 44px Drag Header — Symmetric 3-column grid pins center tabs to 0px horizontal shift across all tabs & sub-views */}
       <header
         className={cn(
-          'app-drag grid h-11 shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 border-b border-[var(--border-whisper)] bg-[var(--surface-canvas)] pr-3 select-none',
-          isMac ? 'pl-[84px]' : 'pl-3'
+          'app-drag grid h-11 shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 border-b border-[var(--border-whisper)] bg-[var(--surface-canvas)] pr-[calc(0.75rem+var(--wb-titlebar-inset-right,0px))] select-none',
+          isMac ? 'pl-[84px]' : 'pl-[calc(0.75rem+var(--wb-titlebar-inset-left,0px))]'
         )}
       >
         {/* Left: STRICTLY ONE ← button + Project Scope Dropdown or Breadcrumb */}
@@ -479,7 +490,12 @@ export default function ProjectCommandCenter(): React.JSX.Element {
             <Tabs
               value={commandCenterTab}
               onValueChange={(value) => {
-                if (value === 'overview' || value === 'specs' || value === 'roles') {
+                if (
+                  value === 'overview' ||
+                  value === 'specs' ||
+                  value === 'roles' ||
+                  value === 'board'
+                ) {
                   handleTabChange(value)
                 }
               }}
@@ -493,6 +509,10 @@ export default function ProjectCommandCenter(): React.JSX.Element {
                   <FileText className="size-3.5" />
                   <span>需求规范</span>
                 </TabsTab>
+                <TabsTab value="board">
+                  <LayoutGrid className="size-3.5" />
+                  <span>交付看板</span>
+                </TabsTab>
                 <TabsTab value="roles">
                   <Users className="size-3.5" />
                   <span>团队角色</span>
@@ -504,7 +524,7 @@ export default function ProjectCommandCenter(): React.JSX.Element {
 
         {/* Right: Quick Kanban jump + Single Contextual Primary CTA */}
         <div className="app-no-drag flex min-w-0 items-center justify-end gap-1.5">
-          {!isBotsTab && (
+          {!isBotsTab && commandCenterTab !== 'board' && (
             <Tooltip content="关闭项目管理并在右侧打开任务看板" side="bottom">
               <Button
                 variant="ghost"
@@ -514,6 +534,19 @@ export default function ProjectCommandCenter(): React.JSX.Element {
               >
                 <LayoutGrid className="size-3.5" />
                 <span>看板</span>
+              </Button>
+            </Tooltip>
+          )}
+          {commandCenterTab === 'board' && (
+            <Tooltip content="收起全屏并在右侧栏打开看板" side="bottom">
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={!kanbanTargetProjectId}
+                onClick={() => handleOpenKanban()}
+              >
+                <LayoutGrid className="size-3.5" />
+                <span>右侧栏</span>
               </Button>
             </Tooltip>
           )}
@@ -641,6 +674,17 @@ export default function ProjectCommandCenter(): React.JSX.Element {
                 onOpenChatThread={handleOpenChatThread}
                 onActiveSubViewChange={setBotSubView}
               />
+            )}
+
+            {commandCenterTab === 'board' && (
+              <div className="flex min-h-0 flex-1 flex-col">
+                <BoardModule
+                  activeProject={scopedProject}
+                  openAssistantWithPrompt={host.openAssistantWithPrompt}
+                  host={host}
+                  fullScreen
+                />
+              </div>
             )}
           </>
         )}

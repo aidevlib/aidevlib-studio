@@ -122,10 +122,12 @@ function TeamRunDetailContent({
   const deleteTeamRun = useTeamStore((s) => s.deleteTeamRun)
   const resolveTeamApproval = useTeamStore((s) => s.resolveTeamApproval)
   const completeTeamManualStep = useTeamStore((s) => s.completeTeamManualStep)
+  const resolveTriadBlocker = useTeamStore((s) => s.resolveTriadBlocker)
 
   const [projectRoles, setProjectRoles] = useState<ProjectRoleRecord[]>([])
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [manualNoteDraft, setManualNoteDraft] = useState('')
+  const [blockerDecisionDraft, setBlockerDecisionDraft] = useState('')
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({})
   const [boardDraft, setBoardDraft] = useState('')
   const [boardTargetHandle, setBoardTargetHandle] = useState<string | null>(null)
@@ -327,6 +329,33 @@ function TeamRunDetailContent({
     }
   }
 
+  const handleResolveTierCBlocker = async (
+    action: 'apply_decision' | 'skip_step'
+  ): Promise<void> => {
+    if (!run.activeBlocker || busyAction) return
+    if (action === 'apply_decision' && !blockerDecisionDraft.trim()) return
+    setBusyAction(`blocker:${action}`)
+    try {
+      await resolveTriadBlocker({
+        runId: run.id,
+        blockerId: run.activeBlocker.id,
+        action,
+        ...(action === 'apply_decision' ? { decisionText: blockerDecisionDraft.trim() } : {})
+      })
+      setBlockerDecisionDraft('')
+      showToast(
+        action === 'apply_decision'
+          ? '已提交拍板结论，主控正在修订文档并恢复下游'
+          : '已跳过该阻塞步骤',
+        'success'
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '提交决策失败', 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
   return (
     <>
       <SheetHeader showClose>
@@ -454,8 +483,69 @@ function TeamRunDetailContent({
               </div>
             )}
 
+            {/* Active Tier C Triad Blocker Decision Gate */}
+            {!run.pendingApproval && run.activeBlocker && run.activeBlocker.tier === 'tier_c' && (
+              <div className="-mx-4 -mt-4 mb-4 border-b border-[var(--border-whisper)] bg-amber-500/[0.08] px-4 py-3.5 dark:bg-amber-500/[0.14]">
+                <div className="flex items-start gap-2.5">
+                  <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div className="text-xs font-semibold text-amber-800 dark:text-amber-200">
+                      Tier C 阻断待拍板 · {run.activeBlocker.stepTitle}
+                    </div>
+                    <p className="text-xs font-medium text-[var(--text-primary)]">
+                      {run.activeBlocker.title}
+                    </p>
+                    {run.activeBlocker.detail && (
+                      <p className="whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-secondary)]">
+                        {run.activeBlocker.detail}
+                      </p>
+                    )}
+                    <div className="-m-1 p-1">
+                      <input
+                        type="text"
+                        value={blockerDecisionDraft}
+                        onChange={(e) => setBlockerDecisionDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                          if (e.key === 'Enter' && blockerDecisionDraft.trim()) {
+                            e.preventDefault()
+                            void handleResolveTierCBlocker('apply_decision')
+                          }
+                        }}
+                        placeholder="输入你的拍板决定，主控将按此更新三件套契约与实施计划…"
+                        className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={!blockerDecisionDraft.trim() || busyAction !== null}
+                        onClick={() => void handleResolveTierCBlocker('apply_decision')}
+                      >
+                        {busyAction === 'blocker:apply_decision' ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <Check className="size-3.5" />
+                        )}
+                        确认拍板并修订
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleResolveTierCBlocker('skip_step')}
+                      >
+                        跳过此步
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* Active Manual Action Gate */}
-            {!run.pendingApproval && manualWaitingStep && (
+            {!run.pendingApproval && !run.activeBlocker && manualWaitingStep && (
               <div className="-mx-4 -mt-4 mb-4 border-b border-[var(--border-whisper)] bg-amber-500/[0.08] px-4 py-3.5 dark:bg-amber-500/[0.14]">
                 <div className="flex items-start gap-2.5">
                   <Hand className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />

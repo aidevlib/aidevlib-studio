@@ -28,8 +28,10 @@ import type {
   ProviderId,
   ReorderWorkItemEntry,
   ResolveApprovalInput,
+  ResolveQuestionInput,
   SendTurnInput,
   SpecPackageFilter,
+  SpecPackageStage,
   ThreadKind,
   UpdateBotPatch,
   UpdateMilestonePatch,
@@ -59,8 +61,10 @@ import type {
   RejectWorkItemInput,
   ResolveBotEscalationInput,
   ResolveTeamApprovalInput,
+  ResolveTriadBlockerInput,
   SimulateBotInboundInput,
   StartTeamPlanningInput,
+  StartTriadAutopilotInput,
   SwitchTeamStepModelInput,
   UpdatePrototypeShareInput,
   UpdateTeamProjectSettingsInput,
@@ -87,7 +91,7 @@ import {
 import { searchProjectFiles } from '../services/project-files-service'
 import {
   discoverCandidatePlanFiles,
-  parsePlanMarkdown,
+  parsePlanBundle,
   resolveInRepo
 } from '../services/plan-importer'
 import type { PrototypeSharePort } from '../../shared/studio-extension-contract'
@@ -113,6 +117,7 @@ export interface RegisterWorkbenchIpcOptions {
   emitPmEvent: (event: PmSyncEvent) => void
   dataDir: string
   getWindow: () => BrowserWindow | null
+  onThemeChanged?: (theme: AppSettings['theme']) => void
 }
 
 function normalizeRelPath(relPath: string): string {
@@ -182,7 +187,8 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
     emitWorkEvent,
     emitPmEvent,
     dataDir,
-    getWindow
+    getWindow,
+    onThemeChanged
   } = options
 
   const offEngine = engine.onEvent((event) => {
@@ -302,6 +308,9 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
     engine.pinThread(threadId, pinned)
   )
   ipcMain.handle('threads:delete', (_e, threadId: string) => engine.deleteThread(threadId))
+  ipcMain.handle('threads:clearContext', (_e, threadId: string) =>
+    engine.clearThreadContext(threadId)
+  )
   ipcMain.handle('threads:getTranscript', (_e, threadId: string) =>
     engine.getThreadTranscript(threadId)
   )
@@ -311,6 +320,9 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
   ipcMain.handle('chat:stopTurn', (_e, threadId: string) => engine.stopTurn(threadId))
   ipcMain.handle('chat:resolveApproval', (_e, input: ResolveApprovalInput) =>
     engine.resolveApproval(input)
+  )
+  ipcMain.handle('chat:resolveQuestion', (_e, input: ResolveQuestionInput) =>
+    engine.resolveQuestion(input)
   )
 
   // Providers
@@ -403,13 +415,16 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
     }
   })
 
-  ipcMain.handle('plans:discoverFiles', async (_e, projectId: string) => {
-    const project = engine.getProject(projectId)
-    if (!project) {
-      throw new Error(`Project not found: ${projectId}`)
+  ipcMain.handle(
+    'plans:discoverFiles',
+    async (_e, projectId: string, options?: { includeArchived?: boolean }) => {
+      const project = engine.getProject(projectId)
+      if (!project) {
+        throw new Error(`Project not found: ${projectId}`)
+      }
+      return discoverCandidatePlanFiles(project.rootPath, options)
     }
-    return discoverCandidatePlanFiles(project.rootPath)
-  })
+  )
 
   ipcMain.handle('plans:previewFile', async (_e, projectId: string, relPath: string) => {
     const project = engine.getProject(projectId)
@@ -417,9 +432,8 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
       throw new Error(`Project not found: ${projectId}`)
     }
     const normalizedRel = normalizeRelPath(relPath)
-    const absPath = resolveInRepo(project.rootPath, normalizedRel)
-    const markdown = await readFile(absPath, 'utf8')
-    return parsePlanMarkdown(markdown, { sourcePath: normalizedRel })
+    resolveInRepo(project.rootPath, normalizedRel)
+    return parsePlanBundle(project.rootPath, normalizedRel)
   })
 
   ipcMain.handle(
@@ -428,7 +442,7 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
       _e,
       projectId: string,
       relPath: string,
-      importOptions?: { title?: string; activate?: boolean }
+      importOptions?: { title?: string; activate?: boolean; syncSpecPackage?: boolean }
     ): Promise<PlanSyncResult> => {
       const rawResult = await planSyncService.importPlanFromFile(
         projectId,
@@ -449,12 +463,95 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
           updatedAt: rawResult.plan.updatedAt ?? Date.now()
         } satisfies PlanRecord)
 
+      // Link & sync Triad Bundle (spec + impl + accept) with SpecPackage automatically
+      if (importOptions?.syncSpecPackage !== false && fullPlan.sourcePath) {
+        const project = engine.getProject(projectId)
+        if (project) {
+          try {
+            const bundleDoc = await parsePlanBundle(project.rootPath, fullPlan.sourcePath)
+            if (bundleDoc.tier === 'triad' && bundleDoc.bundle) {
+              const implRaw = bundleDoc.bundle.implPath
+                ? await readFile(
+                    resolveInRepo(project.rootPath, bundleDoc.bundle.implPath),
+                    'utf8'
+                  ).catch(() => '')
+                : ''
+              const acceptRaw = bundleDoc.bundle.acceptPath
+                ? await readFile(
+                    resolveInRepo(project.rootPath, bundleDoc.bundle.acceptPath),
+                    'utf8'
+                  ).catch(() => '')
+                : ''
+              const specMd = bundleDoc.specMarkdown ?? ''
+              const stage: SpecPackageStage =
+                bundleDoc.bundle.handoffStatus === 'done'
+                  ? 'archived'
+                  : bundleDoc.bundle.implStatus === 'returned' ||
+                      bundleDoc.bundle.handoffStatus === 'accepting'
+                    ? 'testing'
+                    : bundleDoc.bundle.handoffStatus === 'drafting'
+                      ? 'spec'
+                      : 'implementing'
+
+              const existingSpecs = engine.listSpecPackages(projectId)
+              const matchedSpec = existingSpecs.find(
+                (sp) => sp.planId === fullPlan.id || sp.code === fullPlan.code
+              )
+              const specPackage = matchedSpec
+                ? engine.updateSpecPackage(matchedSpec.id, {
+                    planId: fullPlan.id,
+                    title: fullPlan.title,
+                    summary: fullPlan.goal,
+                    stage,
+                    ...(specMd ? { specMd } : {}),
+                    ...(implRaw ? { planMd: implRaw } : {}),
+                    ...(acceptRaw ? { testMd: acceptRaw } : {})
+                  })
+                : engine.createSpecPackage({
+                    projectId,
+                    planId: fullPlan.id,
+                    code: fullPlan.code,
+                    title: fullPlan.title,
+                    summary: fullPlan.goal,
+                    stage,
+                    specMd,
+                    planMd: implRaw,
+                    testMd: acceptRaw
+                  })
+              if (specPackage) {
+                emitPmEvent({ type: 'spec.updated', projectId, specPackage })
+              }
+            }
+          } catch {
+            // SpecPackage sync is best-effort and must never fail plan import
+          }
+        }
+      }
+
       await planSyncService.watchProjectPlans(projectId)
       emitWorkEvent({ type: 'plan.updated', projectId, plan: fullPlan })
 
       return {
         ...rawResult,
         plan: fullPlan
+      }
+    }
+  )
+
+  ipcMain.handle(
+    'plans:inspectBundle',
+    async (_e, projectId: string, planId: string) => {
+      const project = engine.getProject(projectId)
+      const plan = engine.getPlan(planId)
+      if (!project || !plan || plan.projectId !== projectId || !plan.sourcePath) {
+        return null
+      }
+      const canonicalSourcePath = normalizeRelPath(plan.sourcePath)
+      const parsed = await parsePlanBundle(project.rootPath, canonicalSourcePath)
+      return {
+        ...parsed,
+        planId: plan.id,
+        canonicalSourcePath
       }
     }
   )
@@ -916,6 +1013,12 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
   ipcMain.handle('team:startPlanning', (_e, input: StartTeamPlanningInput) =>
     teamOrchestratorService.startTeamPlanning(input)
   )
+  ipcMain.handle('team:startTriadAutopilot', (_e, input: StartTriadAutopilotInput) =>
+    teamOrchestratorService.startTriadAutopilot(input)
+  )
+  ipcMain.handle('team:resolveTriadBlocker', (_e, input: ResolveTriadBlockerInput) =>
+    teamOrchestratorService.resolveTriadBlocker(input)
+  )
   ipcMain.handle(
     'team:updatePlanStep',
     (_e, runId: string, stepId: string, patch: UpdateTeamStepPatch) =>
@@ -963,9 +1066,13 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
 
   // Settings & external links
   ipcMain.handle('settings:get', () => engine.getAppSettings())
-  ipcMain.handle('settings:update', (_e, patch: Partial<AppSettings>) =>
-    engine.updateAppSettings(patch)
-  )
+  ipcMain.handle('settings:update', (_e, patch: Partial<AppSettings>) => {
+    const updated = engine.updateAppSettings(patch)
+    if (patch.theme !== undefined) {
+      onThemeChanged?.(updated.theme)
+    }
+    return updated
+  })
   ipcMain.handle('shell:openExternal', async (_e, url: string) => {
     if (/^https?:\/\//i.test(url)) {
       await shell.openExternal(url)

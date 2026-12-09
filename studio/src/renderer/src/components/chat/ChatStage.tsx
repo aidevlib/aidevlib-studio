@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, ArrowUpRight, Download, RefreshCw, Sparkles, X } from 'lucide-react'
+import { ArrowDown, ArrowUpRight, Download, MessageSquare, Palette, RefreshCw, Sparkles, X } from 'lucide-react'
+import type { ResolveQuestionInput } from '@aidevlib/agent-chat-engine'
 import { useWorkbenchStore, type CopilotContext } from '@/store/workbench-store'
+import { hasPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { useTeamStore } from '@/store/team-store'
 import { useFollowScroll } from './useFollowScroll'
 import { MessageTurnRow } from './MessageTurnRow'
@@ -50,17 +52,21 @@ export function ChatStage({
   const threads = useWorkbenchStore((s) => s.threads)
   const activeTurns = useWorkbenchStore((s) => s.activeTurns)
   const transcriptLoading = useWorkbenchStore((s) => s.transcriptLoading)
+  const runningThreads = useWorkbenchStore((s) => s.runningThreads)
   const gitStatusByProject = useWorkbenchStore((s) => s.gitStatusByProject)
   const addProjectByDialog = useWorkbenchStore((s) => s.addProjectByDialog)
   const moveThreadToProject = useWorkbenchStore((s) => s.moveThreadToProject)
   const setActiveProjectScope = useWorkbenchStore((s) => s.setActiveProjectScope)
   const seedComposerDraft = useWorkbenchStore((s) => s.seedComposerDraft)
   const resolveApproval = useWorkbenchStore((s) => s.resolveApproval)
+  const resolveQuestion = useWorkbenchStore((s) => s.resolveQuestion)
   const regenerateTurn = useWorkbenchStore((s) => s.regenerateTurn)
   const openSettings = useWorkbenchStore((s) => s.openSettings)
+  const openCreatePrototypeDialog = useWorkbenchStore((s) => s.openCreatePrototypeDialog)
   const refreshProviders = useWorkbenchStore((s) => s.refreshProviders)
   const teamRunsById = useTeamStore((s) => s.runsById)
   const [probingCli, setProbingCli] = useState(false)
+  const prototypeExtEnabled = hasPrototypeExtension()
 
   const installedCliCount = useMemo(
     () => providers.filter((p) => p.installed).length,
@@ -139,6 +145,13 @@ export function ChatStage({
     [resolveApproval]
   )
 
+  const handleResolveQuestion = useCallback(
+    (input: ResolveQuestionInput) => {
+      void resolveQuestion(input)
+    },
+    [resolveQuestion]
+  )
+
   const handleStreamingResize = useCallback(() => {
     requestAnimationFrame(() => followIfPinned())
   }, [followIfPinned])
@@ -170,6 +183,16 @@ export function ChatStage({
       showToast(`已添加工程「${added.name}」并关联当前对话`, 'success')
     }
   }, [activeThreadId, addProjectByDialog, moveThreadToProject])
+
+  const handleOpenNewPrototype = useCallback(() => {
+    const targetId = activeProject?.id ?? projects[0]?.id
+    if (!targetId) {
+      showToast('请先添加一个本地工程后再新建原型设计', 'info')
+      void addProjectByDialog({ createThread: false })
+      return
+    }
+    openCreatePrototypeDialog(targetId)
+  }, [activeProject?.id, addProjectByDialog, openCreatePrototypeDialog, projects])
 
   const showCompactHeader = compact && (Boolean(contextBadge) || Boolean(onExpandToMain))
 
@@ -258,16 +281,44 @@ export function ChatStage({
     return (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center px-4 pb-[10vh]">
         <div className="mb-6 flex flex-col items-center text-center">
-          <div className="mb-3 flex items-center justify-center gap-1.5">
-            <span className="text-xs text-[var(--text-tertiary)]">归属</span>
-            <ProjectScopePicker
-              activeProjectId={activeProject?.id ?? null}
-              onSelectProject={handleSelectProjectScope}
-              onAddProject={handleAddProjectForScope}
-              variant="pill"
-              side="bottom"
-              align="center"
-            />
+          <div className="mb-3 flex flex-wrap items-center justify-center gap-2">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs text-[var(--text-tertiary)]">归属</span>
+              <ProjectScopePicker
+                activeProjectId={activeProject?.id ?? null}
+                onSelectProject={handleSelectProjectScope}
+                onAddProject={handleAddProjectForScope}
+                variant="pill"
+                side="bottom"
+                align="center"
+              />
+            </div>
+
+            {prototypeExtEnabled && (
+              <div
+                role="group"
+                aria-label="创建模式"
+                className="inline-flex items-center gap-0.5 rounded-full bg-[var(--surface-pill)] p-0.5"
+              >
+                <button
+                  type="button"
+                  aria-pressed={true}
+                  className="inline-flex h-7 cursor-default items-center gap-1.5 rounded-full bg-[var(--surface-active)] px-3 text-xs font-medium text-[var(--text-primary)]"
+                >
+                  <MessageSquare className="size-3.5 shrink-0" />
+                  <span>对话</span>
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={false}
+                  onClick={handleOpenNewPrototype}
+                  className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs text-[var(--text-secondary)] transition-[background-color,color] duration-140 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                >
+                  <Palette className="size-3.5 shrink-0" />
+                  <span>原型设计</span>
+                </button>
+              </div>
+            )}
           </div>
 
           <h1 className="text-2xl font-medium tracking-tight text-[var(--text-primary)]">
@@ -287,7 +338,7 @@ export function ChatStage({
         {showZeroCliOnboarding && (
           <div
             data-zero-cli-onboarding
-            className="mb-4 flex w-full max-w-[44rem] flex-wrap items-center justify-between gap-3 border-y border-amber-500/20 bg-amber-500/[0.07] px-4 py-3 text-xs text-amber-900 dark:bg-amber-500/[0.12] dark:text-amber-200"
+            className="mb-4 flex w-full max-w-[var(--wb-chat-max-w,64rem)] flex-wrap items-center justify-between gap-3 border-y border-amber-500/20 bg-amber-500/[0.07] px-4 py-3 text-xs text-amber-900 dark:bg-amber-500/[0.12] dark:text-amber-200"
           >
             <div className="min-w-0 flex-1">
               <div className="font-medium">欢迎使用 · 检测到本机尚未安装 Agent CLI</div>
@@ -335,7 +386,7 @@ export function ChatStage({
 
         <FloatingPillComposer centered onAfterSend={handleAfterSend} />
 
-        <div className="mt-4 flex max-w-[48rem] flex-wrap items-center justify-center gap-2 px-4">
+        <div className="mt-4 flex max-w-[var(--wb-chat-max-w,64rem)] flex-wrap items-center justify-center gap-2 px-4">
           {quickPrompts.map((prompt) => (
             <button
               key={prompt}
@@ -367,7 +418,7 @@ export function ChatStage({
           transcriptLoading && 'opacity-55'
         )}
       >
-        <div className="mx-auto flex w-full max-w-[48rem] flex-col gap-2">
+        <div className={cn('mx-auto flex w-full flex-col gap-2', !compact && 'max-w-[var(--wb-chat-max-w,64rem)]')}>
           {timelineEntries.map((entry) =>
             entry.kind === 'team' ? (
               <TeamPlanCard key={`team:${entry.run.id}`} run={entry.run} />
@@ -376,10 +427,12 @@ export function ChatStage({
                 key={entry.turn.id}
                 turn={entry.turn}
                 isLatestAssistant={entry.turn.id === lastAssistantId}
+                isThreadRunning={Boolean(activeThreadId && runningThreads[activeThreadId])}
                 onCopyText={handleCopyText}
                 onReusePrompt={handleReusePrompt}
                 onRegenerate={handleRegenerate}
                 onResolveApproval={handleResolveApproval}
+                onResolveQuestion={handleResolveQuestion}
                 onStreamingResize={handleStreamingResize}
               />
             )

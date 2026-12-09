@@ -41,6 +41,7 @@ export interface KanbanBoardViewProps {
   host: WorkbenchModuleHostApi
   launchingWorkItemIds: Record<string, boolean>
   teamRunsByWorkItemId: Record<string, TeamRunRecord>
+  unmetDepsByItemId?: Record<string, string[]>
   onlyBlocked: boolean
   isRefreshing: boolean
   onExitBlockedOnly: () => void
@@ -50,6 +51,7 @@ export interface KanbanBoardViewProps {
   onMoveStatus: (item: WorkItemRecord, nextStatus: WorkItemStatus) => void
   onDelete: (item: WorkItemRecord) => void
   onLaunchAgent: (item: WorkItemRecord) => void
+  onLaunchPlanPreflight?: (item: WorkItemRecord) => void
   onLaunchTeam: (item: WorkItemRecord) => void
 }
 
@@ -65,6 +67,7 @@ interface KanbanLaneColumnProps {
   host: WorkbenchModuleHostApi
   launchingWorkItemIds: Record<string, boolean>
   teamRunsByWorkItemId: Record<string, TeamRunRecord>
+  unmetDepsByItemId?: Record<string, string[]>
   isDraggingAny: boolean
   onCreateInLane: (status: BoardLaneStatus) => void
   onOpenDetail: (id: string) => void
@@ -72,6 +75,7 @@ interface KanbanLaneColumnProps {
   onMoveStatus: (item: WorkItemRecord, nextStatus: WorkItemStatus) => void
   onDelete: (item: WorkItemRecord) => void
   onLaunchAgent: (item: WorkItemRecord) => void
+  onLaunchPlanPreflight?: (item: WorkItemRecord) => void
   onLaunchTeam: (item: WorkItemRecord) => void
 }
 
@@ -81,6 +85,7 @@ function KanbanLaneColumn({
   host,
   launchingWorkItemIds,
   teamRunsByWorkItemId,
+  unmetDepsByItemId,
   isDraggingAny,
   onCreateInLane,
   onOpenDetail,
@@ -88,6 +93,7 @@ function KanbanLaneColumn({
   onMoveStatus,
   onDelete,
   onLaunchAgent,
+  onLaunchPlanPreflight,
   onLaunchTeam
 }: KanbanLaneColumnProps): React.JSX.Element {
   const { setNodeRef, isOver } = useDroppable({ id: status })
@@ -139,11 +145,13 @@ function KanbanLaneColumn({
             host={host}
             isLaunching={Boolean(launchingWorkItemIds[item.id])}
             teamRun={teamRunsByWorkItemId[item.id] ?? null}
+            unmetDeps={unmetDepsByItemId?.[item.id]}
             onOpenDetail={onOpenDetail}
             onOpenTeamRun={onOpenTeamRun}
             onMoveStatus={onMoveStatus}
             onDelete={onDelete}
             onLaunchAgent={onLaunchAgent}
+            onLaunchPlanPreflight={onLaunchPlanPreflight}
             onLaunchTeam={onLaunchTeam}
           />
         ))}
@@ -164,6 +172,7 @@ export function KanbanBoardView({
   host,
   launchingWorkItemIds,
   teamRunsByWorkItemId,
+  unmetDepsByItemId,
   onlyBlocked,
   isRefreshing,
   onExitBlockedOnly,
@@ -173,6 +182,7 @@ export function KanbanBoardView({
   onMoveStatus,
   onDelete,
   onLaunchAgent,
+  onLaunchPlanPreflight,
   onLaunchTeam
 }: KanbanBoardViewProps): React.JSX.Element {
   const [activeDragId, setActiveDragId] = useState<string | null>(null)
@@ -289,11 +299,13 @@ export function KanbanBoardView({
                   draggable={false}
                   isLaunching={Boolean(launchingWorkItemIds[item.id])}
                   teamRun={teamRunsByWorkItemId[item.id] ?? null}
+                  unmetDeps={unmetDepsByItemId?.[item.id]}
                   onOpenDetail={onOpenDetail}
                   onOpenTeamRun={onOpenTeamRun}
                   onMoveStatus={onMoveStatus}
                   onDelete={onDelete}
                   onLaunchAgent={onLaunchAgent}
+                  onLaunchPlanPreflight={onLaunchPlanPreflight}
                   onLaunchTeam={onLaunchTeam}
                 />
               ))}
@@ -326,6 +338,7 @@ export function KanbanBoardView({
             host={host}
             launchingWorkItemIds={launchingWorkItemIds}
             teamRunsByWorkItemId={teamRunsByWorkItemId}
+            unmetDepsByItemId={unmetDepsByItemId}
             isDraggingAny={activeDragId !== null}
             onCreateInLane={onCreateInLane}
             onOpenDetail={onOpenDetail}
@@ -333,6 +346,7 @@ export function KanbanBoardView({
             onMoveStatus={onMoveStatus}
             onDelete={onDelete}
             onLaunchAgent={onLaunchAgent}
+            onLaunchPlanPreflight={onLaunchPlanPreflight}
             onLaunchTeam={onLaunchTeam}
           />
         ))}
@@ -345,12 +359,14 @@ export function KanbanBoardView({
             host={host}
             isLaunching={Boolean(launchingWorkItemIds[activeDragItem.id])}
             teamRun={teamRunsByWorkItemId[activeDragItem.id] ?? null}
+            unmetDeps={unmetDepsByItemId?.[activeDragItem.id]}
             isOverlay
             onOpenDetail={onOpenDetail}
             onOpenTeamRun={onOpenTeamRun}
             onMoveStatus={onMoveStatus}
             onDelete={onDelete}
             onLaunchAgent={onLaunchAgent}
+            onLaunchPlanPreflight={onLaunchPlanPreflight}
             onLaunchTeam={onLaunchTeam}
           />
         ) : null}

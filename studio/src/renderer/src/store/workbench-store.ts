@@ -4,6 +4,7 @@ import { useAccountStore } from './account-store'
 import type {
   AppSettings,
   ChatAttachment,
+  ClearThreadContextResult,
   EffortLevel,
   EngineStreamEvent,
   ModelOption,
@@ -12,6 +13,7 @@ import type {
   PrototypeRecord,
   ProviderId,
   ProviderProbeInfo,
+  ResolveQuestionInput,
   ThreadRecord,
   TurnItemRecord,
   TurnRecord
@@ -23,6 +25,7 @@ import {
   type RightDrawerTab as CoreRightDrawerTab
 } from '@/modules/module-registry'
 import { KeyedEntityStore } from './keyed-entity-store'
+import { syncDocumentWindowChromeInsets } from '@/lib/window-chrome'
 
 /**
  * Temporary compatibility alias: includes `'copilot'` ONLY until `pane-redesign`
@@ -31,7 +34,7 @@ import { KeyedEntityStore } from './keyed-entity-store'
  * never stores `'copilot'`.
  */
 export type RightDrawerTab = CoreRightDrawerTab | 'copilot'
-export type CommandCenterTab = 'overview' | 'specs' | 'roles' | 'bots'
+export type CommandCenterTab = 'overview' | 'specs' | 'roles' | 'bots' | 'board'
 export type { CopilotContext, CoreRightDrawerTab, ProjectPluginId }
 
 /** High-frequency streaming TurnItems live outside Zustand so only the active row re-renders. */
@@ -101,6 +104,7 @@ interface WorkbenchState {
 
   runningThreads: Record<string, boolean>
   pendingApprovalThreads: Record<string, number>
+  pendingQuestionThreads: Record<string, number>
 
   sidebarOpen: boolean
   projectsSectionOpen: boolean
@@ -156,7 +160,9 @@ interface WorkbenchState {
 
   sendTurn: (text: string, attachments?: ChatAttachment[]) => Promise<void>
   stopActiveTurn: () => Promise<void>
+  clearActiveThreadContext: () => Promise<ClearThreadContextResult>
   resolveApproval: (threadId: string, requestId: string, optionId: string) => Promise<void>
+  resolveQuestion: (input: ResolveQuestionInput) => Promise<void>
   regenerateTurn: (assistantTurnId: string) => Promise<void>
 
   refreshProviders: () => Promise<void>
@@ -202,7 +208,7 @@ interface WorkbenchState {
   reopenOnboarding: () => void
   setSearchDialogOpen: (open: boolean) => void
   openPrototypeStudio: (projectId?: string, prototypeId?: string) => void
-  openCreatePrototypeDialog: (projectId?: string) => void
+  openCreatePrototypeDialog: (projectId?: string) => boolean
   closeCreatePrototypeDialog: () => void
   openPrototypeByThreadId: (projectId: string, threadId: string) => Promise<void>
   closePrototypeStudio: () => void
@@ -235,6 +241,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   defaultEffort: 'high',
   sendKey: 'enter',
   fontSize: 'default',
+  chatWidth: 'wide',
+  showContextUsage: true,
   showHiddenFiles: false,
   codeWordWrap: false
 }
@@ -252,6 +260,21 @@ export function applyDocumentFontSize(fontSize: AppSettings['fontSize']): void {
     '--wb-prose-size',
     fontSize === 'comfortable' ? '16px' : '15px'
   )
+}
+
+export function applyDocumentChatWidth(chatWidth: AppSettings['chatWidth']): void {
+  if (typeof document === 'undefined') return
+  const rootStyle = document.documentElement.style
+  if (chatWidth === 'standard') {
+    rootStyle.setProperty('--wb-chat-max-w', '48rem')
+    rootStyle.setProperty('--wb-composer-max-w', '48rem')
+  } else if (chatWidth === 'full') {
+    rootStyle.setProperty('--wb-chat-max-w', 'min(92rem, 100%)')
+    rootStyle.setProperty('--wb-composer-max-w', 'min(68rem, 100%)')
+  } else {
+    rootStyle.setProperty('--wb-chat-max-w', '64rem')
+    rootStyle.setProperty('--wb-composer-max-w', '64rem')
+  }
 }
 
 const ONBOARDING_STORAGE_KEY = 'aidevlib:workbench:onboarding-completed:v1'
@@ -415,6 +438,7 @@ function isEligibleEmptyChatCandidate(
     | 'activeTurns'
     | 'runningThreads'
     | 'pendingApprovalThreads'
+    | 'pendingQuestionThreads'
     | 'turnCountByThread'
   >
 ): boolean {
@@ -424,6 +448,7 @@ function isEligibleEmptyChatCandidate(
   if ((thread.projectId ?? null) !== (targetProjectId ?? null)) return false
   if (state.runningThreads[thread.id]) return false
   if ((state.pendingApprovalThreads[thread.id] ?? 0) > 0) return false
+  if ((state.pendingQuestionThreads[thread.id] ?? 0) > 0) return false
   if (state.activeThreadId === thread.id && state.activeTurns.length > 0) return false
   const knownCount = state.turnCountByThread[thread.id]
   if (knownCount !== undefined && knownCount > 0) return false
@@ -432,13 +457,18 @@ function isEligibleEmptyChatCandidate(
 }
 
 function mergeKnownTurnCount(
-  state: Pick<WorkbenchState, 'runningThreads' | 'pendingApprovalThreads' | 'turnCountByThread'>,
+  state: Pick<
+    WorkbenchState,
+    'runningThreads' | 'pendingApprovalThreads' | 'pendingQuestionThreads' | 'turnCountByThread'
+  >,
   threadId: string,
   fetchedCount: number
 ): number {
   const existingKnown = state.turnCountByThread[threadId]
   const hasLiveTurn =
-    Boolean(state.runningThreads[threadId]) || (state.pendingApprovalThreads[threadId] ?? 0) > 0
+    Boolean(state.runningThreads[threadId]) ||
+    (state.pendingApprovalThreads[threadId] ?? 0) > 0 ||
+    (state.pendingQuestionThreads[threadId] ?? 0) > 0
   if (fetchedCount === 0 && (hasLiveTurn || (existingKnown !== undefined && existingKnown > 0))) {
     return Math.max(existingKnown ?? 0, 1)
   }
@@ -573,6 +603,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   runningThreads: {},
   pendingApprovalThreads: {},
+  pendingQuestionThreads: {},
 
   sidebarOpen: true,
   projectsSectionOpen: true,
@@ -607,6 +638,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const data = await window.workbenchApi.bootstrap()
     applyDocumentTheme(data.settings.theme)
     applyDocumentFontSize(data.settings.fontSize)
+    applyDocumentChatWidth(data.settings.chatWidth)
+    syncDocumentWindowChromeInsets(data.platform)
 
     const prefMap: Record<string, ProjectPreference> = {}
     for (const pref of data.preferences) {
@@ -820,7 +853,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         return { turnCountByThread: nextTurnCountByThread }
       }
       const hasLiveTurn =
-        Boolean(s.runningThreads[threadId]) || (s.pendingApprovalThreads[threadId] ?? 0) > 0
+        Boolean(s.runningThreads[threadId]) ||
+        (s.pendingApprovalThreads[threadId] ?? 0) > 0 ||
+        (s.pendingQuestionThreads[threadId] ?? 0) > 0
       return {
         turnCountByThread: nextTurnCountByThread,
         activeTurns: transcript
@@ -1071,8 +1106,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     await window.workbenchApi.stopTurn(activeThreadId)
   },
 
+  clearActiveThreadContext: async () => {
+    const { activeThreadId } = get()
+    if (!activeThreadId) {
+      return { cleared: false, dividerTurn: null, reason: 'empty' }
+    }
+    return window.workbenchApi.clearThreadContext(activeThreadId)
+  },
+
   resolveApproval: async (threadId, requestId, optionId) => {
     await window.workbenchApi.resolveApproval({ threadId, requestId, optionId })
+  },
+
+  resolveQuestion: async (input) => {
+    await window.workbenchApi.resolveQuestion(input)
   },
 
   regenerateTurn: async (assistantTurnId) => {
@@ -1131,6 +1178,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const updated = await window.workbenchApi.updateAppSettings(patch)
     applyDocumentTheme(updated.theme)
     applyDocumentFontSize(updated.fontSize)
+    applyDocumentChatWidth(updated.chatWidth)
     set({ settings: updated })
   },
 
@@ -1448,14 +1496,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
   openCreatePrototypeDialog: (projectId) => {
-    if (!useAccountStore.getState().ensureFeatureAccess('prototype-agent')) return
+    if (!useAccountStore.getState().ensureFeatureAccess('prototype-agent')) return false
     const state = get()
     const targetProjectId = projectId ?? state.activeProjectId ?? state.projects[0]?.id ?? null
-    if (!targetProjectId) return
+    if (!targetProjectId) return false
     set({
       createPrototypeDialogOpen: true,
       createPrototypeTargetProjectId: targetProjectId
     })
+    return true
   },
   closeCreatePrototypeDialog: () =>
     set({
@@ -1819,12 +1868,84 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         return
       }
 
+      case 'question.requested': {
+        turnItemStore.set(event.item.id, event.item)
+        set((s) => {
+          const count = (s.pendingQuestionThreads[event.threadId] ?? 0) + 1
+          const nextTurns =
+            s.activeThreadId === event.threadId
+              ? s.activeTurns.map((t) =>
+                  t.id === event.turnId && !t.itemIds.includes(event.item.id)
+                    ? { ...t, itemIds: [...t.itemIds, event.item.id] }
+                    : t
+                )
+              : s.activeTurns
+          return {
+            pendingQuestionThreads: { ...s.pendingQuestionThreads, [event.threadId]: count },
+            activeTurns: nextTurns
+          }
+        })
+        return
+      }
+
+      case 'question.resolved': {
+        turnItemStore.set(event.item.id, event.item)
+        set((s) => {
+          const nextCount = Math.max(0, (s.pendingQuestionThreads[event.threadId] ?? 1) - 1)
+          const nextMap = { ...s.pendingQuestionThreads }
+          if (nextCount === 0) {
+            delete nextMap[event.threadId]
+          } else {
+            nextMap[event.threadId] = nextCount
+          }
+          return { pendingQuestionThreads: nextMap }
+        })
+        return
+      }
+
+      case 'turn.usage': {
+        if (state.activeThreadId === event.threadId) {
+          set((s) => ({
+            activeTurns: s.activeTurns.map((t) =>
+              t.id === event.turnId ? { ...t, usage: event.usage } : t
+            )
+          }))
+        }
+        return
+      }
+
+      case 'thread.context_cleared': {
+        set((s) => {
+          const isCurrent = s.activeThreadId === event.threadId
+          const alreadyPresent =
+            isCurrent && s.activeTurns.some((t) => t.id === event.dividerTurn.id)
+          const nextActiveTurns =
+            isCurrent && !alreadyPresent
+              ? [...s.activeTurns, { ...event.dividerTurn, itemIds: [] }]
+              : s.activeTurns
+          const nextCount = isCurrent
+            ? nextActiveTurns.length
+            : (s.turnCountByThread[event.threadId] ?? 0) + 1
+          return {
+            turnCountByThread: {
+              ...s.turnCountByThread,
+              [event.threadId]: nextCount
+            },
+            ...(isCurrent ? { activeTurns: nextActiveTurns } : {})
+          }
+        })
+        return
+      }
+
       case 'turn.completed': {
         set((s) => {
           const nextRunning = { ...s.runningThreads }
           delete nextRunning[event.threadId]
+          const nextPendingQuestions = { ...s.pendingQuestionThreads }
+          delete nextPendingQuestions[event.threadId]
           return {
             runningThreads: nextRunning,
+            pendingQuestionThreads: nextPendingQuestions,
             ...(s.activeThreadId === event.threadId
               ? {
                   activeTurns: s.activeTurns.map((t) =>
@@ -1854,8 +1975,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         set((s) => {
           const nextRunning = { ...s.runningThreads }
           delete nextRunning[event.threadId]
+          const nextPendingQuestions = { ...s.pendingQuestionThreads }
+          delete nextPendingQuestions[event.threadId]
           return {
             runningThreads: nextRunning,
+            pendingQuestionThreads: nextPendingQuestions,
             ...(s.activeThreadId === event.threadId
               ? {
                   activeTurns: s.activeTurns.map((t) =>

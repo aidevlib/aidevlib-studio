@@ -26,6 +26,7 @@ function SearchChatsDialogBody({ onClose }: { onClose: () => void }): React.JSX.
   const activeThreadId = useWorkbenchStore((s) => s.activeThreadId)
   const runningThreads = useWorkbenchStore((s) => s.runningThreads)
   const pendingApprovalThreads = useWorkbenchStore((s) => s.pendingApprovalThreads)
+  const pendingQuestionThreads = useWorkbenchStore((s) => s.pendingQuestionThreads)
 
   const selectThread = useWorkbenchStore((s) => s.selectThread)
   const openPrototypeStudio = useWorkbenchStore((s) => s.openPrototypeStudio)
@@ -343,7 +344,9 @@ function SearchChatsDialogBody({ onClose }: { onClose: () => void }): React.JSX.
                     const isActive = itemIndex === clampedIndex
                     const isCurrent = thread.id === activeThreadId
                     const isRunning = Boolean(runningThreads[thread.id])
-                    const waitingApproval = (pendingApprovalThreads[thread.id] ?? 0) > 0
+                    const waitingApproval =
+                      (pendingApprovalThreads[thread.id] ?? 0) > 0 ||
+                      (pendingQuestionThreads[thread.id] ?? 0) > 0
                     const scopeLabel = thread.projectId
                       ? projectNameById.get(thread.projectId)
                       : '通用对话'

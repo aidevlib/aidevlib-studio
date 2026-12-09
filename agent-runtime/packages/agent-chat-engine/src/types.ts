@@ -817,19 +817,26 @@ export interface ChatAttachment {
   sizeBytes?: number
 }
 
+export type TurnRole = 'user' | 'assistant' | 'system'
+
+export type ChatWidthPreset = 'standard' | 'wide' | 'full'
+
 export type TurnStatus = 'streaming' | 'completed' | 'stopped' | 'error'
 
 export interface TurnUsage {
   inputTokens?: number
   outputTokens?: number
   cachedInputTokens?: number
+  cacheCreationInputTokens?: number
+  contextTokens?: number
+  contextWindow?: number
 }
 
 export interface TurnRecord {
   id: string
   threadId: string
   seq: number
-  role: 'user' | 'assistant'
+  role: TurnRole
   provider: ProviderId | null
   modelId: string | null
   effort: EffortLevel | null
@@ -842,7 +849,7 @@ export interface TurnRecord {
   completedAt: number | null
 }
 
-export type TurnItemKind = 'text' | 'thinking' | 'tool_call' | 'approval' | 'error'
+export type TurnItemKind = 'text' | 'thinking' | 'tool_call' | 'approval' | 'question' | 'error'
 
 export type TurnItemStatus =
   | 'streaming'
@@ -850,7 +857,9 @@ export type TurnItemStatus =
   | 'completed'
   | 'error'
   | 'waiting_approval'
+  | 'waiting_question'
   | 'denied'
+  | 'cancelled'
 
 export interface ApprovalOption {
   id: string
@@ -884,6 +893,46 @@ export interface ApprovalMeta {
   decisionLabel?: string
 }
 
+export interface QuestionOption {
+  id: string
+  label: string
+  description?: string
+  recommended?: boolean
+}
+
+export interface QuestionField {
+  id: string
+  header?: string
+  prompt: string
+  multiSelect: boolean
+  options: QuestionOption[]
+  allowOther?: boolean
+  required?: boolean
+  placeholder?: string
+  allowEmpty?: boolean
+  defaultValue?: string
+}
+
+export interface QuestionAnswer {
+  questionId: string
+  optionIds: string[]
+  otherText?: string
+}
+
+export interface QuestionAnswerSummaryEntry {
+  prompt: string
+  answerText: string
+}
+
+export interface QuestionRequestMeta {
+  requestId: string
+  title?: string
+  questions: QuestionField[]
+  answers?: QuestionAnswer[]
+  cancelled?: boolean
+  answerSummary?: QuestionAnswerSummaryEntry[]
+}
+
 export interface TurnItemRecord {
   id: string
   turnId: string
@@ -907,8 +956,16 @@ export interface AppSettings {
   defaultEffort: EffortLevel | null
   sendKey: 'enter' | 'mod-enter'
   fontSize: 'default' | 'comfortable'
+  chatWidth: ChatWidthPreset
+  showContextUsage: boolean
   showHiddenFiles: boolean
   codeWordWrap: boolean
+}
+
+export interface ClearThreadContextResult {
+  cleared: boolean
+  dividerTurn: TurnRecord | null
+  reason?: 'empty' | 'running'
 }
 
 export type SlashCommandCategory = 'skill' | 'agent' | 'workbench'
@@ -930,6 +987,8 @@ export interface SlashCommandItem {
   inputHint?: string
 }
 
+export type TurnExecutionMode = 'default' | 'plan'
+
 export interface SendTurnInput {
   threadId: string
   text: string
@@ -937,12 +996,20 @@ export interface SendTurnInput {
   provider?: ProviderId
   modelId?: string | null
   effort?: EffortLevel | null
+  executionMode?: TurnExecutionMode
 }
 
 export interface ResolveApprovalInput {
   threadId: string
   requestId: string
   optionId: string
+}
+
+export interface ResolveQuestionInput {
+  threadId: string
+  requestId: string
+  answers?: QuestionAnswer[]
+  cancelled?: boolean
 }
 
 export type EngineStreamEvent =
@@ -973,6 +1040,20 @@ export type EngineStreamEvent =
       item: TurnItemRecord
     }
   | {
+      type: 'question.requested'
+      threadId: string
+      turnId: string
+      item: TurnItemRecord
+      question: QuestionRequestMeta
+    }
+  | {
+      type: 'question.resolved'
+      threadId: string
+      turnId: string
+      requestId: string
+      item: TurnItemRecord
+    }
+  | {
       type: 'turn.completed'
       threadId: string
       turnId: string
@@ -986,6 +1067,17 @@ export type EngineStreamEvent =
       turnId: string
       message: string
       recoverable: boolean
+    }
+  | {
+      type: 'turn.usage'
+      threadId: string
+      turnId: string
+      usage: TurnUsage
+    }
+  | {
+      type: 'thread.context_cleared'
+      threadId: string
+      dividerTurn: TurnRecord
     }
   | {
       type: 'thread.updated'

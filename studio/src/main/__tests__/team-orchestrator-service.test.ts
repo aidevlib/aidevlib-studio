@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -41,6 +41,7 @@ import {
   extractTeamPlanFromMarkdown,
   isSafeVerifyCommand,
   mergeTokenUsage,
+  parseAcceptanceOutcomeDirectives,
   parseWorkerBoardDirectives,
   resolveEffortForCostProfile,
   type TeamOrchestratorEngine
@@ -128,6 +129,8 @@ function createMockEngine(projectRoot: string): MockEngineHarness {
     defaultModelId: 'claude-opus-4-6',
     defaultEffort: 'high',
     fontSize: 'default',
+    chatWidth: 'wide',
+    showContextUsage: true,
     showHiddenFiles: false,
     codeWordWrap: true
   }
@@ -193,6 +196,13 @@ function createMockEngine(projectRoot: string): MockEngineHarness {
       plans.set(plan.id, plan)
       return plan
     },
+    getPlan: (planId) => plans.get(planId) ?? null,
+    listWorkItems: (projectId, filter) =>
+      Array.from(workItems.values()).filter((wi) => {
+        if (wi.projectId !== projectId) return false
+        if (filter?.planId !== undefined && wi.planId !== filter.planId) return false
+        return true
+      }),
     createWorkItem: (input: CreateWorkItemInput) => {
       const now = Date.now()
       const wi: WorkItemRecord = {
@@ -1550,6 +1560,398 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
     expect(reviewingRun.budgetPaused).toBe(false)
     expect(reviewingRun.steps[1]?.status).toBe('running')
     expect(harness.workItems.get(reviewingRun.workItemId!)?.status).toBe('in_review')
+
+    service.dispose()
+  })
+})
+
+describe('P2-C Triad Autopilot & Tiered Blocker Triage Engine', () => {
+  const createdTempDirs: string[] = []
+  const makeTriadRepo = (): { root: string; implRelPath: string } => {
+    const root = mkdtempSync(join(tmpdir(), 'wb-p2c-triad-'))
+    createdTempDirs.push(root)
+    const plansDir = join(root, '.coding', 'plans')
+    mkdirSync(plansDir, { recursive: true })
+
+    writeFileSync(
+      join(plansDir, 'demo-triad.md'),
+      ['---', 'plan_format: 3', 'handoff_status: ready', '---', '# Demo Triad', '', '## 目标', '三角色自动闭环测试'].join('\n'),
+      'utf8'
+    )
+    const implRelPath = '.coding/plans/demo-triad-impl.md'
+    writeFileSync(
+      join(root, implRelPath),
+      [
+        '---',
+        'status: active',
+        'plan: .coding/plans/demo-triad.md',
+        '---',
+        '# Demo Impl',
+        '',
+        '## 1. 任务包',
+        '- [ ] **T1** Core Auth',
+        '  - 修改：`apps/server/src/auth.ts`',
+        '  - 冒烟：AC-01',
+        '- [ ] **T2** UI Settings',
+        '  - 修改：`apps/web/src/settings.tsx`',
+        '  - 冒烟：AC-02',
+        '- [ ] **T3** Integration Route',
+        '  - 依赖：T1',
+        '  - 新增：`apps/server/src/routes.ts`'
+      ].join('\n'),
+      'utf8'
+    )
+    writeFileSync(
+      join(plansDir, 'demo-triad-accept.md'),
+      [
+        '# Demo Accept',
+        '',
+        '### AC-01 [API][P0] Auth passes',
+        '- 期望：返回 200',
+        '### AC-02 [UI][P1] UI renders',
+        '- 期望：正常显示'
+      ].join('\n'),
+      'utf8'
+    )
+    return { root, implRelPath }
+  }
+
+  afterEach(() => {
+    while (createdTempDirs.length > 0) {
+      const dir = createdTempDirs.pop()
+      if (dir) rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('parses [blocked:tier_*] and [ac:AC-xx:status] directives outside fenced blocks', () => {
+    const blockedDirs = parseWorkerBoardDirectives([
+      '```',
+      '@lead [blocked:tier_c] sample inside fence',
+      '```',
+      '@lead [blocked:tier_a] 漏列文件 packages/shared/index.ts',
+      '@lead [blocked:tier_b] 需要微调 packages/api/transport.ts 接口'
+    ].join('\n'))
+    expect(blockedDirs).toHaveLength(2)
+    expect(blockedDirs[0]).toMatchObject({ kind: 'blocked', blockerTier: 'tier_a' })
+    expect(blockedDirs[1]).toMatchObject({ kind: 'blocked', blockerTier: 'tier_b' })
+
+    const outcomes = parseAcceptanceOutcomeDirectives([
+      '```',
+      '[ac:AC-99:failed] ignored inside fence',
+      '```',
+      '- [ac:AC-01:passed] api 200 verified',
+      '[AC-02:limited] headless browser skipped'
+    ].join('\n'))
+    expect(outcomes).toEqual([
+      { code: 'AC-01', status: 'passed', evidence: 'api 200 verified' },
+      { code: 'AC-02', status: 'limited', evidence: 'headless browser skipped' }
+    ])
+  })
+
+  it('compiles Triad bundle deterministically with read-only preflight/verifier and auto-heals Tier A blockers with repeat circuit breaker', async () => {
+    const { root, implRelPath } = makeTriadRepo()
+    const harness = createMockEngine(root)
+    const store = new TeamCollabStore(root)
+    const plan = harness.engine.createPlan({
+      projectId: 'proj_1',
+      code: 'DEMO-1',
+      title: 'Demo Triad',
+      sourcePath: implRelPath
+    })
+    const syncCalls: string[] = []
+    const acceptWrites: Array<{ planId: string; count: number }> = []
+    const service = new TeamOrchestratorService({
+      engine: harness.engine,
+      store,
+      gitService: { getHeadCommit: async () => 'base-1', getWorkingDiffStats: async () => [] },
+      planSyncService: {
+        syncPlanFromFile: async (_pid, planId) => {
+          syncCalls.push(planId)
+          return {}
+        },
+        writeWorkItemStatusToFile: async () => ({}),
+        writeAcceptanceEvidenceToFile: async (_pid, planId, outcomes) => {
+          acceptWrites.push({ planId, count: outcomes.length })
+          return { updatedCount: outcomes.length, acceptPath: '.coding/plans/demo-triad-accept.md' }
+        }
+      },
+      onTeamEvent: () => {},
+      onWorkEvent: () => {}
+    })
+
+    const run = await service.startTriadAutopilot({
+      projectId: 'proj_1',
+      planId: plan.id,
+      executionMode: 'auto',
+      policy: {
+        runPreflight: true,
+        autoHealTierA: true,
+        maxAutoHealPerStep: 2
+      }
+    })
+
+    // 1. Step 0 (preflight) launched in strict read-only executionMode: 'plan'
+    expect(run.steps.map((s) => s.id)).toEqual([
+      'step-preflight',
+      'step-t1',
+      'step-t2',
+      'step-t3',
+      'step-verify'
+    ])
+    const preflightTurn = harness.sentTurns[0]!
+    expect(preflightTurn.executionMode).toBe('plan')
+
+    // Complete Step 0 -> T1 and T2 (disjoint files) MUST start in parallel while T3 waits on T1!
+    harness.setTranscriptReply(preflightTurn.threadId, '[done] 预检通过')
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: preflightTurn.threadId,
+      turnId: preflightTurn.turnId,
+      status: 'completed',
+      durationMs: 40,
+      usage: null
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    let liveRun = service.getTeamRun(run.id)!
+    const stepT1 = liveRun.steps.find((s) => s.id === 'step-t1')!
+    const stepT2 = liveRun.steps.find((s) => s.id === 'step-t2')!
+    const stepT3 = liveRun.steps.find((s) => s.id === 'step-t3')!
+    expect(stepT1.status).toBe('running')
+    expect(stepT2.status).toBe('running')
+    expect(stepT3.status).toBe('pending')
+
+    // 2. T1 hits Tier A blocker -> Lead auto-heals -> syncPlanFromFile -> T1 retries and completes!
+    const t1Turn1 = harness.sentTurns.find((t) => t.threadId === stepT1.threadId)!
+    harness.setTranscriptReply(stepT1.threadId!, '@lead [blocked:tier_a] 漏列文件 apps/server/src/helper.ts')
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: stepT1.threadId!,
+      turnId: t1Turn1.turnId,
+      status: 'completed',
+      durationMs: 30,
+      usage: null
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Lead received Tier A heal turn on coordinatorThreadId
+    const leadHealTurn = harness.sentTurns[harness.sentTurns.length - 1]!
+    expect(leadHealTurn.threadId).toBe(liveRun.coordinatorThreadId)
+    expect(leadHealTurn.executionMode).toBe('default')
+    harness.setTranscriptReply(leadHealTurn.threadId, '[done] 已补充漏列文件路径')
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: leadHealTurn.threadId,
+      turnId: leadHealTurn.turnId,
+      status: 'completed',
+      durationMs: 25,
+      usage: null
+    })
+    await new Promise((r) => setTimeout(r, 30))
+    expect(syncCalls).toEqual([plan.id])
+
+    liveRun = service.getTeamRun(run.id)!
+    expect(liveRun.steps.find((s) => s.id === 'step-t1')?.autoHealCount).toBe(1)
+
+    // Repeat identical blocker hash -> repeat circuit breaker escalates to Tier C awaiting_manual!
+    const t1Turn2 = harness.sentTurns[harness.sentTurns.length - 1]!
+    harness.setTranscriptReply(stepT1.threadId!, '@lead [blocked:tier_a] 漏列文件 apps/server/src/helper.ts')
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: stepT1.threadId!,
+      turnId: t1Turn2.turnId,
+      status: 'completed',
+      durationMs: 20,
+      usage: null
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    liveRun = service.getTeamRun(run.id)!
+    expect(liveRun.activeBlocker?.tier).toBe('tier_c')
+    expect(liveRun.steps.find((s) => s.id === 'step-t1')?.status).toBe('awaiting_manual')
+
+    // Independent parallel T2 STILL completes even while T1 is awaiting_manual!
+    const t2Turn = harness.sentTurns.find((t) => t.threadId === stepT2.threadId)!
+    harness.setTranscriptReply(stepT2.threadId!, '[done] T2 UI 完成')
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: stepT2.threadId!,
+      turnId: t2Turn.turnId,
+      status: 'completed',
+      durationMs: 20,
+      usage: null
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    liveRun = service.getTeamRun(run.id)!
+    expect(liveRun.steps.find((s) => s.id === 'step-t2')?.status).toBe('completed')
+    expect(liveRun.steps.find((s) => s.id === 'step-t3')?.status).toBe('pending')
+
+    // Human resolves Tier C blocker -> Lead revises -> T1 completes -> T3 completes -> Verifier runs in plan mode & writes AC outcomes!
+    await service.resolveTriadBlocker({
+      runId: run.id,
+      blockerId: liveRun.activeBlocker!.id,
+      action: 'apply_decision',
+      decisionText: '确认允许新增 helper.ts'
+    })
+    const reviseTurn = harness.sentTurns[harness.sentTurns.length - 1]!
+    harness.setTranscriptReply(reviseTurn.threadId, '[done] 已按拍板更新契约')
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: reviseTurn.threadId,
+      turnId: reviseTurn.turnId,
+      status: 'completed',
+      durationMs: 20,
+      usage: null
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    const t1Turn3 = harness.sentTurns[harness.sentTurns.length - 1]!
+    harness.setTranscriptReply(t1Turn3.threadId, '[done] T1 已完成')
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: t1Turn3.threadId,
+      turnId: t1Turn3.turnId,
+      status: 'completed',
+      durationMs: 20,
+      usage: null
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Now T3 starts
+    liveRun = service.getTeamRun(run.id)!
+    const t3Thread = liveRun.steps.find((s) => s.id === 'step-t3')!.threadId!
+    const t3Turn = harness.sentTurns.find((t) => t.threadId === t3Thread)!
+    harness.setTranscriptReply(t3Thread, '[done] T3 完成')
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: t3Thread,
+      turnId: t3Turn.turnId,
+      status: 'completed',
+      durationMs: 20,
+      usage: null
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Finally Verifier runs strictly with executionMode: 'plan' and persists AC outcomes
+    liveRun = service.getTeamRun(run.id)!
+    const verifyStep = liveRun.steps.find((s) => s.id === 'step-verify')!
+    expect(verifyStep.status).toBe('running')
+    const verifyTurn = harness.sentTurns.find((t) => t.threadId === verifyStep.threadId)!
+    expect(verifyTurn.executionMode).toBe('plan')
+
+    harness.setTranscriptReply(
+      verifyStep.threadId!,
+      '[ac:AC-01:passed] auth ok\n[ac:AC-02:passed] ui ok\n[done] 全部验收通过'
+    )
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: verifyStep.threadId!,
+      turnId: verifyTurn.turnId,
+      status: 'completed',
+      durationMs: 20,
+      usage: null
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    const finished = service.getTeamRun(run.id)!
+    expect(finished.status).toBe('completed')
+    expect(finished.acceptanceOutcomes).toHaveLength(2)
+    expect(acceptWrites).toEqual([{ planId: plan.id, count: 2 }])
+
+    service.dispose()
+  })
+
+  it('handles Tier B read-only Lead proposal and approval-gated patch execution before resuming Worker', async () => {
+    const { root, implRelPath } = makeTriadRepo()
+    const harness = createMockEngine(root)
+    const store = new TeamCollabStore(root)
+    const plan = harness.engine.createPlan({
+      projectId: 'proj_1',
+      code: 'DEMO-B',
+      title: 'Demo Tier B',
+      sourcePath: implRelPath
+    })
+    const service = new TeamOrchestratorService({
+      engine: harness.engine,
+      store,
+      gitService: { getHeadCommit: async () => 'base-b', getWorkingDiffStats: async () => [] },
+      onTeamEvent: () => {},
+      onWorkEvent: () => {}
+    })
+
+    const run = await service.startTriadAutopilot({
+      projectId: 'proj_1',
+      planId: plan.id,
+      executionMode: 'auto',
+      policy: {
+        runPreflight: false,
+        requireTierBApproval: true
+      }
+    })
+
+    const liveRun1 = service.getTeamRun(run.id)!
+    const t1 = liveRun1.steps.find((s) => s.id === 'step-t1')!
+    const t1Turn = harness.sentTurns.find((turn) => turn.threadId === t1.threadId)!
+    harness.setTranscriptReply(t1.threadId!, '@lead [blocked:tier_b] 需要放宽 packages/api/transport.ts 导出')
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: t1.threadId!,
+      turnId: t1Turn.turnId,
+      status: 'completed',
+      durationMs: 20,
+      usage: null
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Lead MUST run Tier B analysis in strict read-only 'plan' mode first!
+    const tierBPlanTurn = harness.sentTurns[harness.sentTurns.length - 1]!
+    expect(tierBPlanTurn.threadId).toBe(liveRun1.coordinatorThreadId)
+    expect(tierBPlanTurn.executionMode).toBe('plan')
+
+    harness.setTranscriptReply(
+      tierBPlanTurn.threadId,
+      '只读补丁方案：修改 packages/api/transport.ts 增加导出接口。'
+    )
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: tierBPlanTurn.threadId,
+      turnId: tierBPlanTurn.turnId,
+      status: 'completed',
+      durationMs: 20,
+      usage: null
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    const awaitingApproval = service.getTeamRun(run.id)!
+    expect(awaitingApproval.pendingApproval?.kind).toBe('tier_b_patch')
+    expect(awaitingApproval.pendingApproval?.affectedFiles).toContain('packages/api/transport.ts')
+    expect(awaitingApproval.steps.find((s) => s.id === 'step-t1')?.status).toBe('awaiting_approval')
+
+    // User approves patch via resolveTeamApproval -> delegates to resolveTriadBlocker -> Lead patches in write mode!
+    const ok = await service.resolveTeamApproval({
+      runId: run.id,
+      requestId: awaitingApproval.pendingApproval!.requestId,
+      optionId: 'approve_patch'
+    })
+    expect(ok).toBe(true)
+
+    const tierBPatchTurn = harness.sentTurns[harness.sentTurns.length - 1]!
+    expect(tierBPatchTurn.executionMode).toBe('default')
+    harness.setTranscriptReply(tierBPatchTurn.threadId, '[done] 已最小化更新 transport.ts')
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: tierBPatchTurn.threadId,
+      turnId: tierBPatchTurn.turnId,
+      status: 'completed',
+      durationMs: 20,
+      usage: null
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    const resumed = service.getTeamRun(run.id)!
+    expect(resumed.steps.find((s) => s.id === 'step-t1')?.status).toBe('running')
+    expect(resumed.activeBlocker).toBeNull()
 
     service.dispose()
   })

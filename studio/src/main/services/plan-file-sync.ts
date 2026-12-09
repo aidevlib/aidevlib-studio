@@ -5,7 +5,9 @@ import { basename, dirname, join } from 'node:path'
 import {
   computeContentHash,
   computeFencedLineMask,
+  detectPlanBundleForFile,
   normalizeTitleForMatch,
+  parsePlanBundle,
   parsePlanMarkdown,
   resolveInRepo,
   type ParsedPlanTask,
@@ -239,6 +241,53 @@ interface ProjectWatchState {
 
 function normalizeRelPath(relPath: string): string {
   return relPath.trim().replaceAll('\\', '/').replace(/^\.\//, '')
+}
+
+function buildTaskMetaJson(
+  parsedTask: ParsedPlanTask,
+  existingMeta?: Record<string, unknown>
+): { metaJson: string; changed: boolean } {
+  const base: Record<string, unknown> = existingMeta ? { ...existingMeta } : {}
+  const prevSerialized = existingMeta ? JSON.stringify(existingMeta) : ''
+
+  base.sourceLine = parsedTask.sourceLine
+  if (base.orphaned === true) {
+    delete base.orphaned
+  }
+
+  const optionalArrayFields = [
+    ['dependsOn', parsedTask.dependsOn],
+    ['smokeAcs', parsedTask.smokeAcs],
+    ['modifyFiles', parsedTask.modifyFiles],
+    ['createFiles', parsedTask.createFiles],
+    ['refFiles', parsedTask.refFiles]
+  ] as const
+
+  for (const [key, val] of optionalArrayFields) {
+    if (val && val.length > 0) {
+      base[key] = val
+    } else if (key in base) {
+      delete base[key]
+    }
+  }
+
+  if (parsedTask.outOfScope) {
+    base.outOfScope = parsedTask.outOfScope
+  } else if ('outOfScope' in base) {
+    delete base.outOfScope
+  }
+
+  if (parsedTask.basis) {
+    base.basis = parsedTask.basis
+  } else if ('basis' in base) {
+    delete base.basis
+  }
+
+  const nextSerialized = JSON.stringify(base)
+  return {
+    metaJson: nextSerialized,
+    changed: nextSerialized !== prevSerialized
+  }
 }
 
 function parseMetaJson(metaJson: string | undefined): Record<string, unknown> {
@@ -562,16 +611,22 @@ export class PlanFileSyncService {
       throw new Error(`Project not found: ${projectId}`)
     }
 
-    const normalizedRel = normalizeRelPath(relPath)
-    const absPath = resolveInRepo(project.rootPath, normalizedRel)
+    const requestedRel = normalizeRelPath(relPath)
+    resolveInRepo(project.rootPath, requestedRel)
 
-    const existingPlan = await this.repo.getPlanBySourcePath(projectId, normalizedRel)
+    const parsed = await parsePlanBundle(project.rootPath, requestedRel)
+    const canonicalRel = normalizeRelPath(parsed.sourcePath ?? requestedRel)
+    resolveInRepo(project.rootPath, canonicalRel)
+
+    const existingPlan =
+      (await this.repo.getPlanBySourcePath(projectId, canonicalRel)) ??
+      (canonicalRel !== requestedRel
+        ? await this.repo.getPlanBySourcePath(projectId, requestedRel)
+        : null)
     if (existingPlan) {
       return this.syncPlanFromFile(projectId, existingPlan.id, { force: true })
     }
 
-    const markdown = await readFile(absPath, 'utf8')
-    const parsed = parsePlanMarkdown(markdown, { sourcePath: normalizedRel })
     const now = Date.now()
 
     const existingPlans = await this.repo.listPlans(projectId)
@@ -587,7 +642,7 @@ export class PlanFileSyncService {
       title: options.title?.trim() || parsed.title,
       goal: parsed.goal,
       status: inferInitialPlanStatus(parsed.frontmatter.status, parsed.tasks),
-      sourcePath: normalizedRel,
+      sourcePath: canonicalRel,
       contentHash: parsed.contentHash,
       lastSyncedAt: now,
       sortOrder: existingPlans.length
@@ -605,6 +660,7 @@ export class PlanFileSyncService {
         usedTaskCodes.add(taskCode.toUpperCase())
       }
 
+      const { metaJson } = buildTaskMetaJson(task)
       const createdItem = await this.repo.createWorkItem({
         projectId,
         planId: plan.id,
@@ -616,7 +672,7 @@ export class PlanFileSyncService {
         status: task.status,
         priority: task.priority,
         moduleTag: task.moduleTag,
-        metaJson: JSON.stringify({ sourceLine: task.sourceLine }),
+        metaJson,
         sortOrder: ti
       })
       usedTaskCodes.add(createdItem.code.toUpperCase())
@@ -881,19 +937,10 @@ export class PlanFileSyncService {
 
         // Prepare incremental work item update (preserving SQLite runtime fields)
         const itemPatch: UpdateWorkItemPatch = {}
-        const meta = parseMetaJson(existingMatch.metaJson)
-        let metaChanged = false
-
-        if (meta.sourceLine !== parsedTask.sourceLine) {
-          meta.sourceLine = parsedTask.sourceLine
-          metaChanged = true
-        }
-        if (meta.orphaned === true) {
-          delete meta.orphaned
-          metaChanged = true
-        }
+        const existingMeta = parseMetaJson(existingMatch.metaJson)
+        const { metaJson, changed: metaChanged } = buildTaskMetaJson(parsedTask, existingMeta)
         if (metaChanged) {
-          itemPatch.metaJson = JSON.stringify(meta)
+          itemPatch.metaJson = metaJson
         }
 
         if (parsedTask.title && existingMatch.title !== parsedTask.title) {
@@ -951,6 +998,7 @@ export class PlanFileSyncService {
           usedCodes.add(taskCode.toUpperCase())
         }
 
+        const { metaJson: newMetaJson } = buildTaskMetaJson(parsedTask)
         const createdItem = await this.repo.createWorkItem({
           projectId,
           planId,
@@ -962,7 +1010,7 @@ export class PlanFileSyncService {
           status: parsedTask.status,
           priority: parsedTask.priority,
           moduleTag: parsedTask.moduleTag,
-          metaJson: JSON.stringify({ sourceLine: parsedTask.sourceLine }),
+          metaJson: newMetaJson,
           sortOrder: nextTaskSortOrder++
         })
         usedCodes.add(createdItem.code.toUpperCase())
@@ -1453,6 +1501,140 @@ export class PlanFileSyncService {
       startIdx: Math.max(0, hintLine - 1),
       endIdx: Math.min(totalLines, nextStartLine - 1)
     }
+  }
+
+  /**
+   * Surgically writes structured Verifier acceptance outcomes (`AC-xx`) into the sibling
+   * `{slug}-accept.md` file without rewriting prose, other AC blocks, or triggering watch loops.
+   */
+  async writeAcceptanceEvidenceToFile(
+    projectId: string,
+    planId: string,
+    outcomes: ReadonlyArray<{
+      code: string
+      status: 'passed' | 'failed' | 'limited'
+      evidence: string
+    }>
+  ): Promise<{ updatedCount: number; acceptPath: string | null }> {
+    if (outcomes.length === 0) {
+      return { updatedCount: 0, acceptPath: null }
+    }
+    const project = await this.repo.getProject(projectId)
+    const plan = await this.repo.getPlan(planId)
+    if (!project || !plan || !plan.sourcePath) {
+      return { updatedCount: 0, acceptPath: null }
+    }
+
+    const bundle = await detectPlanBundleForFile(project.rootPath, plan.sourcePath)
+    if (!bundle?.acceptPath) {
+      return { updatedCount: 0, acceptPath: null }
+    }
+
+    const absAccept = resolveInRepo(project.rootPath, bundle.acceptPath)
+    const acceptPath = bundle.acceptPath
+
+    return this.withFileLock(absAccept, async () => {
+      let raw: string
+      try {
+        raw = await readFile(absAccept, 'utf8')
+      } catch {
+        return { updatedCount: 0, acceptPath }
+      }
+
+      const eol = raw.includes('\r\n') ? '\r\n' : '\n'
+      const lines = raw.split(/\r?\n/)
+      let updatedCount = 0
+
+      const statusLabelMap: Record<'passed' | 'failed' | 'limited', string> = {
+        passed: '通过',
+        failed: '失败',
+        limited: '受限'
+      }
+
+      for (const outcome of outcomes) {
+        const targetCode = outcome.code.trim().toUpperCase().replace('_', '-')
+        if (!/^AC-\d+$/i.test(targetCode)) continue
+
+        const fenceMask = computeFencedLineMask(lines)
+        let startIdx = -1
+        let headingLevel = 3
+        for (let i = 0; i < lines.length; i++) {
+          if (fenceMask[i]) continue
+          const hm = (lines[i] ?? '').match(/^(#{2,6})\s+(AC[-_]?\d+)\b/i)
+          if (hm && hm[2].toUpperCase().replace('_', '-') === targetCode) {
+            startIdx = i
+            headingLevel = hm[1].length
+            break
+          }
+        }
+        if (startIdx < 0) continue
+
+        let endIdx = lines.length
+        for (let i = startIdx + 1; i < lines.length; i++) {
+          if (fenceMask[i]) continue
+          const hm = (lines[i] ?? '').match(/^(#{1,6})\s+/)
+          if (hm && hm[1].length <= headingLevel) {
+            endIdx = i
+            break
+          }
+        }
+
+        const statusLabel = statusLabelMap[outcome.status]
+        const cleanEvidence = outcome.evidence.replace(/\r?\n+/g, ' ').trim() || statusLabel
+
+        let conclusionIdx = -1
+        let evidenceIdx = -1
+        for (let i = startIdx + 1; i < endIdx; i++) {
+          if (fenceMask[i]) continue
+          const trimmed = (lines[i] ?? '').trim()
+          if (conclusionIdx < 0 && /^[-*+]\s+(?:结论|结果)\s*[:：]/.test(trimmed)) {
+            conclusionIdx = i
+          } else if (evidenceIdx < 0 && /^[-*+]\s+证据\s*[:：]/.test(trimmed)) {
+            evidenceIdx = i
+          }
+        }
+
+        const nextConclusionLine = `- 结论：${statusLabel}`
+        const nextEvidenceLine = `- 证据：${cleanEvidence}`
+
+        let insertAnchor = endIdx
+        while (insertAnchor > startIdx + 1 && (lines[insertAnchor - 1] ?? '').trim() === '') {
+          insertAnchor -= 1
+        }
+
+        if (conclusionIdx >= 0) {
+          lines[conclusionIdx] = nextConclusionLine
+        } else {
+          lines.splice(insertAnchor, 0, nextConclusionLine)
+          if (evidenceIdx >= insertAnchor) evidenceIdx += 1
+          insertAnchor += 1
+        }
+
+        if (evidenceIdx >= 0) {
+          lines[evidenceIdx] = nextEvidenceLine
+        } else {
+          lines.splice(insertAnchor, 0, nextEvidenceLine)
+        }
+
+        updatedCount += 1
+      }
+
+      if (updatedCount === 0) {
+        return { updatedCount: 0, acceptPath }
+      }
+
+      const nextRaw = lines.join(eol)
+      if (nextRaw !== raw) {
+        await this.atomicWriteWithAntiLoop(absAccept, nextRaw)
+        this.onSynced?.({
+          projectId,
+          planId,
+          direction: 'db_to_file'
+        })
+      }
+
+      return { updatedCount, acceptPath }
+    })
   }
 
   /**

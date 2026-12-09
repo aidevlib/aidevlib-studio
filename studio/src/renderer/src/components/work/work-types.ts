@@ -25,6 +25,16 @@ export interface WorkItemMeta {
   // sync / workflow hints
   orphaned?: boolean
   blockedReason?: string
+  // P2 triad task metadata
+  dependsOn?: string[]
+  smokeAcs?: string[]
+  modifyFiles?: string[]
+  createFiles?: string[]
+  refFiles?: string[]
+  outOfScope?: string
+  basis?: string
+  lastExecutionMode?: string
+  planPreflightAt?: number
   [key: string]: unknown
 }
 
@@ -268,7 +278,10 @@ export function parseWorkItemMeta(metaJson: string | null | undefined): WorkItem
     'errorLog',
     'rootCause',
     'layer',
-    'blockedReason'
+    'blockedReason',
+    'outOfScope',
+    'basis',
+    'lastExecutionMode'
   ] as const
 
   for (const key of stringKeys) {
@@ -280,10 +293,31 @@ export function parseWorkItemMeta(metaJson: string | null | undefined): WorkItem
     }
   }
 
+  const stringArrayKeys = ['dependsOn', 'smokeAcs', 'modifyFiles', 'createFiles', 'refFiles'] as const
+  for (const key of stringArrayKeys) {
+    const raw = parsed[key]
+    if (Array.isArray(raw)) {
+      const cleaned = raw.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      if (cleaned.length > 0) {
+        result[key] = cleaned
+      } else {
+        delete result[key]
+      }
+    } else if (key in result) {
+      delete result[key]
+    }
+  }
+
   if (typeof parsed.sourceLine === 'number' && Number.isFinite(parsed.sourceLine)) {
     result.sourceLine = Math.trunc(parsed.sourceLine)
   } else {
     delete result.sourceLine
+  }
+
+  if (typeof parsed.planPreflightAt === 'number' && Number.isFinite(parsed.planPreflightAt)) {
+    result.planPreflightAt = Math.trunc(parsed.planPreflightAt)
+  } else {
+    delete result.planPreflightAt
   }
 
   if (typeof parsed.orphaned === 'boolean') {

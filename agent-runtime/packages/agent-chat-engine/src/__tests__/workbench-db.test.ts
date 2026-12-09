@@ -1334,4 +1334,119 @@ describe('WorkbenchDb (node:sqlite WAL)', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('persists chatWidth/showContextUsage settings and clears thread context with system divider', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'workbench-clear-ctx-'))
+    const dbPath = join(dir, 'workbench.db')
+
+    try {
+      const engine = new AgentChatEngine({ dbPath })
+      expect(engine.getAppSettings().chatWidth).toBe('wide')
+      expect(engine.getAppSettings().showContextUsage).toBe(true)
+
+      const updatedSettings = engine.updateAppSettings({
+        chatWidth: 'full',
+        showContextUsage: false
+      })
+      expect(updatedSettings.chatWidth).toBe('full')
+      expect(updatedSettings.showContextUsage).toBe(false)
+
+      const disposeSpy = vi.fn(async () => {})
+      const fakeClaudeAdapter: StructuredAgentAdapter = {
+        providerId: 'claude',
+        probe: async () => ({
+          id: 'claude',
+          name: 'Claude Code',
+          command: 'claude',
+          installed: true,
+          executablePath: '/usr/local/bin/claude',
+          version: '1.0.0',
+          installHint: '',
+          supportsImages: true,
+          probedAt: Date.now()
+        }),
+        listModels: async () => [],
+        runTurn: async (req) => {
+          req.callbacks.onSessionId?.('native-session-123')
+          req.callbacks.onUsage?.({
+            inputTokens: 1200,
+            cachedInputTokens: 4000,
+            contextTokens: 5200,
+            contextWindow: 200_000
+          })
+          req.callbacks.onTextDelta('OK')
+          return {
+            nativeSessionId: 'native-session-123',
+            usage: {
+              inputTokens: 1200,
+              outputTokens: 320,
+              cachedInputTokens: 4000,
+              contextTokens: 5200,
+              contextWindow: 200_000
+            },
+            stopped: false
+          }
+        },
+        disposeThread: disposeSpy,
+        disposeAll: async () => {}
+      }
+
+      vi.spyOn(ProviderRegistry.prototype, 'get').mockReturnValue(fakeClaudeAdapter)
+      vi.spyOn(ProviderRegistry.prototype, 'disposeThread').mockImplementation(disposeSpy)
+
+      const thread = engine.createThread({ projectId: null, provider: 'claude' })
+      // Empty thread cannot be cleared
+      const emptyClear = await engine.clearThreadContext(thread.id)
+      expect(emptyClear).toEqual({ cleared: false, dividerTurn: null, reason: 'empty' })
+
+      const events: EngineStreamEvent[] = []
+      const donePromise = new Promise<void>((resolve, reject) => {
+        const off = engine.onEvent((ev) => {
+          events.push(ev)
+          if (ev.type === 'turn.completed' && ev.threadId === thread.id) {
+            off()
+            resolve()
+          } else if (ev.type === 'turn.failed' && ev.threadId === thread.id) {
+            off()
+            reject(new Error(ev.message))
+          }
+        })
+      })
+
+      await engine.sendTurn({ threadId: thread.id, text: 'hello context' })
+      await donePromise
+
+      expect(events.some((ev) => ev.type === 'turn.usage' && ev.usage.contextTokens === 5200)).toBe(
+        true
+      )
+      expect(engine.getThread(thread.id)?.nativeSessionId).toBe('native-session-123')
+
+      const clearResult = await engine.clearThreadContext(thread.id)
+      expect(clearResult.cleared).toBe(true)
+      expect(clearResult.dividerTurn?.role).toBe('system')
+      expect(clearResult.dividerTurn?.userText).toBe('context_cleared')
+      expect(clearResult.dividerTurn?.usage?.contextTokens).toBe(5200)
+      expect(disposeSpy).toHaveBeenCalledWith(thread.id)
+      expect(engine.getThread(thread.id)?.nativeSessionId).toBeNull()
+
+      // Consecutive clear with no new turns is ignored
+      const duplicateClear = await engine.clearThreadContext(thread.id)
+      expect(duplicateClear).toEqual({ cleared: false, dividerTurn: null, reason: 'empty' })
+
+      await engine.dispose()
+
+      // Reopen DB from disk and verify system role & settings survive reload
+      const reloaded = new AgentChatEngine({ dbPath })
+      expect(reloaded.getAppSettings().chatWidth).toBe('full')
+      expect(reloaded.getAppSettings().showContextUsage).toBe(false)
+      const transcript = reloaded.getThreadTranscript(thread.id)
+      expect(transcript?.turns.map((t) => t.role)).toEqual(['user', 'assistant', 'system'])
+      expect(transcript?.turns[2]?.userText).toBe('context_cleared')
+      expect(transcript?.turns[2]?.usage?.contextTokens).toBe(5200)
+      await reloaded.dispose()
+    } finally {
+      vi.restoreAllMocks()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

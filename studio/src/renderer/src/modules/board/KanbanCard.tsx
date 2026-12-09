@@ -4,6 +4,7 @@ import {
   Check,
   CheckSquare,
   ChevronRight,
+  ClipboardCheck,
   Coins,
   ExternalLink,
   FileDiff,
@@ -45,11 +46,13 @@ export interface KanbanCardProps {
   host: WorkbenchModuleHostApi
   isLaunching: boolean
   teamRun?: TeamRunRecord | null
+  unmetDeps?: string[]
   onOpenDetail: (id: string) => void
   onOpenTeamRun?: (runId: string, tab?: TeamDetailTab) => void
   onMoveStatus: (item: WorkItemRecord, nextStatus: WorkItemStatus) => void
   onDelete: (item: WorkItemRecord) => void
   onLaunchAgent: (item: WorkItemRecord) => void
+  onLaunchPlanPreflight?: (item: WorkItemRecord) => void
   onLaunchTeam?: (item: WorkItemRecord) => void
   /** Disables drag wiring when rendered inside DragOverlay or static blocked grid. */
   draggable?: boolean
@@ -65,6 +68,7 @@ interface KanbanCardContentProps {
   host: WorkbenchModuleHostApi
   isLaunching: boolean
   teamRun?: TeamRunRecord | null
+  unmetDeps?: string[]
   isDragging?: boolean
   isOverlay?: boolean
   onOpenDetail: (id: string) => void
@@ -72,6 +76,7 @@ interface KanbanCardContentProps {
   onMoveStatus: (item: WorkItemRecord, nextStatus: WorkItemStatus) => void
   onDelete: (item: WorkItemRecord) => void
   onLaunchAgent: (item: WorkItemRecord) => void
+  onLaunchPlanPreflight?: (item: WorkItemRecord) => void
   onLaunchTeam?: (item: WorkItemRecord) => void
   dragRef?: (node: HTMLElement | null) => void
   dragAttributes?: React.HTMLAttributes<HTMLElement>
@@ -83,6 +88,7 @@ export function KanbanCardContent({
   host,
   isLaunching,
   teamRun = null,
+  unmetDeps = [],
   isDragging = false,
   isOverlay = false,
   onOpenDetail,
@@ -90,6 +96,7 @@ export function KanbanCardContent({
   onMoveStatus,
   onDelete,
   onLaunchAgent,
+  onLaunchPlanPreflight,
   onLaunchTeam,
   dragRef,
   dragAttributes,
@@ -107,12 +114,28 @@ export function KanbanCardContent({
       ? { done: teamDoneSteps, total: teamEnabledSteps.length }
       : stepProgress
   const activeTeamStep =
+    teamRun?.steps.find((s) => s.workItemId === item.id) ??
     teamRun?.steps.find(
       (s) =>
         s.status === 'running' ||
         s.status === 'awaiting_approval' ||
         s.status === 'awaiting_manual'
-    ) ?? null
+    ) ??
+    null
+  const triadMicroStatus =
+    activeTeamStep?.status === 'queued' && (activeTeamStep.autoHealCount ?? 0) > 0
+      ? 'A 类自愈中'
+      : activeTeamStep?.status === 'awaiting_approval' ||
+          (teamRun?.pendingApproval?.kind === 'tier_b_patch' &&
+            teamRun.pendingApproval.stepId === activeTeamStep?.id)
+        ? '待补丁审批'
+        : activeTeamStep?.status === 'awaiting_manual'
+          ? '待拍板'
+          : activeTeamStep?.stepKind === 'preflight' && activeTeamStep.status === 'running'
+            ? '预检中'
+            : activeTeamStep?.stepKind === 'verify' && activeTeamStep.status === 'running'
+              ? '验收中'
+              : null
   const teamTokens = teamRun?.totalUsage?.totalTokens ?? 0
 
   const showKindBadge = item.kind === 'feature' || item.kind === 'bug'
@@ -134,7 +157,10 @@ export function KanbanCardContent({
     Boolean(activeTeamStep?.workerHandle) ||
     teamTokens > 0 ||
     item.status === 'blocked' ||
-    Boolean(meta.orphaned)
+    Boolean(meta.orphaned) ||
+    unmetDeps.length > 0 ||
+    (meta.smokeAcs?.length ?? 0) > 0 ||
+    Boolean(meta.planPreflightAt)
 
   const handleOpenGitDiff = (e: React.MouseEvent): void => {
     e.stopPropagation()
@@ -227,6 +253,12 @@ export function KanbanCardContent({
                     <ExternalLink className="size-3.5 text-[var(--text-secondary)]" />
                     查看详情
                   </DropdownMenuItem>
+                  {onLaunchPlanPreflight && item.status !== 'done' && (
+                    <DropdownMenuItem onClick={() => onLaunchPlanPreflight(item)}>
+                      <ClipboardCheck className="size-3.5 text-sky-600 dark:text-sky-400" />
+                      Plan 模式预检（只读）
+                    </DropdownMenuItem>
+                  )}
                   {teamRun && onOpenTeamRun ? (
                     <DropdownMenuItem onClick={() => onOpenTeamRun(teamRun.id, 'board')}>
                       <Users className="size-3.5 text-violet-600 dark:text-violet-400" />
@@ -309,6 +341,12 @@ export function KanbanCardContent({
             </span>
           )}
 
+          {triadMicroStatus && (
+            <span className="rounded-md bg-sky-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700 dark:bg-sky-500/18 dark:text-sky-300">
+              {triadMicroStatus}
+            </span>
+          )}
+
           {teamTokens > 0 && (
             <span className="inline-flex items-center gap-0.5 font-mono text-[10.5px] text-[var(--text-tertiary)]">
               <Coins className="size-2.5" />
@@ -343,6 +381,24 @@ export function KanbanCardContent({
           {meta.orphaned && (
             <span className="rounded-md bg-amber-500/[0.08] px-1.5 py-0.5 text-[11px] text-amber-600 dark:bg-amber-500/[0.14] dark:text-amber-400">
               文档已移除
+            </span>
+          )}
+
+          {unmetDeps.length > 0 && (
+            <span className="rounded-md bg-amber-500/[0.1] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-amber-700 dark:bg-amber-500/[0.18] dark:text-amber-300">
+              前置未完: {unmetDeps.join(', ')}
+            </span>
+          )}
+
+          {(meta.smokeAcs?.length ?? 0) > 0 && (
+            <span className="rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+              {meta.smokeAcs?.length} AC
+            </span>
+          )}
+
+          {meta.planPreflightAt && (
+            <span className="rounded-md bg-sky-500/[0.1] px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700 dark:bg-sky-500/[0.18] dark:text-sky-300">
+              已预检
             </span>
           )}
         </div>

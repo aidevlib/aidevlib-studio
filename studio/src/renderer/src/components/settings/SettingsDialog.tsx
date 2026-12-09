@@ -455,6 +455,43 @@ export function SettingsDialog(): React.JSX.Element {
 
                 <div className="flex items-center justify-between gap-4 py-3.5">
                   <div>
+                    <div className="text-sm font-medium text-[var(--text-primary)]">聊天区域宽度</div>
+                    <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                      调整对话内容与宽表格的展示宽度
+                    </div>
+                  </div>
+                  <SegmentedOption<AppSettings['chatWidth']>
+                    value={settings.chatWidth}
+                    options={[
+                      { value: 'standard', label: '标准' },
+                      { value: 'wide', label: '宽屏' },
+                      { value: 'full', label: '铺满' }
+                    ]}
+                    onChange={(chatWidth) => void updateSettings({ chatWidth })}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4 py-3.5">
+                  <div>
+                    <div className="text-sm font-medium text-[var(--text-primary)]">
+                      输入框显示上下文用量
+                    </div>
+                    <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                      在输入框右侧实时展示当前上下文窗口占用百分比与快捷清理入口
+                    </div>
+                  </div>
+                  <SegmentedOption<'off' | 'on'>
+                    value={settings.showContextUsage ? 'on' : 'off'}
+                    options={[
+                      { value: 'off', label: '关闭' },
+                      { value: 'on', label: '开启' }
+                    ]}
+                    onChange={(v) => void updateSettings({ showContextUsage: v === 'on' })}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4 py-3.5">
+                  <div>
                     <div className="text-sm font-medium text-[var(--text-primary)]">发送快捷键</div>
                     <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
                       均内置中文输入法防误发守卫

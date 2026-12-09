@@ -58,6 +58,7 @@ import type {
   TurnItemRecord,
   TurnItemStatus,
   TurnRecord,
+  TurnRole,
   TurnStatus,
   TurnUsage,
   UpdateBotEscalationPatch,
@@ -601,6 +602,8 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   defaultEffort: 'high',
   sendKey: 'enter',
   fontSize: 'default',
+  chatWidth: 'wide',
+  showContextUsage: true,
   showHiddenFiles: false,
   codeWordWrap: false
 }
@@ -1200,13 +1203,14 @@ export class WorkbenchDb {
 
   createTurn(input: {
     threadId: string
-    role: 'user' | 'assistant'
+    role: TurnRole
     provider: ProviderId | null
     modelId: string | null
     effort: EffortLevel | null
     status: TurnStatus
     userText?: string | null
     attachments?: ChatAttachment[]
+    usage?: TurnUsage | null
   }): TurnRecord {
     const id = randomUUID()
     const now = Date.now()
@@ -1215,12 +1219,13 @@ export class WorkbenchDb {
       .get(input.threadId) as { max_seq: number } | undefined
     const seq = (seqRow?.max_seq ?? 0) + 1
     const attachments = input.attachments ?? []
+    const usage = input.usage ?? null
     this.db
       .prepare(
         `INSERT INTO turns (
            id, thread_id, seq, role, provider, model_id, effort, status,
            user_text, attachments_json, duration_ms, usage_json, created_at, completed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
       )
       .run(
         id,
@@ -1233,6 +1238,7 @@ export class WorkbenchDb {
         input.status,
         input.userText ?? null,
         attachments.length > 0 ? JSON.stringify(attachments) : null,
+        usage ? JSON.stringify(usage) : null,
         now,
         input.status === 'completed' ? now : null
       )
@@ -1249,7 +1255,7 @@ export class WorkbenchDb {
       userText: input.userText ?? null,
       attachments,
       durationMs: null,
-      usage: null,
+      usage,
       createdAt: now,
       completedAt: input.status === 'completed' ? now : null
     }
@@ -3986,7 +3992,7 @@ export class WorkbenchDb {
       id: String(row.id),
       threadId: String(row.thread_id),
       seq: Number(row.seq),
-      role: row.role === 'user' ? 'user' : 'assistant',
+      role: row.role === 'user' ? 'user' : row.role === 'system' ? 'system' : 'assistant',
       provider: typeof row.provider === 'string' ? (row.provider as ProviderId) : null,
       modelId: typeof row.model_id === 'string' ? row.model_id : null,
       effort: typeof row.effort === 'string' ? (row.effort as EffortLevel) : null,

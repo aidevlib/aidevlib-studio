@@ -1,20 +1,29 @@
 import { useCallback, useState } from 'react'
 import {
+  Check,
+  ChevronRight,
+  Columns2,
   FolderOpen,
   MoreVertical,
+  Palette,
   PanelLeftOpen,
   PanelRight,
   RefreshCw,
   Settings,
   SquarePen
 } from 'lucide-react'
+import type { AppSettings } from '@aidevlib/agent-chat-engine'
 import { useWorkbenchStore } from '@/store/workbench-store'
+import { hasPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { ProjectScopePicker } from '@/components/chat/ProjectScopePicker'
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger
 } from '@/components/ui/menu'
 import { Tooltip } from '@/components/ui/tooltip'
@@ -53,17 +62,21 @@ export function TopHeaderBar(): React.JSX.Element {
   const activeThreadId = useWorkbenchStore((s) => s.activeThreadId)
   const projects = useWorkbenchStore((s) => s.projects)
   const threads = useWorkbenchStore((s) => s.threads)
+  const settings = useWorkbenchStore((s) => s.settings)
   const gitStatusByProject = useWorkbenchStore((s) => s.gitStatusByProject)
 
   const setSidebarOpen = useWorkbenchStore((s) => s.setSidebarOpen)
   const setRightDrawerOpen = useWorkbenchStore((s) => s.setRightDrawerOpen)
   const toggleOverviewPanel = useWorkbenchStore((s) => s.toggleOverviewPanel)
   const setSettingsOpen = useWorkbenchStore((s) => s.setSettingsOpen)
+  const updateSettings = useWorkbenchStore((s) => s.updateSettings)
   const createThreadInProject = useWorkbenchStore((s) => s.createThreadInProject)
+  const openCreatePrototypeDialog = useWorkbenchStore((s) => s.openCreatePrototypeDialog)
   const moveThreadToProject = useWorkbenchStore((s) => s.moveThreadToProject)
   const addProjectByDialog = useWorkbenchStore((s) => s.addProjectByDialog)
   const renameThread = useWorkbenchStore((s) => s.renameThread)
   const refreshGitStatus = useWorkbenchStore((s) => s.refreshGitStatus)
+  const prototypeExtEnabled = hasPrototypeExtension()
 
   const [editingTitle, setEditingTitle] = useState(false)
   const [draftTitle, setDraftTitle] = useState('')
@@ -78,6 +91,15 @@ export function TopHeaderBar(): React.JSX.Element {
   const changeCount = gitStatus?.changes.length ?? 0
   const isMac = platform === 'darwin'
   const canToggleRightPane = activeProject !== null || previewTarget !== null
+  const isRightDrawerVisible = rightDrawerOpen && canToggleRightPane
+  const headerPaddingLeft = !sidebarOpen
+    ? isMac
+      ? 'pl-[84px]'
+      : 'pl-[calc(1rem+var(--wb-titlebar-inset-left,0px))]'
+    : 'pl-4'
+  const headerPaddingRight = !isRightDrawerVisible
+    ? 'pr-[calc(1rem+var(--wb-titlebar-inset-right,0px))]'
+    : 'pr-4'
 
   const handleSelectProjectScope = useCallback(
     (nextProjectId: string | null) => {
@@ -117,6 +139,16 @@ export function TopHeaderBar(): React.JSX.Element {
     setRightDrawerOpen(!rightDrawerOpen)
   }
 
+  const handleNewPrototype = (): void => {
+    const resolvedId = activeProjectId ?? projects[0]?.id
+    if (!resolvedId) {
+      showToast('请先添加一个本地工程后再新建原型设计', 'info')
+      void addProjectByDialog({ createThread: false })
+      return
+    }
+    openCreatePrototypeDialog(resolvedId)
+  }
+
   const rightPaneTooltip = activeProject
     ? changeCount > 0
       ? `右侧工作区（文件、改动与插件 · ${changeCount} 项改动 · ${isMac ? '⌘E' : 'Ctrl+E'}）`
@@ -137,8 +169,9 @@ export function TopHeaderBar(): React.JSX.Element {
   return (
     <header
       className={cn(
-        'app-drag flex h-11 shrink-0 items-center justify-between gap-3 px-4 select-none',
-        !sidebarOpen && isMac && 'pl-[84px]'
+        'app-drag flex h-11 shrink-0 items-center justify-between gap-3 select-none',
+        headerPaddingLeft,
+        headerPaddingRight
       )}
     >
       {/* Left: empty header space stays 100% draggable; ONLY tight controls opt into app-no-drag */}
@@ -165,6 +198,18 @@ export function TopHeaderBar(): React.JSX.Element {
                 <SquarePen className="size-4" />
               </button>
             </Tooltip>
+            {prototypeExtEnabled && (
+              <Tooltip content="新建原型设计（PC / iOS）" side="bottom">
+                <button
+                  type="button"
+                  aria-label="新建原型设计"
+                  onClick={handleNewPrototype}
+                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition-[background-color,color] duration-140 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Palette className="size-4" />
+                </button>
+              </Tooltip>
+            )}
           </div>
         )}
 
@@ -225,7 +270,11 @@ export function TopHeaderBar(): React.JSX.Element {
                   onClick={() => void window.workbenchApi.openInFinder(activeProject.rootPath)}
                 >
                   <FolderOpen className="size-3.5" />
-                  在访达中打开工程
+                  {isMac
+                    ? '在访达中打开工程'
+                    : platform === 'win32'
+                      ? '在资源管理器中打开工程'
+                      : '在文件管理器中打开工程'}
                 </DropdownMenuItem>
                 <DropdownMenuItem
                   onClick={() => {
@@ -239,6 +288,32 @@ export function TopHeaderBar(): React.JSX.Element {
                 <DropdownMenuSeparator />
               </>
             )}
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>
+                <Columns2 className="size-3.5" />
+                <span className="flex-1">聊天宽度</span>
+                <ChevronRight className="size-3.5 text-[var(--text-tertiary)]" />
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent>
+                {(
+                  [
+                    { value: 'standard', label: '标准' },
+                    { value: 'wide', label: '宽屏' },
+                    { value: 'full', label: '铺满' }
+                  ] as ReadonlyArray<{ value: AppSettings['chatWidth']; label: string }>
+                ).map((opt) => (
+                  <DropdownMenuItem
+                    key={opt.value}
+                    onClick={() => void updateSettings({ chatWidth: opt.value })}
+                  >
+                    <span className="flex-1">{opt.label}</span>
+                    {settings.chatWidth === opt.value && (
+                      <Check className="size-3.5 shrink-0 text-[var(--text-primary)]" />
+                    )}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
             <DropdownMenuItem onClick={() => setSettingsOpen(true)}>
               <Settings className="size-3.5" />
               偏好设置（{isMac ? '⌘,' : 'Ctrl+,'}）
