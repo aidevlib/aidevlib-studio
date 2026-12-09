@@ -1,6 +1,6 @@
 {
   "name": "@aidevlib/studio",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "license": "Apache-2.0",
   "private": true,
   "description": "ChatGPT-grade cross-platform local multi-Agent desktop workbench for aidevlib",
