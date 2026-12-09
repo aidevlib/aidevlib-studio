@@ -4,6 +4,15 @@
 
 ---
 
+## [0.2.3] - 2026-12-09
+
+### 新增
+- **聊天栏与随行 AI 助手三档执行权限控制**：新增 `PermissionModePicker`（**只读** / **自动** / **全部权限**），直接显示当前所选 CLI 对应的底层策略映射，并在「设置 → 本机 CLI 与模型」补充全局默认执行权限配置。
+- **多 CLI 适配层原生权限透传与持久化**：打通 Codex（`read-only` / `workspace-write` / `danger-full-access` + `approvalPolicy`）、Claude Code（`plan` / `acceptEdits` / `bypassPermissions`）以及 ACP 系 CLI（Antigravity / Cursor / OpenCode / Kimi）动态权限生效，SQLite 升级至 Schema v5 持久化会话与工程权限偏好。
+
+### 优化与修复
+- **执行权限安全边界保护**：聊天栏切换为「全部权限」仅作用于当前对话，不污染工程或全局默认设置；「自动」模式下高危 Shell 命令与安全警告仍弹审批确认；交互提问卡片不被自动权限误拦截；`--plan` 与 `/team` 只读阶段优先级高于会话权限；无工程通用对话展示 `~` 目录风险提示。
+
 ## [0.2.2] - 2026-12-09
 
 ### 新增
