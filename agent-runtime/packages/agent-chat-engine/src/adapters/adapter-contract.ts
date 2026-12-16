@@ -56,7 +56,7 @@ export const PROVIDER_METADATA: Readonly<Record<ProviderId, ProviderMetadata>> =
     id: 'cursor',
     name: 'Cursor',
     command: 'cursor-agent',
-    altCommands: ['agent'],
+    altCommands: ['agent', 'cursor'],
     installHint: '安装 Cursor Agent CLI（cursor-agent）并登录',
     supportsImages: true
   },
@@ -120,31 +120,40 @@ export interface StructuredAgentAdapter {
   disposeAll(): Promise<void>
 }
 
+export function getAugmentedExtraDirs(
+  home: string = homedir(),
+  platform: NodeJS.Platform = process.platform
+): string[] {
+  return platform === 'win32'
+    ? [
+        join(home, '.local', 'bin'),
+        join(home, 'AppData', 'Local', 'Programs', 'agy'),
+        join(home, 'AppData', 'Local', 'Programs', 'cursor', 'resources', 'app', 'bin'),
+        join(home, 'AppData', 'Local', 'cursor-agent'),
+        join(home, 'AppData', 'Roaming', 'npm'),
+        join(home, 'AppData', 'Local', 'pnpm'),
+        join(home, 'AppData', 'Local', 'Volta', 'bin'),
+        join(home, '.bun', 'bin'),
+        join(home, '.cargo', 'bin'),
+        'C:\\Program Files\\nodejs'
+      ]
+    : [
+        '/opt/homebrew/opt/node@24/bin',
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+        '/Applications/Cursor.app/Contents/Resources/app/bin',
+        join(home, '.cursor', 'bin'),
+        join(home, '.local', 'bin'),
+        join(home, '.npm-global', 'bin'),
+        join(home, '.volta', 'bin'),
+        join(home, '.bun', 'bin'),
+        join(home, '.cargo', 'bin')
+      ]
+}
+
 export function buildAugmentedPath(baseEnv: NodeJS.ProcessEnv = process.env): string {
-  const home = homedir()
   const sep = process.platform === 'win32' ? ';' : ':'
-  const extraDirs =
-    process.platform === 'win32'
-      ? [
-          join(home, '.local', 'bin'),
-          join(home, 'AppData', 'Local', 'Programs', 'agy'),
-          join(home, 'AppData', 'Roaming', 'npm'),
-          join(home, 'AppData', 'Local', 'pnpm'),
-          join(home, 'AppData', 'Local', 'Volta', 'bin'),
-          join(home, '.bun', 'bin'),
-          join(home, '.cargo', 'bin'),
-          'C:\\Program Files\\nodejs'
-        ]
-      : [
-          '/opt/homebrew/opt/node@24/bin',
-          '/opt/homebrew/bin',
-          '/usr/local/bin',
-          join(home, '.local', 'bin'),
-          join(home, '.npm-global', 'bin'),
-          join(home, '.volta', 'bin'),
-          join(home, '.bun', 'bin'),
-          join(home, '.cargo', 'bin')
-        ]
+  const extraDirs = getAugmentedExtraDirs()
   const current = baseEnv.PATH ?? ''
   const seen = new Set(current.split(sep).filter(Boolean))
   const prefix = extraDirs.filter((dir) => !seen.has(dir) && existsSync(dir))

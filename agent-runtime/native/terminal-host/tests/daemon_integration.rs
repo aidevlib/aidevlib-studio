@@ -247,6 +247,24 @@ mod unix_tests {
             "expected ORCA_RUST_OK in binary-v1 stream, got: {collected:?}"
         );
 
+        // Verify getReplayBuffer RPC returns captured session output
+        send_json(
+            &mut ctrl_w,
+            &json!({
+                "id": "2r",
+                "type": "getReplayBuffer",
+                "payload": { "sessionId": "s1" }
+            }),
+        );
+        let replay_resp = read_json_line(&mut ctrl_r);
+        assert_eq!(replay_resp["ok"], true);
+        assert!(replay_resp["payload"]["data"]
+            .as_str()
+            .unwrap()
+            .contains("ORCA_RUST_OK"));
+        assert!(replay_resp["payload"]["bytes"].as_u64().unwrap() > 0);
+        assert_eq!(replay_resp["payload"]["truncated"], false);
+
         // 5. Reattach (isNew=false) and verify VT snapshot + OSC 7 CWD + seeded line
         send_json(
             &mut ctrl_w,

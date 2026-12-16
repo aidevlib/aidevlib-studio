@@ -9,8 +9,11 @@ import {
   FolderGit2,
   FolderKanban,
   FolderPlus,
+  Kanban,
   Layers,
-  LayoutGrid,
+  ListChecks,
+  PanelLeftOpen,
+  PanelRight,
   Play,
   Plus,
   Users
@@ -35,6 +38,7 @@ import { cn } from '@/lib/cn'
 import { useWorkbenchHost } from '@/modules/module-registry'
 import { useWorkStore } from '@/store/work-store'
 import BoardModule from '@/modules/board/BoardModule'
+import TrackerModule from '@/modules/tracker/TrackerModule'
 import { ProjectOverviewTab } from './ProjectOverviewTab'
 import { MilestoneDetailView } from './MilestoneDetailView'
 import { SpecPackagesTab } from './SpecPackagesTab'
@@ -60,16 +64,20 @@ function isEditableElement(target: EventTarget | null): boolean {
 
 export default function ProjectCommandCenter(): React.JSX.Element {
   const platform = useWorkbenchStore((s) => s.platform)
+  const sidebarOpen = useWorkbenchStore((s) => s.sidebarOpen)
+  const rightDrawerOpen = useWorkbenchStore((s) => s.rightDrawerOpen)
+  const previewTarget = useWorkbenchStore((s) => s.previewTarget)
   const projects = useWorkbenchStore((s) => s.projects)
   const activeProjectId = useWorkbenchStore((s) => s.activeProjectId)
   const commandCenterTab = useWorkbenchStore((s) => s.commandCenterTab)
   const commandCenterProjectId = useWorkbenchStore((s) => s.commandCenterProjectId)
   const pendingEscalationCount = useWorkbenchStore((s) => s.pendingEscalationCount)
 
+  const setSidebarOpen = useWorkbenchStore((s) => s.setSidebarOpen)
+  const setRightDrawerOpen = useWorkbenchStore((s) => s.setRightDrawerOpen)
   const closeCommandCenter = useWorkbenchStore((s) => s.closeCommandCenter)
   const setCommandCenterTab = useWorkbenchStore((s) => s.setCommandCenterTab)
   const setCommandCenterProjectId = useWorkbenchStore((s) => s.setCommandCenterProjectId)
-  const openProjectPlugin = useWorkbenchStore((s) => s.openProjectPlugin)
   const selectThread = useWorkbenchStore((s) => s.selectThread)
   const setActiveProjectScope = useWorkbenchStore((s) => s.setActiveProjectScope)
   const seedComposerDraft = useWorkbenchStore((s) => s.seedComposerDraft)
@@ -209,8 +217,11 @@ export default function ProjectCommandCenter(): React.JSX.Element {
       setBotSubView(null)
       setMilestoneView(null)
       setCommandCenterProjectId(nextProjectId)
+      if (!isBotsTab && nextProjectId) {
+        setActiveProjectScope(nextProjectId)
+      }
     },
-    [setCommandCenterProjectId]
+    [isBotsTab, setActiveProjectScope, setCommandCenterProjectId]
   )
 
   const handleOpenCreateMilestone = useCallback((): void => {
@@ -291,6 +302,10 @@ export default function ProjectCommandCenter(): React.JSX.Element {
         if (!ensureProjectOrToast()) return
         openCreateWorkItemDialog()
         return
+      case 'tracker':
+        if (!ensureProjectOrToast()) return
+        openCreateWorkItemDialog({ kind: 'feature' })
+        return
       case 'roles':
         handleOpenCreateRole()
         return
@@ -307,9 +322,11 @@ export default function ProjectCommandCenter(): React.JSX.Element {
         ? '立项新需求'
         : commandCenterTab === 'board'
           ? '新建任务'
-          : commandCenterTab === 'roles'
-            ? '添加角色'
-            : '新建 BOT'
+          : commandCenterTab === 'tracker'
+            ? '新建功能'
+            : commandCenterTab === 'roles'
+              ? '添加角色'
+              : '新建 BOT'
 
   const handleOpenKanban = (projectId?: string | null): void => {
     const targetId = projectId ?? kanbanTargetProjectId
@@ -317,8 +334,10 @@ export default function ProjectCommandCenter(): React.JSX.Element {
       showToast('请先添加一个本地工程后再打开看板', 'info')
       return
     }
-    closeCommandCenter()
-    openProjectPlugin('board', targetId)
+    if (targetId !== activeProjectId) {
+      setActiveProjectScope(targetId)
+    }
+    handleSwitchTabWithScope('board', targetId)
   }
 
   const handleSwitchTabWithScope = (tab: CommandCenterTab, projectId?: string | null): void => {
@@ -348,17 +367,49 @@ export default function ProjectCommandCenter(): React.JSX.Element {
     [setCommandCenterTab, setSelectedSpecId]
   )
 
+  const canToggleRightPane =
+    scopedProject !== null || activeProjectId !== null || previewTarget !== null
+  const isRightDrawerVisible = rightDrawerOpen && canToggleRightPane
+  const headerPaddingLeft = !sidebarOpen
+    ? isMac
+      ? 'pl-[84px]'
+      : 'pl-[calc(0.75rem+var(--wb-titlebar-inset-left,0px))]'
+    : 'pl-3'
+  const headerPaddingRight = !isRightDrawerVisible
+    ? 'pr-[calc(0.75rem+var(--wb-titlebar-inset-right,0px))]'
+    : 'pr-3'
+
+  const handleToggleRightPane = (): void => {
+    if (!rightDrawerOpen && scopedProject && scopedProject.id !== activeProjectId) {
+      setActiveProjectScope(scopedProject.id)
+    }
+    setRightDrawerOpen(!rightDrawerOpen)
+  }
+
   return (
-    <div className="fixed inset-0 z-40 flex h-full w-full flex-col overflow-hidden bg-[var(--surface-canvas)] text-[var(--text-primary)]">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--surface-canvas)] text-[var(--text-primary)]">
       {/* Unified 44px Drag Header — Symmetric 3-column grid pins center tabs to 0px horizontal shift across all tabs & sub-views */}
       <header
         className={cn(
-          'app-drag grid h-11 shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 border-b border-[var(--border-whisper)] bg-[var(--surface-canvas)] pr-[calc(0.75rem+var(--wb-titlebar-inset-right,0px))] select-none',
-          isMac ? 'pl-[84px]' : 'pl-[calc(0.75rem+var(--wb-titlebar-inset-left,0px))]'
+          'app-drag grid h-11 shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 border-b border-[var(--border-whisper)] bg-[var(--surface-canvas)] select-none',
+          headerPaddingLeft,
+          headerPaddingRight
         )}
       >
-        {/* Left: STRICTLY ONE ← button + Project Scope Dropdown or Breadcrumb */}
+        {/* Left: Optional Expand Sidebar + STRICTLY ONE ← button + Project Scope Dropdown or Breadcrumb */}
         <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+          {!sidebarOpen && (
+            <Tooltip content={`展开侧栏（${isMac ? '⌘B' : 'Ctrl+B'}）`} side="bottom">
+              <button
+                type="button"
+                aria-label="展开侧栏"
+                onClick={() => setSidebarOpen(true)}
+                className="app-no-drag inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+              >
+                <PanelLeftOpen className="size-4" />
+              </button>
+            </Tooltip>
+          )}
           {subView ? (
             <>
               <button
@@ -390,7 +441,7 @@ export default function ProjectCommandCenter(): React.JSX.Element {
                 className="app-no-drag inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
               >
                 <ArrowLeft className="size-3.5" />
-                <span>返回</span>
+                <span>对话</span>
               </button>
 
               <span className="text-[var(--border-subtle)]">/</span>
@@ -493,8 +544,9 @@ export default function ProjectCommandCenter(): React.JSX.Element {
                 if (
                   value === 'overview' ||
                   value === 'specs' ||
-                  value === 'roles' ||
-                  value === 'board'
+                  value === 'board' ||
+                  value === 'tracker' ||
+                  value === 'roles'
                 ) {
                   handleTabChange(value)
                 }
@@ -510,8 +562,12 @@ export default function ProjectCommandCenter(): React.JSX.Element {
                   <span>需求规范</span>
                 </TabsTab>
                 <TabsTab value="board">
-                  <LayoutGrid className="size-3.5" />
-                  <span>交付看板</span>
+                  <Kanban className="size-3.5" />
+                  <span>看板与任务</span>
+                </TabsTab>
+                <TabsTab value="tracker">
+                  <ListChecks className="size-3.5" />
+                  <span>功能与缺陷</span>
                 </TabsTab>
                 <TabsTab value="roles">
                   <Users className="size-3.5" />
@@ -522,36 +578,30 @@ export default function ProjectCommandCenter(): React.JSX.Element {
           )}
         </div>
 
-        {/* Right: Quick Kanban jump + Single Contextual Primary CTA */}
+        {/* Right: Right Tool Drawer toggle + Contextual Primary CTA */}
         <div className="app-no-drag flex min-w-0 items-center justify-end gap-1.5">
-          {!isBotsTab && commandCenterTab !== 'board' && (
-            <Tooltip content="关闭项目管理并在右侧打开任务看板" side="bottom">
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={!kanbanTargetProjectId}
-                onClick={() => handleOpenKanban()}
+          {canToggleRightPane && (
+            <Tooltip
+              content={`右侧工具区（文件、改动与终端 · ${isMac ? '⌘E' : 'Ctrl+E'}）`}
+              side="bottom"
+            >
+              <button
+                type="button"
+                aria-label="切换右侧工具区"
+                onClick={handleToggleRightPane}
+                className={cn(
+                  'inline-flex size-8 cursor-pointer items-center justify-center rounded-full transition-[background-color,color] duration-140 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
+                  isRightDrawerVisible
+                    ? 'bg-[var(--surface-active)] text-[var(--text-primary)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+                )}
               >
-                <LayoutGrid className="size-3.5" />
-                <span>看板</span>
-              </Button>
-            </Tooltip>
-          )}
-          {commandCenterTab === 'board' && (
-            <Tooltip content="收起全屏并在右侧栏打开看板" side="bottom">
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={!kanbanTargetProjectId}
-                onClick={() => handleOpenKanban()}
-              >
-                <LayoutGrid className="size-3.5" />
-                <span>右侧栏</span>
-              </Button>
+                <PanelRight className="size-4" />
+              </button>
             </Tooltip>
           )}
 
-          {!subView && (
+          {!subView && commandCenterTab !== 'board' && commandCenterTab !== 'tracker' && (
             <Button
               variant="primary"
               size="sm"
@@ -683,6 +733,16 @@ export default function ProjectCommandCenter(): React.JSX.Element {
                   openAssistantWithPrompt={host.openAssistantWithPrompt}
                   host={host}
                   fullScreen
+                />
+              </div>
+            )}
+
+            {commandCenterTab === 'tracker' && (
+              <div className="flex min-h-0 flex-1 flex-col">
+                <TrackerModule
+                  activeProject={scopedProject}
+                  openAssistantWithPrompt={host.openAssistantWithPrompt}
+                  host={host}
                 />
               </div>
             )}

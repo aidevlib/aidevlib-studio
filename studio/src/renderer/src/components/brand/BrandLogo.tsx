@@ -34,7 +34,7 @@ const AUTO_DARK_GLOW_BY_SIZE: Readonly<Record<BrandLogoSize, string>> = {
 }
 
 /**
- * 统一品牌标识：AiDevLib Geometric "A" Mark (`aidevlib-logo.svg`)
+ * 统一品牌标识：AiDevLib Geometric "AD" Mark (`aidevlib-logo.svg`)
  * 深色模式下外层附带极轻微的边缘柔光与细描边，避免深黑底色与暗色背景融合。
  */
 export function BrandLogo({
@@ -54,17 +54,34 @@ export function BrandLogo({
       data-brand-logo-slot={size}
       aria-label={WORKBENCH_BRAND_NAME}
       className={cn(
-        'relative inline-flex shrink-0 items-center justify-center overflow-hidden bg-[#111113] select-none',
+        'relative inline-flex shrink-0 items-center justify-center overflow-hidden bg-[#18181B] select-none',
         SIZE_CLASSES[size],
         surfaceClasses,
         className
       )}
     >
-      <svg viewBox="0 0 32 32" fill="none" className="size-full" aria-hidden="true">
-        <rect width="32" height="32" fill="#111113" />
-        <path d="M6.2 25.5L13.8 6.5H18.4L10.8 25.5H6.2Z" fill="#FFFFFF" />
-        <rect x="18.2" y="13.5" width="7.4" height="4.4" rx="1.3" fill="#FFFFFF" fillOpacity="0.48" />
-        <rect x="15.2" y="20.5" width="10.4" height="5" rx="1.4" fill="#FFFFFF" />
+      <svg viewBox="0 0 1024 1024" fill="none" className="size-full" aria-hidden="true">
+        <rect width="1024" height="1024" fill="#18181B" />
+        <path
+          d="M417 297H491Q503 297 498.6 308.2L340.4 714.8Q336 726 324 726H250Q238 726 242.4 714.8L400.6 308.2Q405 297 417 297Z"
+          fill="#FFFFFF"
+        />
+        <path
+          d="M556 297H610A170 170 0 0 1 780 467V490H672V467A62 62 0 0 0 610 405H506L544.5 306Q548 297 556 297Z"
+          fill="#ABB0B5"
+        />
+        <path
+          d="M486 457H604Q620 457 620 473V550Q620 566 604 566H444L486 457Z"
+          fill="#939AA1"
+        />
+        <path
+          d="M424 617H556V726H394Q382 726 386.4 714.8L424 617Z"
+          fill="#DADDE0"
+        />
+        <path
+          d="M672 533H780V556A170 170 0 0 1 610 726H599V618H610A62 62 0 0 0 672 556V533Z"
+          fill="#DADDE0"
+        />
       </svg>
     </span>
   )

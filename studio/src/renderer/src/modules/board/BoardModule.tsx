@@ -11,7 +11,6 @@ import {
   Layers,
   List,
   Loader2,
-  Maximize2,
   Play,
   Plus,
   RefreshCw,
@@ -112,7 +111,6 @@ export default function BoardModule({
 
   const preferencesByProject = useWorkbenchStore((s) => s.preferencesByProject)
   const appSettings = useWorkbenchStore((s) => s.settings)
-  const openCommandCenter = useWorkbenchStore((s) => s.openCommandCenter)
   const closeCommandCenter = useWorkbenchStore((s) => s.closeCommandCenter)
 
   const [viewMode, setViewMode] = useState<BoardViewMode>('kanban')
@@ -576,7 +574,7 @@ export default function BoardModule({
                 render={
                   <button
                     type="button"
-                    className="inline-flex h-8 max-w-[220px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--surface-pill)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-[background-color,color] duration-140 hover:bg-[var(--surface-active)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] data-[popup-open]:bg-[var(--surface-active)]"
+                    className="inline-flex h-8 max-w-[260px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--surface-pill)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-[background-color,color] duration-140 hover:bg-[var(--surface-active)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] data-[popup-open]:bg-[var(--surface-active)]"
                   >
                     <Layers className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
                     <span className="truncate">
@@ -719,18 +717,6 @@ export default function BoardModule({
 
           {/* Right-aligned Primary Actions */}
           <div className="flex shrink-0 items-center gap-1.5">
-            {!fullScreen && activeProject && (
-              <Tooltip content="在项目管理中全屏展开看板" side="bottom">
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label="全屏展开看板"
-                  onClick={() => openCommandCenter('board', activeProject.id)}
-                >
-                  <Maximize2 className="size-3.5" />
-                </Button>
-              </Tooltip>
-            )}
             <Button variant="soft" size="sm" onClick={() => setImportDialogOpen(true)}>
               <FileDown className="size-3.5" />
               <span>导入 .md</span>
@@ -750,7 +736,7 @@ export default function BoardModule({
         <div className="border-t border-[var(--border-whisper)] px-4 py-1.5">
           <div className="thin-scroll -m-1 flex items-center gap-1.5 overflow-x-auto p-1">
             {/* Search Input (CJK IME Enter guarded + clear button) */}
-            <div className="relative flex min-w-[160px] max-w-[240px] flex-1 items-center">
+            <div className="relative flex min-w-[160px] max-w-[280px] flex-1 items-center">
               <Search
                 aria-hidden="true"
                 className="pointer-events-none absolute left-2.5 size-3.5 text-[var(--text-tertiary)]"

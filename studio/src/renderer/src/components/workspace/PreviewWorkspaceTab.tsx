@@ -22,7 +22,7 @@ import {
 } from 'lucide-react'
 import type { FilePreviewData } from '@shared/ipc-contract'
 import { useWorkbenchStore, type PreviewTarget } from '@/store/workbench-store'
-import { StreamingMarkdown } from '@/components/markdown/StreamingMarkdown'
+import { MarkdownDocumentWithToc } from '@/components/markdown/MarkdownDocumentWithToc'
 import { MermaidBlock } from '@/components/markdown/MermaidBlock'
 import { CodeLinesView, FileViewerPane } from './FileViewerPane'
 import { WebPreviewPane } from './WebPreviewPane'
@@ -576,12 +576,12 @@ function ArtifactPreviewBody({
       {isSourceVisible ? (
         <CodeLinesView code={target.content} language={sourceLanguage} wrap={wrap} />
       ) : target.language === 'markdown' ? (
-        <div className="thin-scroll min-h-0 flex-1 overflow-y-auto bg-[var(--surface-canvas)]">
-          <StreamingMarkdown
-            content={target.content}
-            className="mx-auto max-w-[46rem] px-6 py-5"
-          />
-        </div>
+        <MarkdownDocumentWithToc
+          content={target.content}
+          scrollKey={`artifact:${target.nonce}`}
+          maxWidthClassName="max-w-[46rem]"
+          className="bg-[var(--surface-canvas)]"
+        />
       ) : target.language === 'svg' ? (
         <SvgArtifactViewer key={target.nonce} title={target.title} content={target.content} />
       ) : target.language === 'html' ? (

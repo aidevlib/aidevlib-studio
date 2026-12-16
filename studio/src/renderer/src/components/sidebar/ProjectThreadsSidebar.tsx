@@ -203,6 +203,8 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
   const activeThreadId = useWorkbenchStore((s) => s.activeThreadId)
   const prototypeStudioOpen = useWorkbenchStore((s) => s.prototypeStudioOpen)
   const activePrototypeIdForStudio = useWorkbenchStore((s) => s.activePrototypeIdForStudio)
+  const commandCenterOpen = useWorkbenchStore((s) => s.commandCenterOpen)
+  const commandCenterTab = useWorkbenchStore((s) => s.commandCenterTab)
   const runningThreads = useWorkbenchStore((s) => s.runningThreads)
   const pendingApprovalThreads = useWorkbenchStore((s) => s.pendingApprovalThreads)
   const pendingQuestionThreads = useWorkbenchStore((s) => s.pendingQuestionThreads)
@@ -405,7 +407,7 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
       key={rowKey}
       thread={thread}
       projects={projects}
-      isSelected={!prototypeStudioOpen && activeThreadId === thread.id}
+      isSelected={!prototypeStudioOpen && !commandCenterOpen && activeThreadId === thread.id}
       isRunning={Boolean(runningThreads[thread.id]) || teamStatusByThread.runningSet.has(thread.id)}
       waitingApproval={
         (pendingApprovalThreads[thread.id] ?? 0) > 0 ||
@@ -576,7 +578,12 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
         <button
           type="button"
           onClick={() => openCommandCenter('overview', activeProjectId ?? null)}
-          className="group flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-2.5 text-[13.5px] font-normal text-[var(--text-primary)] transition-[background-color] duration-120 hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+          className={cn(
+            'group flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-2.5 text-[13.5px] transition-[background-color] duration-120 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
+            commandCenterOpen && commandCenterTab !== 'bots'
+              ? 'bg-[var(--surface-active)] font-medium text-[var(--text-primary)]'
+              : 'font-normal text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+          )}
         >
           <FolderKanban
             className="size-4 shrink-0 text-[var(--text-secondary)] transition-colors duration-120 group-hover:text-[var(--text-primary)]"
@@ -591,7 +598,12 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
         <button
           type="button"
           onClick={() => openCommandCenter('bots', null)}
-          className="group flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-2.5 text-[13.5px] font-normal text-[var(--text-primary)] transition-[background-color] duration-120 hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+          className={cn(
+            'group flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-[10px] px-2.5 text-[13.5px] transition-[background-color] duration-120 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
+            commandCenterOpen && commandCenterTab === 'bots'
+              ? 'bg-[var(--surface-active)] font-medium text-[var(--text-primary)]'
+              : 'font-normal text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+          )}
         >
           <Bot
             className="size-4 shrink-0 text-[var(--text-secondary)] transition-colors duration-120 group-hover:text-[var(--text-primary)]"
@@ -763,10 +775,10 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
                         )}
 
                         <div className="pointer-events-none absolute right-0 flex items-center gap-0.5 opacity-0 transition-opacity duration-120 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-has-[[data-popup-open]]:pointer-events-auto group-has-[[data-popup-open]]:opacity-100">
-                          <Tooltip content="在右侧打开项目看板" side="right">
+                          <Tooltip content="打开项目看板" side="right">
                             <button
                               type="button"
-                              aria-label={`在右侧打开 ${project.name} 项目看板`}
+                              aria-label={`打开 ${project.name} 项目看板`}
                               onClick={() => openProjectPlugin('board', project.id)}
                               className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-secondary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-active)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
                             >
@@ -871,7 +883,7 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
                                 onClick={() => openProjectPlugin('board', project.id)}
                               >
                                 <LayoutGrid className="size-3.5" strokeWidth={1.75} />
-                                在右侧打开项目看板
+                                打开项目看板
                               </DropdownMenuItem>
                               <DropdownMenuItem
                                 onClick={() => handleCreateThread(project.id)}

@@ -15,10 +15,7 @@ import {
 } from 'lucide-react'
 import {
   getProjectPlugins,
-  getWorkbenchModule,
   isProjectPluginId,
-  renderWorkbenchModule,
-  useWorkbenchHost,
   type RightDrawerTab
 } from '@/modules/module-registry'
 import { useWorkbenchStore } from '@/store/workbench-store'
@@ -46,7 +43,6 @@ const DEFAULT_WIDTH = 480
 const SIDEBAR_WIDTH = 260
 const MIN_CHAT_WIDTH = 440
 const PREVIEW_MIN_WIDTH = 540
-const PLUGIN_MIN_WIDTH = 640
 
 function getViewportWidth(): number {
   return typeof window !== 'undefined' ? window.innerWidth : 1360
@@ -88,8 +84,6 @@ function OverviewMiniIcon({ className }: { className?: string }): React.JSX.Elem
 }
 
 export function RightWorkspaceDrawer(): React.JSX.Element | null {
-  const host = useWorkbenchHost()
-
   const sidebarOpen = useWorkbenchStore((s) => s.sidebarOpen)
   const rightDrawerOpen = useWorkbenchStore((s) => s.rightDrawerOpen)
   const rawRightDrawerTab = useWorkbenchStore((s) => s.rightDrawerTab)
@@ -120,9 +114,13 @@ export function RightWorkspaceDrawer(): React.JSX.Element | null {
   const [prevSidebarOpen, setPrevSidebarOpen] = useState(sidebarOpen)
   const dragStartRef = useRef<{ x: number; w: number } | null>(null)
 
-  const normalizedTab: RightDrawerTab =
-    rawRightDrawerTab === 'copilot' ? 'files' : rawRightDrawerTab
-  const effectiveTab: RightDrawerTab = !activeProject
+  const normalizedTab: Exclude<RightDrawerTab, 'copilot' | 'board' | 'tracker'> =
+    rawRightDrawerTab === 'copilot' ||
+    rawRightDrawerTab === 'board' ||
+    rawRightDrawerTab === 'tracker'
+      ? 'files'
+      : rawRightDrawerTab
+  const effectiveTab: Exclude<RightDrawerTab, 'copilot' | 'board' | 'tracker'> = !activeProject
     ? 'preview'
     : normalizedTab === 'preview' && !previewTarget
       ? 'files'
@@ -158,14 +156,7 @@ export function RightWorkspaceDrawer(): React.JSX.Element | null {
     if (widthSyncKey !== null) {
       const availableWidth = getAvailableWidth(sidebarOpen, viewportWidth)
       const clampedCurrent = clampDrawerWidth(width, sidebarOpen, viewportWidth)
-      if (isProjectPluginId(effectiveTab) && clampedCurrent < PLUGIN_MIN_WIDTH) {
-        const target = clampDrawerWidth(
-          Math.min(760, Math.floor(availableWidth * 0.6)),
-          sidebarOpen,
-          viewportWidth
-        )
-        if (target > clampedCurrent) setWidth(target)
-      } else if (effectiveTab === 'preview' && previewTarget && clampedCurrent < PREVIEW_MIN_WIDTH) {
+      if (effectiveTab === 'preview' && previewTarget && clampedCurrent < PREVIEW_MIN_WIDTH) {
         const target = clampDrawerWidth(
           Math.min(620, Math.floor(availableWidth * 0.54)),
           sidebarOpen,
@@ -176,10 +167,15 @@ export function RightWorkspaceDrawer(): React.JSX.Element | null {
     }
   }
 
-  // Normalize stale store tab if preview was cleared while on preview tab
+  // Normalize stale store tab if preview was cleared or legacy plugin tab was persisted
   useEffect(() => {
     if (!activeProject) return
-    if (rawRightDrawerTab === 'copilot' || (rawRightDrawerTab === 'preview' && !previewTarget)) {
+    if (
+      rawRightDrawerTab === 'copilot' ||
+      rawRightDrawerTab === 'board' ||
+      rawRightDrawerTab === 'tracker' ||
+      (rawRightDrawerTab === 'preview' && !previewTarget)
+    ) {
       setRightDrawerTab('files')
     }
   }, [activeProject, previewTarget, rawRightDrawerTab, setRightDrawerTab])
@@ -256,14 +252,9 @@ export function RightWorkspaceDrawer(): React.JSX.Element | null {
   const maxDrawerWidth = getMaxDrawerWidth(sidebarOpen, viewportWidth)
   const effectiveWidth = clampDrawerWidth(width, sidebarOpen, viewportWidth)
   const isWideForExplorer = effectiveWidth >= 620
-  const isPluginView = isProjectPluginId(effectiveTab)
 
   const spaciousTarget = maxDrawerWidth
-  const standardTarget = clampDrawerWidth(
-    isPluginView ? (maxDrawerWidth <= 680 ? 500 : 580) : 460,
-    sidebarOpen,
-    viewportWidth
-  )
+  const standardTarget = clampDrawerWidth(460, sidebarOpen, viewportWidth)
   const isSpacious = effectiveWidth >= spaciousTarget - 24
 
   const handleToggleWidth = (): void => {
@@ -291,24 +282,15 @@ export function RightWorkspaceDrawer(): React.JSX.Element | null {
         return previewTarget?.kind === 'web'
           ? { label: '浏览器', icon: Globe }
           : { label: '预览', icon: Eye }
-      default: {
-        const mod = getWorkbenchModule(effectiveTab)
-        return {
-          label: mod?.label ?? '工作区',
-          icon: mod?.icon ?? FolderTree
-        }
-      }
     }
   })()
 
   const ActiveIcon = activeHeaderMeta.icon
   const widthToggleTooltip = isSpacious
     ? '收窄右侧面板'
-    : isPluginView
-      ? '展开更宽视角'
-      : effectiveTab === 'files'
-        ? '展开宽屏视图（目录 + 预览并排）'
-        : '展开宽屏视图'
+    : effectiveTab === 'files'
+      ? '展开宽屏视图（目录 + 预览并排）'
+      : '展开宽屏视图'
 
   return (
     <aside
@@ -435,18 +417,13 @@ export function RightWorkspaceDrawer(): React.JSX.Element | null {
                     if (!isProjectPluginId(plugin.id)) return null
                     const pluginId = plugin.id
                     const PluginIcon = plugin.icon
-                    const isActive = effectiveTab === pluginId
                     return (
                       <DropdownMenuItem
                         key={pluginId}
                         onClick={() => handleSelectView(pluginId)}
-                        className={cn(isActive && 'bg-[var(--surface-active)] font-medium')}
                       >
                         <PluginIcon className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
                         <span className="min-w-0 flex-1 truncate">{plugin.label}</span>
-                        {isActive && (
-                          <Check className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
-                        )}
                       </DropdownMenuItem>
                     )
                   })}
@@ -536,22 +513,6 @@ export function RightWorkspaceDrawer(): React.JSX.Element | null {
         </Suspense>
       )}
 
-      {activeProject && isProjectPluginId(effectiveTab) && (
-        <Suspense
-          fallback={
-            <div className="flex min-h-0 flex-1 items-center justify-center gap-2 bg-[var(--surface-canvas)] text-xs text-[var(--text-secondary)]">
-              <Loader2 className="size-4 animate-spin" />
-              <span>正在加载项目插件…</span>
-            </div>
-          }
-        >
-          {renderWorkbenchModule(effectiveTab, {
-            activeProject,
-            openAssistantWithPrompt: host.openAssistantWithPrompt,
-            host
-          })}
-        </Suspense>
-      )}
     </aside>
   )
 }

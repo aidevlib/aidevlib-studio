@@ -1385,6 +1385,20 @@ fn dispatch_rpc(
             }
             (Ok(json!({})), false)
         }
+        "getReplayBuffer" => {
+            let Ok(session) = get_session(state, payload) else {
+                return (Err("Session not found".into()), false);
+            };
+            let (data, bytes, truncated) = session.get_replay_buffer();
+            (
+                Ok(json!({
+                    "data": data,
+                    "bytes": bytes,
+                    "truncated": truncated
+                })),
+                false,
+            )
+        }
         "resetInputModes" => {
             if let Ok(session) = get_session(state, payload) {
                 session.reset_input_modes();

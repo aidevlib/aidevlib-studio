@@ -59,7 +59,7 @@ export const CodeBlockView = memo(function CodeBlockView({
   const [copied, setCopied] = useState(false)
   const [wrapOverride, setWrapOverride] = useState<boolean | null>(null)
   const [expanded, setExpanded] = useState(false)
-  const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null)
+  const [highlightState, setHighlightState] = useState<{ key: string; html: string } | null>(null)
   const [isDark, setIsDark] = useState(() =>
     typeof document !== 'undefined' ? document.documentElement.classList.contains('dark') : true
   )
@@ -69,6 +69,11 @@ export const CodeBlockView = memo(function CodeBlockView({
   const isCollapsible = lineCount > COLLAPSE_LINE_THRESHOLD
   const isCollapsed = isCollapsible && !expanded
   const previewLang = resolvePreviewArtifactLang(language, code)
+  const cleanLang = language.trim().toLowerCase() || 'text'
+  const canHighlight = cleanLang !== 'text' && cleanLang !== 'plaintext' && code.length <= 40_000
+  const highlightKey = `${cleanLang}\0${isDark ? '1' : '0'}\0${code}`
+  const highlightedHtml =
+    canHighlight && highlightState?.key === highlightKey ? highlightState.html : null
 
   useEffect(() => {
     const observer = new MutationObserver(() => {
@@ -79,24 +84,20 @@ export const CodeBlockView = memo(function CodeBlockView({
   }, [])
 
   useEffect(() => {
+    if (!canHighlight) return
     let active = true
-    const cleanLang = language.trim().toLowerCase() || 'text'
-    if (cleanLang === 'text' || cleanLang === 'plaintext' || code.length > 40_000) {
-      setHighlightedHtml(null)
-      return
-    }
     const shikiLang = cleanLang === 'svg' ? 'xml' : cleanLang
     void loadShikiHighlighter()
       .then((fn) => fn(code, shikiLang, isDark))
       .then((html) => {
         if (active && html) {
-          setHighlightedHtml(html)
+          setHighlightState({ key: highlightKey, html })
         }
       })
     return () => {
       active = false
     }
-  }, [code, language, isDark])
+  }, [canHighlight, cleanLang, code, highlightKey, isDark])
 
   const handleCopy = (): void => {
     void navigator.clipboard.writeText(code).then(() => {

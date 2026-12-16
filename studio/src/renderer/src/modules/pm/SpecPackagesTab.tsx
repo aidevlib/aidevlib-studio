@@ -50,6 +50,7 @@ import {
   summarizeSpecPatch
 } from '@/components/ai/copilot-patches'
 import { StreamingMarkdown } from '@/components/markdown/StreamingMarkdown'
+import { MarkdownDocumentWithToc } from '@/components/markdown/MarkdownDocumentWithToc'
 import { StatusGlyph } from '@/components/work/StatusGlyph'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsList, TabsTab } from '@/components/ui/tabs'
@@ -1145,7 +1146,7 @@ function SpecDetailEditor({
                   </DropdownMenuItem>
                   <DropdownMenuItem onClick={() => onOpenKanban(spec.projectId)}>
                     <LayoutGrid className="size-3.5" />
-                    <span>在右侧打开项目看板</span>
+                    <span>打开项目看板</span>
                   </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem destructive onClick={() => void handleDelete()}>
@@ -1299,12 +1300,13 @@ function SpecDetailEditor({
         {innerTab !== 'signoffs' ? (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {viewMode === 'preview' ? (
-              <div className="thin-scroll min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable] px-6 py-5">
-                {getActiveMarkdownValue(innerTab).trim() ? (
-                  <div className="mx-auto max-w-[820px]">
-                    <StreamingMarkdown content={getActiveMarkdownValue(innerTab)} />
-                  </div>
-                ) : (
+              getActiveMarkdownValue(innerTab).trim() ? (
+                <MarkdownDocumentWithToc
+                  content={getActiveMarkdownValue(innerTab)}
+                  scrollKey={`${spec.id}:${innerTab}`}
+                />
+              ) : (
+                <div className="thin-scroll min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable] px-6 py-5">
                   <div className="flex flex-col items-center justify-center py-16 text-center">
                     <FileText
                       className="mb-2.5 size-7 text-[var(--text-tertiary)]"
@@ -1341,8 +1343,8 @@ function SpecDetailEditor({
                       </Button>
                     </div>
                   </div>
-                )}
-              </div>
+                </div>
+              )
             ) : (
               <div className="flex min-h-0 flex-1 flex-col p-4">
                 <textarea

@@ -5,7 +5,7 @@ import type { ToastKind } from '@/components/ui/toast'
 
 export type WorkbenchModuleScope = 'global' | 'project'
 
-export type WorkbenchModulePlacement = 'right_pane'
+export type WorkbenchModulePlacement = 'main_stage' | 'right_pane'
 
 export type ProjectPluginId = 'board' | 'tracker'
 
@@ -81,7 +81,7 @@ const registry: WorkbenchModuleDefinition[] = [
     icon: Kanban,
     order: 10,
     scope: 'project',
-    placement: 'right_pane',
+    placement: 'main_stage',
     defaultEnabled: true,
     loadComponent: () => import('./board/BoardModule')
   },
@@ -91,7 +91,7 @@ const registry: WorkbenchModuleDefinition[] = [
     icon: ListChecks,
     order: 20,
     scope: 'project',
-    placement: 'right_pane',
+    placement: 'main_stage',
     defaultEnabled: true,
     loadComponent: () => import('./tracker/TrackerModule')
   }
@@ -124,9 +124,7 @@ export function isProjectPluginId(id: string): id is ProjectPluginId {
 }
 
 export function getProjectPlugins(): readonly WorkbenchModuleDefinition[] {
-  return registry.filter(
-    (m) => m.scope === 'project' && m.placement === 'right_pane' && m.defaultEnabled !== false
-  )
+  return registry.filter((m) => m.scope === 'project' && m.defaultEnabled !== false)
 }
 
 export function getWorkbenchModule(moduleId: string): WorkbenchModuleDefinition | undefined {

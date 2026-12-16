@@ -96,9 +96,15 @@ export class WorkbenchTerminalService {
         rows: Math.max(5, input.rows)
       })
       this.activeSessions.add(input.sessionId)
-      const snapshotAnsi = res.snapshot
+      let snapshotAnsi = res.snapshot
         ? `${res.snapshot.scrollbackAnsi ?? ''}${res.snapshot.snapshotAnsi ?? ''}`
         : undefined
+      if (!res.isNew && (!snapshotAnsi || snapshotAnsi.length === 0)) {
+        const replay = await client.getReplayBuffer(input.sessionId).catch(() => null)
+        if (replay?.data) {
+          snapshotAnsi = replay.data
+        }
+      }
       return { ok: true, snapshotAnsi }
     } catch (err) {
       return {

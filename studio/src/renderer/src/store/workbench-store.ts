@@ -35,7 +35,7 @@ import { syncDocumentWindowChromeInsets } from '@/lib/window-chrome'
  * never stores `'copilot'`.
  */
 export type RightDrawerTab = CoreRightDrawerTab | 'copilot'
-export type CommandCenterTab = 'overview' | 'specs' | 'roles' | 'bots' | 'board'
+export type CommandCenterTab = 'overview' | 'specs' | 'board' | 'tracker' | 'roles' | 'bots'
 export type { CopilotContext, CoreRightDrawerTab, ProjectPluginId }
 
 /** High-frequency streaming TurnItems live outside Zustand so only the active row re-renders. */
@@ -76,8 +76,13 @@ function nextDraftNonce(): number {
   return draftNonceSeq
 }
 
-function normalizeRightDrawerTab(tab: RightDrawerTab): CoreRightDrawerTab {
-  return tab === 'copilot' ? 'files' : tab
+type RightDrawerToolTab = Exclude<CoreRightDrawerTab, 'board' | 'tracker'>
+
+function normalizeDrawerToolTab(tab: RightDrawerTab): RightDrawerToolTab {
+  if (tab === 'copilot' || tab === 'board' || tab === 'tracker') {
+    return 'files'
+  }
+  return tab
 }
 
 export type SettingsSection = 'appearance' | 'providers' | 'data' | 'about'
@@ -238,6 +243,7 @@ interface WorkbenchState {
   setComposerDraftAttachments: (draftKey: string, attachments: ChatAttachment[]) => void
   clearComposerDraft: (draftKey: string) => void
   seedComposerDraft: (text: string) => void
+  appendComposerAnnotatedImage: (attachment: ChatAttachment | null, noteText?: string) => void
   handleEngineEvent: (event: EngineStreamEvent) => void
 }
 
@@ -1285,8 +1291,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       })
       return
     }
-    const current = normalizeRightDrawerTab(state.rightDrawerTab)
-    const resolvedTab: CoreRightDrawerTab =
+    const current = normalizeDrawerToolTab(state.rightDrawerTab)
+    const resolvedTab: RightDrawerToolTab =
       current === 'preview' && !state.previewTarget ? 'files' : current
     set({
       rightDrawerOpen: true,
@@ -1298,8 +1304,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
   setRightDrawerTab: (tab) => {
+    if (tab === 'board' || tab === 'tracker') {
+      get().openProjectPlugin(tab)
+      return
+    }
     const state = get()
-    const resolvedTab = normalizeRightDrawerTab(tab)
+    const resolvedTab = normalizeDrawerToolTab(tab)
     if (resolvedTab === 'preview') {
       if (!state.previewTarget) return
       set({ rightDrawerTab: 'preview', rightDrawerOpen: true, overviewNarrowOpen: false })
@@ -1313,6 +1323,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
   toggleRightDrawerTab: (tab) => {
     if (tab === 'copilot') return
+    if (tab === 'board' || tab === 'tracker') {
+      get().openProjectPlugin(tab)
+      return
+    }
     const state = get()
     if (tab === 'preview') {
       if (!state.previewTarget) return
@@ -1334,8 +1348,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
   openRightDrawerTab: (tab, focusFile) => {
+    if (tab === 'board' || tab === 'tracker') {
+      get().openProjectPlugin(tab)
+      return
+    }
     const state = get()
-    const resolvedTab = normalizeRightDrawerTab(tab)
+    const resolvedTab = normalizeDrawerToolTab(tab)
     if (resolvedTab === 'preview') {
       if (!state.previewTarget) return
       set({ rightDrawerOpen: true, rightDrawerTab: 'preview', overviewNarrowOpen: false })
@@ -1355,33 +1373,26 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
   openProjectPlugin: (pluginId, projectId) => {
     const state = get()
-    const targetProjectId = projectId ?? state.activeProjectId
+    const targetProjectId = projectId ?? state.activeProjectId ?? state.projects[0]?.id ?? null
     if (!targetProjectId) return
     const project = state.projects.find((p) => p.id === targetProjectId)
     if (!project) return
 
     const switchingProject = state.activeProjectId !== targetProjectId
-    const activeThread = state.activeThreadId
-      ? (state.threads.find((t) => t.id === state.activeThreadId) ?? null)
-      : null
-    const needsThreadSync =
-      switchingProject && (!activeThread || activeThread.projectId !== targetProjectId)
-    const fallbackProjectThread = needsThreadSync
-      ? (state.threads.find((t) => t.projectId === targetProjectId) ?? null)
-      : null
 
     set((s) => ({
       activeProjectId: targetProjectId,
       ...withExpandedProject(s.expandedProjects, targetProjectId),
-      commandCenterOpen: false,
-      rightDrawerOpen: true,
-      rightDrawerTab: pluginId,
+      commandCenterOpen: true,
+      commandCenterTab: pluginId,
+      commandCenterProjectId: targetProjectId,
+      prototypeStudioOpen: false,
+      activePrototypeIdForStudio: null,
+      rightDrawerOpen: false,
+      overviewPanelOpen: false,
       overviewNarrowOpen: false,
       ...(switchingProject
         ? { copilotContext: null, gitFocusFile: null, explorerFocusFile: null }
-        : {}),
-      ...(needsThreadSync && !fallbackProjectThread
-        ? { activeThreadId: null, activeTurns: [], transcriptLoading: false }
         : {})
     }))
 
@@ -1390,9 +1401,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const pref = get().preferencesByProject[targetProjectId]
       if (pref?.provider) {
         void get().ensureProviderModels(pref.provider)
-      }
-      if (fallbackProjectThread) {
-        void get().selectThread(fallbackProjectThread.id)
       }
     }
   },
@@ -1829,6 +1837,33 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({
       composerDraftsByKey: nextDrafts,
       composerDraftSeed: { text, nonce: nextDraftNonce() }
+    })
+  },
+
+  appendComposerAnnotatedImage: (attachment, noteText) => {
+    const state = get()
+    const draftKey = getComposerDraftKey(state.activeThreadId, state.activeProjectId)
+    const prev = state.composerDraftsByKey[draftKey]
+    const prevText = prev?.text ?? ''
+    const trimmedNote = noteText?.trim() ?? ''
+    const nextText = trimmedNote
+      ? prevText.trim()
+        ? `${prevText.trimEnd()}\n\n${trimmedNote}`
+        : trimmedNote
+      : prevText
+    const nextAttachments = attachment
+      ? [...(prev?.attachments ?? []), attachment]
+      : (prev?.attachments ?? [])
+    const nextDrafts = normalizeDraftsMap(state.composerDraftsByKey, draftKey, {
+      text: nextText,
+      attachments: nextAttachments
+    })
+    schedulePersistComposerDrafts(nextDrafts)
+    set({
+      composerDraftsByKey: nextDrafts,
+      ...(trimmedNote
+        ? { composerDraftSeed: { text: nextText, nonce: nextDraftNonce() } }
+        : {})
     })
   },
 

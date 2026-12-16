@@ -18,7 +18,7 @@ import {
 } from 'lucide-react'
 import type { FilePreviewData } from '@shared/ipc-contract'
 import { FileTypeIcon } from '@/components/file-tree'
-import { StreamingMarkdown } from '@/components/markdown/StreamingMarkdown'
+import { MarkdownDocumentWithToc } from '@/components/markdown/MarkdownDocumentWithToc'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -628,12 +628,12 @@ export function FileViewerPane({
 
       {/* Body rendered by file kind on pure clean canvas surface */}
       {preview.kind === 'markdown' && viewMode === 'preview' && (
-        <div className="thin-scroll min-h-0 flex-1 overflow-y-auto bg-[var(--surface-canvas)]">
-          <StreamingMarkdown
-            content={preview.content ?? ''}
-            className="mx-auto max-w-[46rem] px-6 py-5"
-          />
-        </div>
+        <MarkdownDocumentWithToc
+          content={preview.content ?? ''}
+          scrollKey={preview.absolutePath}
+          maxWidthClassName="max-w-[46rem]"
+          className="bg-[var(--surface-canvas)]"
+        />
       )}
 
       {preview.kind === 'html' && viewMode === 'preview' && (

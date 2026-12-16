@@ -1,7 +1,10 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { tmpdir } from 'node:os'
 import type {
   ApprovalMeta,
+  EffortLevel,
+  EffortOption,
   ModelOption,
   PermissionMode,
   ProviderProbeInfo,
@@ -202,9 +205,94 @@ export function buildCodexTurnStartParams(input: {
  * Structured adapter for OpenAI Codex CLI (`codex app-server`) over newline-delimited JSON-RPC.
  * Reuses the user's local `~/.codex` login with zero cloud proxy.
  */
+const MODEL_CACHE_TTL_MS = 15 * 60 * 1000
+
+const CODEX_EFFORT_LABELS: Readonly<Record<EffortLevel, string>> = {
+  low: 'Low',
+  medium: 'Med',
+  high: 'High',
+  xhigh: 'XHigh'
+}
+
+const VALID_CODEX_EFFORTS = new Set<EffortLevel>(['low', 'medium', 'high', 'xhigh'])
+
+export function parseCodexModelListResult(raw: unknown): ModelOption[] {
+  const rec = asRecord(raw)
+  const list = Array.isArray(raw)
+    ? raw
+    : Array.isArray(rec?.data)
+      ? rec.data
+      : Array.isArray(rec?.models)
+        ? rec.models
+        : []
+  const models: ModelOption[] = []
+  const seen = new Set<string>()
+  for (const item of list) {
+    const entry = asRecord(item)
+    if (!entry || entry.hidden === true) continue
+    const id =
+      (typeof entry.id === 'string' && entry.id.trim()) ||
+      (typeof entry.model === 'string' && entry.model.trim()) ||
+      ''
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    const label =
+      (typeof entry.displayName === 'string' && entry.displayName.trim()) ||
+      (typeof entry.display_name === 'string' && entry.display_name.trim()) ||
+      (typeof entry.name === 'string' && entry.name.trim()) ||
+      id
+    const rawEfforts = Array.isArray(entry.supportedReasoningEfforts)
+      ? entry.supportedReasoningEfforts
+      : Array.isArray(entry.supported_reasoning_efforts)
+        ? entry.supported_reasoning_efforts
+        : []
+    const efforts: EffortOption[] = []
+    for (const rawEff of rawEfforts) {
+      const effRec = asRecord(rawEff)
+      const val =
+        typeof rawEff === 'string'
+          ? rawEff
+          : (typeof effRec?.reasoningEffort === 'string' && effRec.reasoningEffort) ||
+            (typeof effRec?.effort === 'string' && effRec.effort) ||
+            ''
+      const normalized = val.toLowerCase() as EffortLevel
+      if (VALID_CODEX_EFFORTS.has(normalized) && !efforts.some((e) => e.value === normalized)) {
+        efforts.push({ value: normalized, label: CODEX_EFFORT_LABELS[normalized] })
+      }
+    }
+    const rawDefaultEffort =
+      typeof entry.defaultReasoningEffort === 'string'
+        ? entry.defaultReasoningEffort
+        : typeof entry.default_reasoning_effort === 'string'
+          ? entry.default_reasoning_effort
+          : undefined
+    const defaultEffort =
+      rawDefaultEffort && VALID_CODEX_EFFORTS.has(rawDefaultEffort.toLowerCase() as EffortLevel)
+        ? (rawDefaultEffort.toLowerCase() as EffortLevel)
+        : undefined
+    const contextWindow = readNum(entry, [
+      'contextWindow',
+      'context_window',
+      'modelContextWindow',
+      'model_context_window'
+    ])
+    models.push({
+      id,
+      label,
+      provider: 'codex',
+      efforts,
+      ...(defaultEffort ? { defaultEffort } : {}),
+      ...(contextWindow ? { contextWindow } : {})
+    })
+  }
+  return models
+}
+
 export class CodexAppServerAdapter implements StructuredAgentAdapter {
   readonly providerId = 'codex' as const
   private cachedProbe: ProviderProbeInfo | null = null
+  private cachedModels: ModelOption[] | null = null
+  private cachedModelsAt = 0
   private readonly activeChildren = new Map<string, ChildProcessWithoutNullStreams>()
 
   async probe(): Promise<ProviderProbeInfo> {
@@ -212,7 +300,57 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
     return this.cachedProbe
   }
 
-  async listModels(): Promise<ModelOption[]> {
+  async listModels(cwd?: string): Promise<ModelOption[]> {
+    if (
+      this.cachedModels &&
+      this.cachedModels.length > 0 &&
+      Date.now() - this.cachedModelsAt < MODEL_CACHE_TTL_MS
+    ) {
+      return this.cachedModels
+    }
+    const probe = this.cachedProbe ?? (await this.probe())
+    if (!probe.installed || !probe.executablePath) {
+      return [...CODEX_FALLBACK_MODELS]
+    }
+    const safeCwd = resolveSafeSpawnCwd(cwd ?? tmpdir())
+    const child = spawn(probe.executablePath, ['app-server'], {
+      cwd: safeCwd,
+      env: { ...process.env, PATH: buildAugmentedPath() },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      shell: needsWindowsCmdShell(probe.executablePath)
+    })
+    child.stdin.on('error', () => {
+      // Ignore EPIPE on early exit
+    })
+    const peer = new AcpJsonRpcPeer(child.stdout, child.stdin)
+    child.on('error', () => {
+      peer.close()
+    })
+    try {
+      await peer.request(
+        'initialize',
+        { clientInfo: { name: 'aidevlib-studio', version: '0.1.0' } },
+        8_000
+      )
+      peer.notify('initialized', {})
+      const result = await peer.request('model/list', { includeHidden: false }, 8_000)
+      const parsed = parseCodexModelListResult(result)
+      if (parsed.length > 0) {
+        this.cachedModels = parsed
+        this.cachedModelsAt = Date.now()
+        return parsed
+      }
+    } catch {
+      // Fall back to static defaults when codex CLI is offline or unauthenticated
+    } finally {
+      peer.close()
+      try {
+        child.kill('SIGTERM')
+      } catch {
+        // Ignore
+      }
+    }
     return [...CODEX_FALLBACK_MODELS]
   }
 

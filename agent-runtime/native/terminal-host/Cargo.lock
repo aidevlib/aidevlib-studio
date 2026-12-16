@@ -12,6 +12,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aidevlib-terminal-host"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "interprocess",
+ "libc",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "alacritty_terminal"
 version = "0.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -297,19 +310,6 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
-]
-
-[[package]]
-name = "aidevlib-terminal-host"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "interprocess",
- "libc",
- "portable-pty",
- "serde",
- "serde_json",
- "uuid",
 ]
 
 [[package]]

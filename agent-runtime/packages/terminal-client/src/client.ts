@@ -14,6 +14,7 @@ import {
   type HelloResponse,
   type SessionInfo,
   type StreamFraming,
+  type TerminalReplayBuffer,
   type TerminalSnapshot,
 } from "./protocol.js";
 
@@ -291,6 +292,10 @@ export class TerminalHostClient {
 
   async getSnapshot(sessionId: string): Promise<TerminalSnapshot> {
     return this.request("getSnapshot", { sessionId });
+  }
+
+  async getReplayBuffer(sessionId: string): Promise<TerminalReplayBuffer> {
+    return this.request("getReplayBuffer", { sessionId });
   }
 
   async clearScrollback(sessionId: string): Promise<void> {

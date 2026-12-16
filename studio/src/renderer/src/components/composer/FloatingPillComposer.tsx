@@ -1746,6 +1746,10 @@ export function FloatingPillComposer({
               onOpenExternalChange={setModelPickerOpen}
               onChange={(next) => {
                 void updateActiveSelection(next)
+                if (next.provider !== provider && activeTurns.length > 0) {
+                  const providerLabel = PROVIDER_DISPLAY_NAMES[next.provider] ?? next.provider
+                  showToast(`已切换至 ${providerLabel}，下条消息将自动携带当前对话上下文`, 'info')
+                }
               }}
             />
 

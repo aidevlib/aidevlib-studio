@@ -9,7 +9,7 @@ use crate::protocol::{
 };
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 const MAX_PENDING_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PENDING_RECORDS: usize = 4096;
+const REPLAY_BUFFER_MAX_BYTES: usize = 512 * 1024;
 const PAUSE_FAILSAFE: Duration = Duration::from_secs(5);
 
 pub type StreamSink = Arc<dyn Fn(StreamEvent) + Send + Sync>;
@@ -51,10 +52,56 @@ struct SessionOutputState {
     pending_bytes: usize,
     pending_seq: u64,
     pending_overflowed: bool,
+    replay_bytes: VecDeque<u8>,
+    replay_truncated: bool,
 }
 
 impl SessionOutputState {
+    fn push_replay(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() >= REPLAY_BUFFER_MAX_BYTES {
+            self.replay_bytes.clear();
+            let start = bytes.len() - REPLAY_BUFFER_MAX_BYTES;
+            self.replay_bytes.extend(&bytes[start..]);
+            self.replay_truncated = true;
+            return;
+        }
+        let needed = self.replay_bytes.len() + bytes.len();
+        if needed > REPLAY_BUFFER_MAX_BYTES {
+            let drop_count = needed - REPLAY_BUFFER_MAX_BYTES;
+            for _ in 0..drop_count {
+                self.replay_bytes.pop_front();
+            }
+            self.replay_truncated = true;
+        }
+        self.replay_bytes.extend(bytes);
+    }
+
+    fn clear_replay(&mut self) {
+        self.replay_bytes.clear();
+        self.replay_truncated = false;
+    }
+
+    fn replay_buffer_snapshot(&self) -> (String, usize, bool) {
+        let mut raw: Vec<u8> = self.replay_bytes.iter().copied().collect();
+        if self.replay_truncated {
+            let mut trim = 0;
+            while trim < raw.len() && (raw[trim] & 0xC0) == 0x80 {
+                trim += 1;
+            }
+            if trim > 0 {
+                raw.drain(..trim);
+            }
+        }
+        let len = raw.len();
+        let data = String::from_utf8_lossy(&raw).into_owned();
+        (data, len, self.replay_truncated)
+    }
+
     fn push_output(&mut self, text: &str) {
+        self.push_replay(text.as_bytes());
         if self.pending_overflowed || text.is_empty() {
             return;
         }
@@ -472,6 +519,8 @@ impl PtySession {
                 pending_bytes: 0,
                 pending_seq: 0,
                 pending_overflowed: false,
+                replay_bytes: VecDeque::new(),
+                replay_truncated: false,
             }),
             master: Mutex::new(Some(PtyMasterHandle::Portable(pair.master))),
             writer: Mutex::new(writer),
@@ -717,6 +766,16 @@ impl PtySession {
             }
         }
 
+        // Typed after ConPTY's first output; see is_typed_cmd_startup_command.
+        #[cfg(windows)]
+        if let Some(command) = req
+            .command
+            .as_deref()
+            .filter(|c| is_typed_cmd_startup_command(&shell, c))
+        {
+            let _ = session.write_raw(format!("{command}\r").as_bytes());
+        }
+
         Ok(session)
     }
 
@@ -804,6 +863,8 @@ impl PtySession {
                 pending_bytes: 0,
                 pending_seq: 0,
                 pending_overflowed: false,
+                replay_bytes: VecDeque::new(),
+                replay_truncated: false,
             }),
             master: Mutex::new(Some(master)),
             writer: Mutex::new(writer),
@@ -936,6 +997,16 @@ impl PtySession {
             session.is_alive.store(false, Ordering::Release);
             return Err(format!("spawn adopted PTY reader thread failed: {err}"));
         }
+        // Typed after ConPTY's first output; see is_typed_cmd_startup_command.
+        #[cfg(windows)]
+        if let Some(command) = req
+            .command
+            .as_deref()
+            .filter(|c| is_typed_cmd_startup_command(&shell, c))
+        {
+            let _ = session.write_raw(format!("{command}\r").as_bytes());
+        }
+
         Ok(session)
     }
 
@@ -1310,7 +1381,15 @@ impl PtySession {
         if let Ok(mut out) = self.output.lock() {
             out.emulator.clear_scrollback();
             out.push_clear();
+            out.clear_replay();
         }
+    }
+
+    pub fn get_replay_buffer(&self) -> (String, usize, bool) {
+        self.output
+            .lock()
+            .map(|out| out.replay_buffer_snapshot())
+            .unwrap_or_default()
     }
 
     pub fn reset_input_modes(&self) {
@@ -1669,6 +1748,11 @@ fn resolve_windows_shell_command_args(
     }
 
     let final_base = shell_base_name(&chosen);
+    // Typed in by PtySession::spawn; user shell args are dropped as for any startup command. `/d` keeps
+    // AutoRun out as the `/d /c` path does, and `/k` hides the banner.
+    if command.is_some_and(|c| is_typed_cmd_startup_command(&chosen, c)) {
+        return (chosen, vec!["/d".into(), "/k".into(), "rem".into()]);
+    }
     if let Some(cmd) = command.filter(|c| !c.is_empty()) {
         let args = if matches!(
             final_base.as_str(),
@@ -1713,6 +1797,21 @@ fn powershell_fallback_args(command: Option<&str>) -> Vec<String> {
         &|| None,
     )
     .1
+}
+
+/// cmd.exe's input line limit; a longer typed line would be truncated silently.
+#[cfg_attr(not(windows), allow(dead_code))]
+const CMD_INPUT_MAX_UTF16_UNITS: usize = 8191;
+
+/// A startup command that must be typed into cmd.exe rather than passed to it: portable-pty escapes
+/// `"` as `\"` on the CreateProcessW command line, which cmd.exe reads literally. Control bytes stay on
+/// argv: each CR/LF would submit a separate cmd line, so prompt text could run as commands.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_typed_cmd_startup_command(shell: &str, command: &str) -> bool {
+    command.contains('"')
+        && !command.chars().any(|c| c.is_ascii_control())
+        && command.encode_utf16().count() < CMD_INPUT_MAX_UTF16_UNITS
+        && matches!(shell_base_name(shell).as_str(), "cmd" | "cmd.exe")
 }
 
 /// Returns the program, its args, and whether a missing Unix shell was replaced by a fallback.
@@ -1803,9 +1902,11 @@ fn resolve_unix_shell_path(shell: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_utf8_stream, filter_startup_queries, powershell_fallback_args,
-        resolve_windows_shell_command_args,
+        decode_utf8_stream, filter_startup_queries, is_typed_cmd_startup_command,
+        powershell_fallback_args, resolve_windows_shell_command_args, HeadlessEmulator,
+        SessionOutputState, REPLAY_BUFFER_MAX_BYTES,
     };
+    use std::collections::VecDeque;
 
     fn next_rand(state: &mut u64) -> u64 {
         *state ^= *state << 13;
@@ -1971,6 +2072,73 @@ mod tests {
             powershell_fallback_args(Some("claude")),
             vec!["-NoLogo", "-Command", "claude"]
         );
+    }
+
+    #[test]
+    fn quoted_cmd_startup_command_is_typed_not_passed_on_the_command_line() {
+        let user_args = vec!["/f".to_string()];
+        let resolve = |command: Option<&str>| {
+            resolve_windows_shell_command_args(
+                "cmd.exe",
+                command,
+                Some(&user_args),
+                None,
+                None,
+                None,
+                &|| None,
+            )
+        };
+        let quoted = r#"claude "--" "two words""#;
+        let (shell, args) = resolve(Some(quoted));
+        assert_eq!(shell, "cmd.exe");
+        assert_eq!(args, vec!["/d", "/k", "rem"]);
+        assert!(is_typed_cmd_startup_command("cmd.exe", quoted));
+        assert!(!is_typed_cmd_startup_command("cmd.exe", "echo two words"));
+        assert!(!is_typed_cmd_startup_command("powershell.exe", quoted));
+        for multi_line in ["claude \"a\nb\"", "claude \"a\"\r\n", "claude \"a\rdel x\""] {
+            assert!(!is_typed_cmd_startup_command("cmd.exe", multi_line));
+            assert_eq!(resolve(Some(multi_line)).1, vec!["/d", "/c", multi_line]);
+        }
+        for control in ["claude \"a\tb\"", "claude \"a\u{7f}\""] {
+            assert!(!is_typed_cmd_startup_command("cmd.exe", control));
+        }
+        let at_limit = format!("\"{}\"", "\u{1F600}".repeat(4094));
+        assert_eq!(at_limit.encode_utf16().count(), 8190);
+        assert!(is_typed_cmd_startup_command("cmd.exe", &at_limit));
+        let over_limit = format!("{at_limit}x");
+        assert!(!is_typed_cmd_startup_command("cmd.exe", &over_limit));
+    }
+
+    #[test]
+    fn replay_buffer_caps_at_512kib_trims_utf8_boundaries_and_clears() {
+        let mut state = SessionOutputState {
+            emulator: HeadlessEmulator::new(80, 24, None),
+            output_seq: 0,
+            pending_records: Vec::new(),
+            pending_bytes: 0,
+            pending_seq: 0,
+            pending_overflowed: false,
+            replay_bytes: VecDeque::new(),
+            replay_truncated: false,
+        };
+        let prefix = "A".repeat(REPLAY_BUFFER_MAX_BYTES);
+        state.push_output(&prefix);
+        let (_, len_exact, trunc_exact) = state.replay_buffer_snapshot();
+        assert_eq!(len_exact, REPLAY_BUFFER_MAX_BYTES);
+        assert!(trunc_exact);
+
+        // Push multi-byte UTF-8 sequence that forces front-trimming across byte boundaries
+        state.push_output("中文");
+        let (data, len_after, trunc_after) = state.replay_buffer_snapshot();
+        assert!(trunc_after);
+        assert!(len_after <= REPLAY_BUFFER_MAX_BYTES);
+        assert!(data.ends_with("中文"));
+
+        state.clear_replay();
+        let (cleared_data, cleared_len, cleared_trunc) = state.replay_buffer_snapshot();
+        assert!(cleared_data.is_empty());
+        assert_eq!(cleared_len, 0);
+        assert!(!cleared_trunc);
     }
 
     #[test]

@@ -579,3 +579,107 @@ describe('useWorkbenchStore.createThreadInProject empty-chat deduplication', () 
     expect(getThreadTranscriptMock).not.toHaveBeenCalled()
   })
 })
+
+describe('main-stage project plugins & command center routing', () => {
+  const originalWindow = (globalThis as { window?: unknown }).window
+
+  beforeEach(() => {
+    ;(globalThis as { window?: unknown }).window = {
+      workbenchApi: {
+        getThreadTranscript: vi.fn(async (threadId: string) => ({
+          thread: makeThread({ id: threadId, projectId: 'proj_1' }),
+          turns: []
+        })),
+        listProviderModels: vi.fn(async () => []),
+        getGitStatus: vi.fn(async () => ({
+          isGitRepo: true,
+          branch: 'main',
+          ahead: 0,
+          behind: 0,
+          changes: []
+        })),
+        countPendingBotEscalations: vi.fn(async () => 0)
+      }
+    }
+
+    useWorkbenchStore.setState({
+      bootstrapped: true,
+      projects: [makeProject('proj_1', 'Project One'), makeProject('proj_2', 'Project Two')],
+      threads: [makeThread({ id: 'thr_1', projectId: 'proj_1' })],
+      activeProjectId: 'proj_1',
+      activeThreadId: 'thr_1',
+      activeTurns: [],
+      transcriptLoading: false,
+      rightDrawerOpen: false,
+      rightDrawerTab: 'files',
+      commandCenterOpen: false,
+      commandCenterTab: 'overview',
+      commandCenterProjectId: null,
+      prototypeStudioOpen: false,
+      activePrototypeIdForStudio: null,
+      overviewPanelOpen: true,
+      overviewNarrowOpen: true,
+      expandedProjects: {},
+      preferencesByProject: {},
+      modelsByProvider: {},
+      loadingModelsByProvider: {},
+      gitStatusByProject: {}
+    })
+  })
+
+  afterEach(() => {
+    if (originalWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window
+    } else {
+      ;(globalThis as { window?: unknown }).window = originalWindow
+    }
+    vi.restoreAllMocks()
+  })
+
+  it('opens board and tracker plugins full-width in main stage without using right drawer', () => {
+    useWorkbenchStore.getState().openProjectPlugin('board', 'proj_2')
+    let state = useWorkbenchStore.getState()
+    expect(state.commandCenterOpen).toBe(true)
+    expect(state.commandCenterTab).toBe('board')
+    expect(state.commandCenterProjectId).toBe('proj_2')
+    expect(state.activeProjectId).toBe('proj_2')
+    expect(state.rightDrawerOpen).toBe(false)
+    expect(state.prototypeStudioOpen).toBe(false)
+
+    useWorkbenchStore.getState().openProjectPlugin('tracker', 'proj_1')
+    state = useWorkbenchStore.getState()
+    expect(state.commandCenterOpen).toBe(true)
+    expect(state.commandCenterTab).toBe('tracker')
+    expect(state.commandCenterProjectId).toBe('proj_1')
+    expect(state.activeProjectId).toBe('proj_1')
+    expect(state.rightDrawerOpen).toBe(false)
+  })
+
+  it('redirects right-drawer plugin requests to main stage and normalizes stale drawer tabs', () => {
+    useWorkbenchStore.getState().openRightDrawerTab('board')
+    expect(useWorkbenchStore.getState().commandCenterOpen).toBe(true)
+    expect(useWorkbenchStore.getState().commandCenterTab).toBe('board')
+    expect(useWorkbenchStore.getState().rightDrawerOpen).toBe(false)
+
+    useWorkbenchStore.getState().openRightDrawerTab('tracker')
+    expect(useWorkbenchStore.getState().commandCenterOpen).toBe(true)
+    expect(useWorkbenchStore.getState().commandCenterTab).toBe('tracker')
+    expect(useWorkbenchStore.getState().rightDrawerOpen).toBe(false)
+
+    useWorkbenchStore.setState({ rightDrawerTab: 'board', rightDrawerOpen: false })
+    useWorkbenchStore.getState().setRightDrawerOpen(true)
+    expect(useWorkbenchStore.getState().rightDrawerOpen).toBe(true)
+    expect(useWorkbenchStore.getState().rightDrawerTab).toBe('files')
+  })
+
+  it('returns to chat stage by clearing commandCenterOpen and prototypeStudioOpen when selecting a thread', async () => {
+    useWorkbenchStore.getState().openProjectPlugin('board', 'proj_1')
+    expect(useWorkbenchStore.getState().commandCenterOpen).toBe(true)
+
+    await useWorkbenchStore.getState().selectThread('thr_1')
+    const state = useWorkbenchStore.getState()
+    expect(state.commandCenterOpen).toBe(false)
+    expect(state.prototypeStudioOpen).toBe(false)
+    expect(state.activeThreadId).toBe('thr_1')
+  })
+})

@@ -106,6 +106,8 @@ export function App(): React.JSX.Element {
   const projects = useWorkbenchStore((s) => s.projects)
   const prototypeStudioOpen = useWorkbenchStore((s) => s.prototypeStudioOpen)
   const commandCenterOpen = useWorkbenchStore((s) => s.commandCenterOpen)
+  const commandCenterTab = useWorkbenchStore((s) => s.commandCenterTab)
+  const commandCenterProjectId = useWorkbenchStore((s) => s.commandCenterProjectId)
   const createPrototypeDialogOpen = useWorkbenchStore((s) => s.createPrototypeDialogOpen)
   const createPrototypeTargetProjectId = useWorkbenchStore((s) => s.createPrototypeTargetProjectId)
   const closeCreatePrototypeDialog = useWorkbenchStore((s) => s.closeCreatePrototypeDialog)
@@ -187,11 +189,16 @@ export function App(): React.JSX.Element {
     void loadAllTeamRuns()
   }, [bootstrapped, loadAllTeamRuns])
 
+  const workScopeProjectId =
+    commandCenterOpen && commandCenterTab !== 'bots' && commandCenterProjectId
+      ? commandCenterProjectId
+      : activeProjectId
+
   useEffect(() => {
     if (!bootstrapped) return
-    void loadProjectWork(activeProjectId)
-    void loadProjectTeamData(activeProjectId)
-  }, [bootstrapped, activeProjectId, loadProjectWork, loadProjectTeamData])
+    void loadProjectWork(workScopeProjectId)
+    void loadProjectTeamData(workScopeProjectId)
+  }, [bootstrapped, workScopeProjectId, loadProjectWork, loadProjectTeamData])
 
   // Follow OS theme changes when set to 'system'
   useEffect(() => {
@@ -256,19 +263,43 @@ export function App(): React.JSX.Element {
       } else if (key === 'e' && !e.shiftKey) {
         e.preventDefault()
         const state = useWorkbenchStore.getState()
-        if (state.activeProjectId) {
+        if (state.prototypeStudioOpen) return
+        const targetProjectId =
+          state.commandCenterOpen && state.commandCenterTab !== 'bots' && state.commandCenterProjectId
+            ? state.commandCenterProjectId
+            : state.activeProjectId
+        if (targetProjectId) {
+          if (targetProjectId !== state.activeProjectId) {
+            state.setActiveProjectScope(targetProjectId)
+          }
           state.toggleRightDrawerTab('files')
         }
       } else if (key === 'j' && !e.shiftKey) {
         e.preventDefault()
         const state = useWorkbenchStore.getState()
-        if (state.activeProjectId) {
+        if (state.prototypeStudioOpen) return
+        const targetProjectId =
+          state.commandCenterOpen && state.commandCenterTab !== 'bots' && state.commandCenterProjectId
+            ? state.commandCenterProjectId
+            : state.activeProjectId
+        if (targetProjectId) {
+          if (targetProjectId !== state.activeProjectId) {
+            state.setActiveProjectScope(targetProjectId)
+          }
           state.toggleRightDrawerTab('terminal')
         }
       } else if (key === 'g' && e.shiftKey) {
         e.preventDefault()
         const state = useWorkbenchStore.getState()
-        if (state.activeProjectId) {
+        if (state.prototypeStudioOpen) return
+        const targetProjectId =
+          state.commandCenterOpen && state.commandCenterTab !== 'bots' && state.commandCenterProjectId
+            ? state.commandCenterProjectId
+            : state.activeProjectId
+        if (targetProjectId) {
+          if (targetProjectId !== state.activeProjectId) {
+            state.setActiveProjectScope(targetProjectId)
+          }
           state.toggleRightDrawerTab('git')
         }
       }
@@ -280,10 +311,16 @@ export function App(): React.JSX.Element {
   const moduleHost = useMemo<WorkbenchModuleHostApi>(
     () => ({
       openCopilot: (ctx) => {
-        useWorkbenchStore.getState().openCopilot(ctx)
+        const state = useWorkbenchStore.getState()
+        state.closeCommandCenter()
+        state.closePrototypeStudio()
+        state.openCopilot(ctx)
       },
       openAssistantWithPrompt: (prompt) => {
-        useWorkbenchStore.getState().seedComposerDraft(prompt)
+        const state = useWorkbenchStore.getState()
+        state.closeCommandCenter()
+        state.closePrototypeStudio()
+        state.seedComposerDraft(prompt)
       },
       launchDedicatedThread: async (input) => {
         const state = useWorkbenchStore.getState()
@@ -337,6 +374,8 @@ export function App(): React.JSX.Element {
   const activeProject = activeProjectId
     ? (projects.find((p) => p.id === activeProjectId) ?? null)
     : null
+  const protoExt = getPrototypeExtension()
+  const showPrototypeStage = Boolean(protoExt && prototypeStudioOpen && activeProject)
 
   return (
     <TooltipProvider>
@@ -344,68 +383,61 @@ export function App(): React.JSX.Element {
         <div className="flex h-full w-full overflow-hidden bg-[var(--surface-canvas)] text-[var(--text-primary)]">
           {sidebarOpen && <ProjectThreadsSidebar />}
 
-          <main className="flex min-w-0 flex-1 flex-col bg-[var(--surface-canvas)]">
-            <TopHeaderBar />
-            <div ref={mainStageRef} className="relative flex min-h-0 flex-1 overflow-hidden">
-              <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-                <ChatStage />
-              </div>
-              <SessionOverviewPanel />
-            </div>
+          <main
+            ref={mainStageRef}
+            className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--surface-canvas)]"
+          >
+            {showPrototypeStage && protoExt ? (
+              <Suspense
+                fallback={
+                  <div className="flex min-h-0 flex-1 items-center justify-center gap-2 bg-[var(--surface-canvas)] text-xs text-[var(--text-secondary)]">
+                    <Loader2 className="size-4 animate-spin" />
+                    <span>正在加载原型设计工作台…</span>
+                  </div>
+                }
+              >
+                <protoExt.StudioView />
+              </Suspense>
+            ) : commandCenterOpen ? (
+              <Suspense
+                fallback={
+                  <div className="flex min-h-0 flex-1 items-center justify-center gap-2 bg-[var(--surface-canvas)] text-xs text-[var(--text-secondary)]">
+                    <Loader2 className="size-4 animate-spin" />
+                    <span>正在加载项目管理与工作台…</span>
+                  </div>
+                }
+              >
+                <LazyProjectCommandCenter />
+              </Suspense>
+            ) : (
+              <>
+                <TopHeaderBar />
+                <div className="relative flex min-h-0 flex-1 overflow-hidden">
+                  <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+                    <ChatStage />
+                  </div>
+                  <SessionOverviewPanel />
+                </div>
+              </>
+            )}
           </main>
 
-          <RightWorkspaceDrawer />
+          {!showPrototypeStage && <RightWorkspaceDrawer />}
         </div>
 
-        {(() => {
-          const protoExt = getPrototypeExtension()
-          if (!protoExt) return null
-          const PrototypeStudioView = protoExt.StudioView
-          const CreatePrototypeModal = protoExt.CreateDialog
-          return (
-            <>
-              {prototypeStudioOpen && activeProject && (
-                <Suspense
-                  fallback={
-                    <div className="fixed inset-0 z-40 flex items-center justify-center gap-2 bg-[var(--surface-canvas)] text-xs text-[var(--text-secondary)]">
-                      <Loader2 className="size-4 animate-spin" />
-                      <span>正在加载原型设计工作台…</span>
-                    </div>
-                  }
-                >
-                  <PrototypeStudioView />
-                </Suspense>
-              )}
-
-              {createPrototypeDialogOpen && (
-                <Suspense fallback={null}>
-                  <CreatePrototypeModal
-                    open={createPrototypeDialogOpen}
-                    targetProjectId={createPrototypeTargetProjectId}
-                    onOpenChange={(nextOpen) => {
-                      if (!nextOpen) closeCreatePrototypeDialog()
-                    }}
-                    onCreated={(_mode, createdId, projectId) => {
-                      closeCreatePrototypeDialog()
-                      openPrototypeStudio(projectId, createdId)
-                    }}
-                  />
-                </Suspense>
-              )}
-            </>
-          )
-        })()}
-
-        {commandCenterOpen && (
-          <Suspense
-            fallback={
-              <div className="fixed inset-0 z-40 flex items-center justify-center gap-2 bg-[var(--surface-canvas)] text-xs text-[var(--text-secondary)]">
-                <Loader2 className="size-4 animate-spin" />
-                <span>正在加载项目管理与 BOT 指挥台…</span>
-              </div>
-            }
-          >
-            <LazyProjectCommandCenter />
+        {protoExt && createPrototypeDialogOpen && (
+          <Suspense fallback={null}>
+            <protoExt.CreateDialog
+              open={createPrototypeDialogOpen}
+              targetProjectId={createPrototypeTargetProjectId}
+              onOpenChange={(nextOpen) => {
+                if (!nextOpen) closeCreatePrototypeDialog()
+              }}
+              onCreated={(_mode, createdId, projectId) => {
+                closeCreatePrototypeDialog()
+                openPrototypeStudio(projectId, createdId)
+              }}
+            />
           </Suspense>
         )}
 

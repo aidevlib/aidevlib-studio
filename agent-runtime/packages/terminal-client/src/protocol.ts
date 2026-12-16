@@ -74,6 +74,12 @@ export interface TerminalSnapshot {
   outputSequence?: number;
 }
 
+export interface TerminalReplayBuffer {
+  data: string;
+  bytes: number;
+  truncated: boolean;
+}
+
 export interface SessionInfo {
   sessionId: string;
   incarnationId: string;

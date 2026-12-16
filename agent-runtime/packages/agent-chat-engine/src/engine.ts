@@ -74,6 +74,7 @@ import { WorkbenchDb } from './storage/workbench-db.js'
 import { ProviderRegistry } from './adapters/provider-registry.js'
 import { summarizeQuestionAnswers } from './adapters/acp/acp-form-elicitation.js'
 import { createDeltaCoalescer } from './coalescer/delta-coalescer.js'
+import { buildCrossAgentHandoffPrompt } from './handoff.js'
 
 export interface AgentChatEngineOptions {
   dbPath: string
@@ -837,13 +838,25 @@ export class AgentChatEngine {
     })
 
     const cwd = project ? project.rootPath : homedir()
+    let promptText = input.text
+    if (!updatedThread.nativeSessionId) {
+      const priorTurns = (this.db.getThreadTranscript(thread.id)?.turns ?? []).filter(
+        (t) => t.id !== userTurn.id && t.id !== assistantTurn.id
+      )
+      if (priorTurns.length > 0) {
+        promptText = buildCrossAgentHandoffPrompt({
+          priorTurns,
+          currentUserText: input.text
+        })
+      }
+    }
 
     // Launch background turn execution so IPC caller gets immediate IDs
     void this.executeAssistantTurn({
       thread: updatedThread,
       cwd,
       assistantTurnId: assistantTurn.id,
-      text: input.text,
+      text: promptText,
       attachments,
       provider,
       modelId,

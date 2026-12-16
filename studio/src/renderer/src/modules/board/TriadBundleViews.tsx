@@ -24,7 +24,7 @@ import type { WorkbenchModuleHostApi } from '@/modules/module-registry'
 import type { TeamDetailTab } from '@/store/team-store'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsList, TabsTab } from '@/components/ui/tabs'
-import { StreamingMarkdown } from '@/components/markdown/StreamingMarkdown'
+import { MarkdownDocumentWithToc } from '@/components/markdown/MarkdownDocumentWithToc'
 import { WORK_ITEM_PRIORITIES } from '@/components/work/work-types'
 import { cn } from '@/lib/cn'
 
@@ -239,7 +239,7 @@ export function TriadBlockerBanner({
                     })
                   }
                 >
-                  改为手动完成
+                  改为我手动处理
                 </Button>
                 <Button
                   size="sm"
@@ -445,50 +445,55 @@ export function TriadSpecContractView({
   ].filter((entry): entry is { label: string; path: string } => Boolean(entry.path))
 
   return (
-    <div className="thin-scroll min-h-0 flex-1 overflow-y-auto px-4 py-3">
-      {fileLinks.length > 0 && (
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-[var(--border-whisper)] pb-3 text-xs">
-          {fileLinks.map((entry) => (
-            <button
-              key={entry.path}
-              type="button"
-              onClick={() => host.openRightDrawer('files', entry.path)}
-              className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
-            >
-              <FileText className="size-3 shrink-0 text-[var(--text-tertiary)]" />
-              <span className="font-medium">{entry.label}:</span>
-              <span className="max-w-[240px] truncate font-mono text-[11px]">{entry.path}</span>
-              <ExternalLink className="size-2.5 shrink-0 text-[var(--text-tertiary)]" />
-            </button>
-          ))}
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {(fileLinks.length > 0 || (inspection.dependencyOrder?.length ?? 0) > 0) && (
+        <div className="shrink-0 px-4 pt-3">
+          {fileLinks.length > 0 && (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-[var(--border-whisper)] pb-3 text-xs">
+              {fileLinks.map((entry) => (
+                <button
+                  key={entry.path}
+                  type="button"
+                  onClick={() => host.openRightDrawer('files', entry.path)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                >
+                  <FileText className="size-3 shrink-0 text-[var(--text-tertiary)]" />
+                  <span className="font-medium">{entry.label}:</span>
+                  <span className="max-w-[240px] truncate font-mono text-[11px]">{entry.path}</span>
+                  <ExternalLink className="size-2.5 shrink-0 text-[var(--text-tertiary)]" />
+                </button>
+              ))}
+            </div>
+          )}
+
+          {(inspection.dependencyOrder?.length ?? 0) > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-whisper)] py-2.5 text-xs">
+              <span className="text-[11px] font-medium text-[var(--text-tertiary)]">依赖拓扑</span>
+              {inspection.dependencyOrder?.map((item, idx) => (
+                <span key={`${item}-${idx}`} className="inline-flex items-center gap-1">
+                  <span className="rounded bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+                    {item}
+                  </span>
+                  {idx < (inspection.dependencyOrder?.length ?? 0) - 1 && (
+                    <span className="text-[var(--text-tertiary)]">→</span>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
-      {(inspection.dependencyOrder?.length ?? 0) > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-whisper)] py-2.5 text-xs">
-          <span className="text-[11px] font-medium text-[var(--text-tertiary)]">依赖拓扑</span>
-          {inspection.dependencyOrder?.map((item, idx) => (
-            <span key={`${item}-${idx}`} className="inline-flex items-center gap-1">
-              <span className="rounded bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
-                {item}
-              </span>
-              {idx < (inspection.dependencyOrder?.length ?? 0) - 1 && (
-                <span className="text-[var(--text-tertiary)]">→</span>
-              )}
-            </span>
-          ))}
+      {inspection.specMarkdown ? (
+        <MarkdownDocumentWithToc
+          content={inspection.specMarkdown}
+          scrollKey={inspection.canonicalSourcePath}
+        />
+      ) : (
+        <div className="px-4 py-12 text-center text-xs text-[var(--text-tertiary)]">
+          未关联同级需求契约正文（仅解析到 `{inspection.canonicalSourcePath}`）
         </div>
       )}
-
-      <div className="pt-3">
-        {inspection.specMarkdown ? (
-          <StreamingMarkdown content={inspection.specMarkdown} />
-        ) : (
-          <div className="py-12 text-center text-xs text-[var(--text-tertiary)]">
-            未关联同级需求契约正文（仅解析到 `{inspection.canonicalSourcePath}`）
-          </div>
-        )}
-      </div>
     </div>
   )
 }

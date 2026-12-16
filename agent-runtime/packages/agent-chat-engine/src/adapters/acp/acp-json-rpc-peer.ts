@@ -1,6 +1,6 @@
 import type { Readable, Writable } from 'node:stream'
 
-const MAX_LINE_BYTES = 16 * 1024 * 1024
+const MAX_LINE_BYTES = 64 * 1024 * 1024
 
 export class JsonRpcError extends Error {
   readonly code: number

@@ -38,6 +38,7 @@ const EFFORT_LABELS: Readonly<Record<EffortLevel, string>> = {
   high: 'High',
   xhigh: 'XHigh'
 }
+const MODEL_CACHE_TTL_MS = 15 * 60 * 1000
 
 interface AcpProviderLaunchConfig {
   providerId: Exclude<ProviderId, 'claude' | 'codex'>
@@ -115,6 +116,46 @@ const ACP_LAUNCH_CONFIGS: Readonly<Record<AcpProviderLaunchConfig['providerId'],
     fallbackModels: [
       { id: 'kimi-k2', label: 'Kimi K2', provider: 'kimi', efforts: [], contextWindow: 128_000 }
     ]
+  }
+}
+
+export function resolveAcpLaunchArgs(
+  providerId: AcpProviderLaunchConfig['providerId'],
+  executablePath: string
+): string[] {
+  const fileName = executablePath.split(/[\\/]/).pop() ?? executablePath
+  const normalizedBase = fileName.toLowerCase().replace(/\.(exe|cmd|bat)$/i, '')
+  if (providerId === 'cursor' && normalizedBase === 'cursor') {
+    return ['agent', 'acp']
+  }
+  return [...ACP_LAUNCH_CONFIGS[providerId].args]
+}
+
+export function enrichAcpPermissionToolInfo(
+  toolCall: Record<string, unknown> | null | undefined,
+  knownTool: ToolCallMeta | undefined
+): {
+  toolName?: string
+  title: string
+  command?: string
+  cwd?: string
+  inputSummary?: string
+} {
+  const fields = extractCommandFields(toolCall?.rawInput)
+  const rawTitle =
+    typeof toolCall?.title === 'string' && toolCall.title.trim() ? toolCall.title.trim() : undefined
+  const toolCallId =
+    typeof toolCall?.toolCallId === 'string' && toolCall.toolCallId.trim()
+      ? toolCall.toolCallId.trim()
+      : undefined
+  const title = rawTitle || knownTool?.title || '请求执行工具'
+  const toolName = knownTool?.toolName || rawTitle || toolCallId
+  return {
+    toolName,
+    title,
+    command: fields.command ?? knownTool?.command,
+    cwd: fields.cwd ?? knownTool?.cwd,
+    inputSummary: fields.inputSummary ?? knownTool?.inputSummary
   }
 }
 
@@ -489,6 +530,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
   private readonly config: AcpProviderLaunchConfig
   private cachedProbe: ProviderProbeInfo | null = null
   private cachedModels: ModelOption[] | null = null
+  private cachedModelsAt = 0
   private cachedLiveCommands: SlashCommandItem[] = []
   private readonly sessions = new Map<string, ActiveAcpSession>()
 
@@ -503,7 +545,11 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
   }
 
   async listModels(cwd?: string): Promise<ModelOption[]> {
-    if (this.cachedModels && this.cachedModels.length > 0) {
+    if (
+      this.cachedModels &&
+      this.cachedModels.length > 0 &&
+      Date.now() - this.cachedModelsAt < MODEL_CACHE_TTL_MS
+    ) {
       return this.cachedModels
     }
     const probe = this.cachedProbe ?? (await this.probe())
@@ -535,6 +581,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       child.kill('SIGTERM')
       if (parsed.models.length > 0) {
         this.cachedModels = parsed.models
+        this.cachedModelsAt = Date.now()
         return parsed.models
       }
     } catch {
@@ -685,6 +732,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     const parsed = parseModelsFromSessionResult(this.providerId, sessionResult)
     if (parsed.models.length > 0) {
       this.cachedModels = parsed.models
+      this.cachedModelsAt = Date.now()
     }
 
     const session: ActiveAcpSession = {
@@ -735,7 +783,8 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       PATH: buildAugmentedPath(),
       AGY_CLI_DISABLE_AUTO_UPDATE: '1'
     }
-    const child = spawn(executablePath, [...this.config.args], {
+    const launchArgs = resolveAcpLaunchArgs(this.providerId, executablePath)
+    const child = spawn(executablePath, launchArgs, {
       cwd: safeCwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -829,10 +878,22 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
         // Ignore if child failed to spawn
       }
       const rootErr = spawnError ?? err
-      const detail = stderrTail.trim() ? ` (${stderrTail.trim().slice(0, 300)})` : ''
-      throw new Error(
-        `${this.providerId} ACP 启动失败: ${rootErr instanceof Error ? rootErr.message : String(rootErr)}${detail}`
+      const errMsg = rootErr instanceof Error ? rootErr.message : String(rootErr)
+      const combined = `${errMsg}\n${stderrTail}`
+      const isNetworkErr =
+        /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT|ECONNRESET|fetch failed|network/i.test(
+          combined
+        )
+      const isAuthErr = /unauthorized|not logged in|please login|sign in|authentication/i.test(
+        combined
       )
+      const hint = isNetworkErr
+        ? '（网络/DNS 连接失败，请检查网络连接或代理设置）'
+        : isAuthErr
+          ? '（未登录或认证已失效，请先在终端完成对应 CLI 登录）'
+          : ''
+      const detail = stderrTail.trim() ? ` (${stderrTail.trim().slice(0, 300)})` : ''
+      throw new Error(`${this.providerId} ACP 启动失败${hint}: ${errMsg}${detail}`)
     }
   }
 
@@ -1103,9 +1164,10 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       const rec = asRecord(params)
       const toolCall = asRecord(rec?.toolCall)
       const rawOptions = Array.isArray(rec?.options) ? rec.options : []
-      const fields = extractCommandFields(toolCall?.rawInput)
-      const title =
-        (typeof toolCall?.title === 'string' && toolCall.title.trim()) || '请求执行工具'
+      const toolCallId = typeof toolCall?.toolCallId === 'string' ? toolCall.toolCallId : undefined
+      const knownTool = toolCallId ? session.toolTitles.get(toolCallId) : undefined
+      const toolInfo = enrichAcpPermissionToolInfo(toolCall, knownTool)
+      const title = toolInfo.title
 
       const isAntigravityQuestion =
         this.providerId === 'antigravity' &&
@@ -1190,12 +1252,12 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
         )
       }
 
-      const toolKind = classifyToolKind(title, toolCall?.kind)
+      const toolKind = classifyToolKind(title, toolCall?.kind ?? knownTool?.kind)
       const decision = decideAcpPermissionRequest({
         permissionMode: session.currentPermissionMode,
         toolKind,
         title,
-        command: fields.command,
+        command: toolInfo.command,
         warning,
         options
       })
@@ -1209,10 +1271,10 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       const requestId = randomUUID()
       const approval: ApprovalMeta = {
         requestId,
-        toolName: typeof toolCall?.toolCallId === 'string' ? toolCall.toolCallId : undefined,
+        toolName: toolInfo.toolName,
         title,
-        command: fields.command,
-        cwd: fields.cwd,
+        command: toolInfo.command,
+        cwd: toolInfo.cwd,
         warning,
         options
       }
