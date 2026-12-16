@@ -8,6 +8,7 @@ import { useFollowScroll } from './useFollowScroll'
 import { MessageTurnRow } from './MessageTurnRow'
 import { ProjectScopePicker } from './ProjectScopePicker'
 import { FloatingPillComposer } from '@/components/composer/FloatingPillComposer'
+import { BackgroundTasksBar } from './SubagentItems'
 import { TeamPlanCard } from '@/modules/team/TeamPlanCard'
 import { Tooltip } from '@/components/ui/tooltip'
 import { showToast } from '@/components/ui/toast'
@@ -471,6 +472,7 @@ export function ChatStage({
         className="pointer-events-none -mt-6 h-6 shrink-0 bg-gradient-to-t from-[var(--surface-canvas)] to-transparent"
       />
 
+      <BackgroundTasksBar threadId={activeThreadId} />
       <FloatingPillComposer compact={compact} onAfterSend={handleAfterSend} />
     </div>
   )

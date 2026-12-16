@@ -19,6 +19,8 @@ import { StreamingMarkdown } from '@/components/markdown/StreamingMarkdown'
 import { FileTypeIcon } from '@/components/file-tree'
 import { ApprovalInlineCard, ThinkingItemView, ToolClusterView } from './ActivityItems'
 import { QuestionInlineCard } from './QuestionInlineCard'
+import { SubagentRunView } from './SubagentItems'
+import { layoutTurnItems } from './subagent-view-model'
 import { ImageLightbox } from './ImageLightbox'
 import { PROVIDER_DISPLAY_NAMES } from '@/components/icons/ProviderIcons'
 import { formatCompactTokens } from '@/components/composer/context-usage'
@@ -171,32 +173,6 @@ const GeneratedFilesStrip = memo(function GeneratedFilesStrip({
   )
 })
 
-function groupTurnItemIds(
-  itemIds: string[]
-): Array<
-  { type: 'single'; id: string; kind: TurnItemRecord['kind'] } | { type: 'tool_group'; ids: string[] }
-> {
-  const segments: Array<
-    { type: 'single'; id: string; kind: TurnItemRecord['kind'] } | { type: 'tool_group'; ids: string[] }
-  > = []
-
-  for (const id of itemIds) {
-    const item = turnItemStore.get(id)
-    if (!item) continue
-    if (item.kind === 'tool_call') {
-      const prev = segments[segments.length - 1]
-      if (prev && prev.type === 'tool_group') {
-        prev.ids.push(id)
-      } else {
-        segments.push({ type: 'tool_group', ids: [id] })
-      }
-    } else {
-      segments.push({ type: 'single', id, kind: item.kind })
-    }
-  }
-  return segments
-}
-
 export interface MessageTurnRowProps {
   turn: TurnShell
   isLatestAssistant: boolean
@@ -346,7 +322,7 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   const pillRef = useRef<HTMLButtonElement | null>(null)
 
   const isStreaming = turn.status === 'streaming'
-  const segments = groupTurnItemIds(turn.itemIds)
+  const { segments, childrenByParent } = layoutTurnItems(turn.itemIds, (id) => turnItemStore.get(id))
   const durationLabel = formatTurnDuration(turn.durationMs)
   const providerName = turn.provider ? PROVIDER_DISPLAY_NAMES[turn.provider] : null
 
@@ -494,6 +470,17 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
               if (segment.type === 'tool_group') {
                 return (
                   <ToolGroupSubscriber key={segment.ids.join(',')} itemIds={segment.ids} />
+                )
+              }
+              if (segment.type === 'subagent') {
+                return (
+                  <SubagentRunView
+                    key={segment.id}
+                    threadId={turn.threadId}
+                    itemId={segment.id}
+                    childrenByParent={childrenByParent}
+                    isThreadRunning={isThreadRunning}
+                  />
                 )
               }
               if (segment.kind === 'text') {

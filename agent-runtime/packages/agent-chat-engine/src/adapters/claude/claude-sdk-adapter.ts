@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type {
   ApprovalMeta,
+  BackgroundTaskInfo,
   EffortLevel,
   ModelOption,
   PermissionMode,
@@ -12,6 +13,7 @@ import type {
   QuestionField,
   QuestionOption,
   QuestionRequestMeta,
+  SubagentMeta,
   ToolCallMeta,
   TurnExecutionMode,
   TurnUsage
@@ -504,6 +506,253 @@ function summarizeClaudeToolInput(
   }
 }
 
+/** Claude Code spawns subagents through the `Agent` tool (`Task` on older CLIs). */
+export function isClaudeSubagentTool(toolName: string): boolean {
+  const name = toolName.trim()
+  return name === 'Agent' || name === 'Task'
+}
+
+function readNonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+}
+
+/** Initial subagent state read from the spawning Agent/Task tool input. */
+export function readClaudeSubagentSpawn(input: Record<string, unknown>): SubagentMeta {
+  const subagentType = readNonEmptyString(input.subagent_type)
+  const description = readNonEmptyString(input.description)
+  const model = readNonEmptyString(input.model)
+  return {
+    status: 'running',
+    ...(subagentType ? { subagentType } : {}),
+    ...(description ? { description } : {}),
+    ...(model ? { model } : {}),
+    ...(input.run_in_background === true ? { isBackgrounded: true } : {})
+  }
+}
+
+function describeClaudeSubagentSpawn(input: Record<string, unknown>): {
+  title: string
+  inputSummary?: string
+} {
+  const spawn = readClaudeSubagentSpawn(input)
+  const label = spawn.subagentType ?? 'general-purpose'
+  const prompt = readNonEmptyString(input.prompt)
+  return {
+    title: spawn.description ? `子代理 · ${label}：${spawn.description}` : `子代理 · ${label}`,
+    ...(prompt ? { inputSummary: prompt.slice(0, 4_000) } : {})
+  }
+}
+
+export type ClaudeTaskFrame =
+  | { kind: 'subagent'; toolUseId: string; patch: Partial<SubagentMeta> }
+  | { kind: 'background_tasks'; tasks: BackgroundTaskInfo[] }
+
+function readTaskUsage(value: unknown): Partial<SubagentMeta> {
+  const usage = asRecord(value)
+  if (!usage) return {}
+  return {
+    ...(typeof usage.total_tokens === 'number' ? { totalTokens: usage.total_tokens } : {}),
+    ...(typeof usage.tool_uses === 'number' ? { toolUses: usage.tool_uses } : {}),
+    ...(typeof usage.duration_ms === 'number' ? { durationMs: usage.duration_ms } : {})
+  }
+}
+
+/** SDK versions name an agent differently; prefer the most specific field. */
+function readTaskAgentName(msg: Record<string, unknown> | null): string | undefined {
+  if (!msg) return undefined
+  return (
+    readNonEmptyString(msg.name) ??
+    readNonEmptyString(msg.agent_type) ??
+    readNonEmptyString(msg.subagent_type)
+  )
+}
+
+const CLAUDE_TASK_UPDATED_STATUS: Readonly<Record<string, SubagentMeta['status']>> = {
+  pending: 'running',
+  running: 'running',
+  paused: 'running',
+  completed: 'completed',
+  failed: 'failed',
+  killed: 'stopped',
+  stopped: 'stopped'
+}
+
+const TERMINAL_SUBAGENT_STATUSES: ReadonlySet<SubagentMeta['status']> = new Set([
+  'completed',
+  'failed',
+  'stopped',
+  'interrupted'
+])
+
+export function isTerminalSubagentStatus(status: SubagentMeta['status'] | undefined): boolean {
+  return status !== undefined && TERMINAL_SUBAGENT_STATUSES.has(status)
+}
+
+/**
+ * Claude frames the report a subagent hands back: a column-zero `[Subagent hand-back]` line,
+ * then every report line indented two spaces. Keep only the report.
+ */
+export function stripClaudeSubagentHandBack(output: string): string {
+  const lines = output.split('\n')
+  let frame = -1
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i]!.startsWith('[Subagent hand-back]')) {
+      frame = i
+      break
+    }
+  }
+  if (frame === -1) return output.trim()
+  return lines
+    .slice(frame + 1)
+    .map((line) => line.replace(/^ {2}/, ''))
+    .join('\n')
+    .trim()
+}
+
+interface TrackedClaudeTask {
+  toolUseId?: string
+  backgrounded: boolean
+  ignored: boolean
+  terminal: boolean
+}
+
+/**
+ * Turns Claude SDK `system` task frames (`task_started`, `task_progress`, `task_updated`,
+ * `task_notification`, `background_tasks_changed`) into subagent patches keyed by the spawning
+ * tool_use id, following the rules orca settled on:
+ * - `task_id` is the key; `task_updated` only names the task, so its tool_use id is remembered.
+ * - Ambient / skip-transcript tasks are not activity and are dropped.
+ * - Terminal states latch: late progress or a late `task_started` never revive a task.
+ * - A backgrounded agent's terminal `task_updated` is provisional; only `task_notification`
+ *   settles it (otherwise it looks finished before Claude is woken with its result).
+ * - `task_progress.description` is the current activity, never a rename.
+ * - An unreadable notification status still settles the task, as completed.
+ * Patches are emitted for every task with a tool_use id; the engine applies them only to
+ * Agent/Task tool calls, so background shell tasks never render as subagents.
+ */
+export class ClaudeTaskFrameTracker {
+  private readonly tasks = new Map<string, TrackedClaudeTask>()
+
+  toolUseIdFor(taskId: string): string | undefined {
+    return this.tasks.get(taskId)?.toolUseId
+  }
+
+  private track(taskId: string): TrackedClaudeTask {
+    let task = this.tasks.get(taskId)
+    if (!task) {
+      task = { backgrounded: false, ignored: false, terminal: false }
+      this.tasks.set(taskId, task)
+    }
+    return task
+  }
+
+  handle(msg: Record<string, unknown>): ClaudeTaskFrame[] {
+    const subtype = typeof msg.subtype === 'string' ? msg.subtype : ''
+    if (subtype === 'background_tasks_changed') {
+      return [{ kind: 'background_tasks', tasks: this.readRoster(msg.tasks) }]
+    }
+    if (!subtype.startsWith('task_')) return []
+
+    const taskId = readNonEmptyString(msg.task_id)
+    const updatePatch = asRecord(msg.patch)
+    const frameToolUseId =
+      readNonEmptyString(msg.tool_use_id) ?? readNonEmptyString(updatePatch?.tool_use_id)
+    const task = taskId ? this.track(taskId) : null
+    if (task && frameToolUseId) task.toolUseId = frameToolUseId
+    const toolUseId = frameToolUseId ?? task?.toolUseId
+    if (task?.ignored) return []
+
+    let patch: Partial<SubagentMeta> | null = null
+    const idPatch = taskId ? { taskId } : {}
+
+    if (subtype === 'task_started') {
+      if (task && (msg.ambient === true || msg.skip_transcript === true)) {
+        task.ignored = true
+        return []
+      }
+      // A start after the task already ended is a late frame.
+      if (task?.terminal) return []
+      if (task && typeof msg.is_backgrounded === 'boolean') task.backgrounded = msg.is_backgrounded
+      const description = readNonEmptyString(msg.description)
+      const subagentType = readTaskAgentName(msg)
+      patch = {
+        ...idPatch,
+        status: 'running',
+        ...(description ? { description } : {}),
+        ...(subagentType ? { subagentType } : {}),
+        ...(typeof msg.is_backgrounded === 'boolean' ? { isBackgrounded: msg.is_backgrounded } : {})
+      }
+    } else if (subtype === 'task_progress') {
+      const lastToolName = readNonEmptyString(msg.last_tool_name)
+      const summary = readNonEmptyString(msg.summary)
+      const activity = readNonEmptyString(msg.description)
+      patch = {
+        ...idPatch,
+        ...readTaskUsage(msg.usage),
+        ...(lastToolName ? { lastToolName } : {}),
+        ...(summary ? { summary } : {}),
+        ...(activity && !task?.terminal ? { activity } : {})
+      }
+    } else if (subtype === 'task_updated') {
+      if (task && typeof updatePatch?.is_backgrounded === 'boolean') {
+        task.backgrounded = updatePatch.is_backgrounded
+      }
+      const rawStatus = typeof updatePatch?.status === 'string' ? updatePatch.status : ''
+      let status: SubagentMeta['status'] | undefined = CLAUDE_TASK_UPDATED_STATUS[rawStatus]
+      if (status && isTerminalSubagentStatus(status) && task?.backgrounded) {
+        // Wait for task_notification, the final verdict for background work.
+        status = undefined
+      }
+      if (status && task?.terminal) status = undefined
+      if (task && status && isTerminalSubagentStatus(status)) task.terminal = true
+      const error = readNonEmptyString(updatePatch?.error)
+      patch = {
+        ...idPatch,
+        ...(status ? { status } : {}),
+        ...(error ? { endReason: error } : {}),
+        ...(typeof updatePatch?.is_backgrounded === 'boolean'
+          ? { isBackgrounded: updatePatch.is_backgrounded }
+          : {})
+      }
+    } else if (subtype === 'task_notification') {
+      const rawStatus = typeof msg.status === 'string' ? msg.status : ''
+      const status: SubagentMeta['status'] =
+        rawStatus === 'failed' || rawStatus === 'stopped' ? rawStatus : 'completed'
+      if (task) task.terminal = true
+      const summary = readNonEmptyString(msg.summary)
+      patch = {
+        ...idPatch,
+        status,
+        ...readTaskUsage(msg.usage),
+        ...(summary ? { summary } : {})
+      }
+    }
+
+    if (!toolUseId || !patch || Object.keys(patch).length === 0) return []
+    return [{ kind: 'subagent', toolUseId, patch }]
+  }
+
+  private readRoster(rawTasks: unknown): BackgroundTaskInfo[] {
+    const tasks: BackgroundTaskInfo[] = []
+    for (const raw of Array.isArray(rawTasks) ? rawTasks : []) {
+      const entry = asRecord(raw)
+      const taskId = readNonEmptyString(entry?.task_id)
+      // Ambient tasks (watchers, skip-transcript work) are not activity.
+      if (!entry || !taskId || entry.ambient === true) continue
+      const subagentType = readTaskAgentName(entry)
+      const toolUseId = this.tasks.get(taskId)?.toolUseId
+      tasks.push({
+        taskId,
+        taskType: readNonEmptyString(entry.task_type) ?? 'unknown',
+        description: readNonEmptyString(entry.description) ?? '',
+        ...(subagentType ? { subagentType } : {}),
+        ...(toolUseId ? { toolUseId } : {})
+      })
+    }
+    return tasks
+  }
+}
+
 function parseClaudeQuestionTool(
   toolInput: Record<string, unknown>
 ): { fields: QuestionField[]; keys: string[] } | null {
@@ -551,6 +800,7 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
   readonly providerId = 'claude' as const
   private cachedProbe: ProviderProbeInfo | null = null
   private readonly sessionAlwaysAllowedTools = new Map<string, Set<string>>()
+  private readonly activeQueries = new Map<string, { stopTask?: (taskId: string) => Promise<void> }>()
 
   async probe(): Promise<ProviderProbeInfo> {
     this.cachedProbe = await probeProviderBinary('claude')
@@ -777,11 +1027,16 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
       options.resume = request.nativeSessionId
     }
 
+    const taskTracker = new ClaudeTaskFrameTracker()
+    const subagentModelsSent = new Set<string>()
+    let stream: { stopTask?: (taskId: string) => Promise<void> } & AsyncIterable<unknown>
+
     try {
-      const stream = sdk.query({
+      stream = sdk.query({
         prompt: promptInput as never,
         options: options as never
-      })
+      }) as unknown as typeof stream
+      this.activeQueries.set(request.threadId, stream)
 
       for await (const rawMessage of stream) {
         const msg = asRecord(rawMessage)
@@ -793,13 +1048,26 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
         }
 
         const msgType = typeof msg.type === 'string' ? msg.type : ''
+        // Non-null on frames produced inside a subagent started by that tool_use.
+        const parentToolUseId = readNonEmptyString(msg.parent_tool_use_id)
 
         if (msgType === 'system') {
-          syncObservedModel(msg.model)
+          for (const frame of taskTracker.handle(msg)) {
+            if (frame.kind === 'subagent') {
+              request.callbacks.onSubagentUpdate?.({ toolUseId: frame.toolUseId, patch: frame.patch })
+            } else {
+              request.callbacks.onBackgroundTasks?.(frame.tasks)
+            }
+          }
+          if (!parentToolUseId) {
+            syncObservedModel(msg.model)
+          }
           continue
         }
 
         if (msgType === 'stream_event') {
+          // Subagent partials must never leak into the main reply text.
+          if (parentToolUseId) continue
           const event = asRecord(msg.event)
           const eventType = typeof event?.type === 'string' ? event.type : ''
           if (eventType === 'content_block_delta') {
@@ -811,6 +1079,33 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
             } else if (deltaType === 'thinking_delta' && typeof delta?.thinking === 'string') {
               request.callbacks.onThinkingDelta(delta.thinking)
             }
+          }
+          continue
+        }
+
+        if (msgType === 'assistant' && parentToolUseId) {
+          // A subagent's own step: surface its tool calls (nested under the spawner) and model,
+          // but keep its text, usage and model out of the main turn's reply and context meter.
+          const inner = asRecord(msg.message)
+          const subagentModel = readNonEmptyString(inner?.model)
+          if (
+            subagentModel &&
+            subagentModel !== '<synthetic>' &&
+            !subagentModelsSent.has(parentToolUseId)
+          ) {
+            subagentModelsSent.add(parentToolUseId)
+            request.callbacks.onSubagentUpdate?.({
+              toolUseId: parentToolUseId,
+              patch: { model: subagentModel }
+            })
+          }
+          const content = Array.isArray(inner?.content) ? inner.content : []
+          for (const block of content) {
+            const b = asRecord(block)
+            if (b?.type !== 'tool_use') continue
+            const meta = this.buildToolCallMeta(b, parentToolUseId)
+            activeTools.set(meta.toolCallId!, meta)
+            request.callbacks.onToolCall({ ...meta, status: 'running' })
           }
           continue
         }
@@ -839,20 +1134,8 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
             if (b.type === 'text' && typeof b.text === 'string' && !streamedAnyDelta) {
               request.callbacks.onTextDelta(b.text)
             } else if (b.type === 'tool_use') {
-              const id = typeof b.id === 'string' ? b.id : randomUUID()
-              const toolName = typeof b.name === 'string' ? b.name : 'Tool'
-              const input = asRecord(b.input) ?? {}
-              const summary = summarizeClaudeToolInput(toolName, input)
-              const meta: ToolCallMeta = {
-                toolCallId: id,
-                toolName,
-                title: summary.title,
-                kind: classifyClaudeToolKind(toolName),
-                command: summary.command,
-                filePath: summary.filePath,
-                inputSummary: summary.inputSummary
-              }
-              activeTools.set(id, meta)
+              const meta = this.buildToolCallMeta(b)
+              activeTools.set(meta.toolCallId!, meta)
               request.callbacks.onToolCall({ ...meta, status: 'running' })
             }
           }
@@ -883,6 +1166,9 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
                     .join('\n')
                 }
                 const isError = b.is_error === true
+                if (existing.subagent) {
+                  outputText = stripClaudeSubagentHandBack(outputText)
+                }
                 const updated: ToolCallMeta = {
                   ...existing,
                   output: outputText.slice(0, 12_000) || undefined
@@ -899,6 +1185,8 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
         }
 
         if (msgType === 'result') {
+          // Only the root result belongs to this turn; a subagent's result never ends or fails it.
+          if (parentToolUseId) continue
           const parsedResultUsage = parseClaudeResultUsage(msg, usage, {
             primaryModel: observedPrimaryModel ?? request.modelId,
             configuredContextWindow: effectiveConfiguredWindow
@@ -929,6 +1217,48 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
       throw err
     } finally {
       request.signal.removeEventListener('abort', onAbort)
+      this.activeQueries.delete(request.threadId)
+    }
+  }
+
+  private buildToolCallMeta(block: Record<string, unknown>, parentToolUseId?: string): ToolCallMeta {
+    const id = typeof block.id === 'string' ? block.id : randomUUID()
+    const toolName = typeof block.name === 'string' ? block.name : 'Tool'
+    const input = asRecord(block.input) ?? {}
+    const parent = parentToolUseId ? { parentToolUseId } : {}
+    if (isClaudeSubagentTool(toolName)) {
+      const spawn = describeClaudeSubagentSpawn(input)
+      return {
+        toolCallId: id,
+        toolName,
+        title: spawn.title,
+        kind: 'other',
+        inputSummary: spawn.inputSummary,
+        subagent: readClaudeSubagentSpawn(input),
+        ...parent
+      }
+    }
+    const summary = summarizeClaudeToolInput(toolName, input)
+    return {
+      toolCallId: id,
+      toolName,
+      title: summary.title,
+      kind: classifyClaudeToolKind(toolName),
+      command: summary.command,
+      filePath: summary.filePath,
+      inputSummary: summary.inputSummary,
+      ...parent
+    }
+  }
+
+  async stopTask(threadId: string, taskId: string): Promise<boolean> {
+    const query = this.activeQueries.get(threadId)
+    if (!query?.stopTask) return false
+    try {
+      await query.stopTask(taskId)
+      return true
+    } catch {
+      return false
     }
   }
 

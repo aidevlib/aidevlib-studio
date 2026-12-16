@@ -1,5 +1,6 @@
 export * from './types.js'
 export * from './coalescer/delta-coalescer.js'
+export * from './subagent-state.js'
 export * from './storage/workbench-db.js'
 export * from './adapters/adapter-contract.js'
 export * from './adapters/acp/acp-json-rpc-peer.js'

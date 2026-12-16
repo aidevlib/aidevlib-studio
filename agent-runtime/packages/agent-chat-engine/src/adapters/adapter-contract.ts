@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import type {
   ApprovalMeta,
+  BackgroundTaskInfo,
   ChatAttachment,
   EffortLevel,
   ModelOption,
@@ -14,6 +15,7 @@ import type {
   QuestionAnswer,
   QuestionRequestMeta,
   SlashCommandItem,
+  SubagentMeta,
   ToolCallMeta,
   TurnExecutionMode,
   TurnUsage
@@ -90,6 +92,10 @@ export interface AdapterTurnCallbacks {
     reply: (answers: QuestionAnswer[] | null) => void
   ) => void
   onUsage?: (usage: TurnUsage) => void
+  /** Patch the subagent state of the Agent/Task tool call `toolUseId`. */
+  onSubagentUpdate?: (update: { toolUseId: string; patch: Partial<SubagentMeta> }) => void
+  /** Full live background-task set of this session; replaces any previous set. */
+  onBackgroundTasks?: (tasks: BackgroundTaskInfo[]) => void
 }
 
 export interface AdapterRunTurnRequest {
@@ -116,6 +122,8 @@ export interface StructuredAgentAdapter {
     usage: TurnUsage | null
     stopped: boolean
   }>
+  /** Stop one background task (e.g. a subagent) of the thread's running turn; false when not possible. */
+  stopTask?(threadId: string, taskId: string): Promise<boolean>
   disposeThread?(threadId: string): Promise<void>
   disposeAll(): Promise<void>
 }

@@ -38,6 +38,7 @@ const workbenchApi: WorkbenchApi = {
   // Chat streaming
   sendTurn: (input) => ipcRenderer.invoke('chat:sendTurn', input),
   stopTurn: (threadId) => ipcRenderer.invoke('chat:stopTurn', threadId),
+  stopBackgroundTask: (input) => ipcRenderer.invoke('chat:stopBackgroundTask', input),
   resolveApproval: (input) => ipcRenderer.invoke('chat:resolveApproval', input),
   resolveQuestion: (input) => ipcRenderer.invoke('chat:resolveQuestion', input),
   onEngineEvent: (listener) => {

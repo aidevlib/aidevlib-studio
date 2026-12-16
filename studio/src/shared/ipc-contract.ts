@@ -38,6 +38,7 @@ import type {
   ProviderProbeInfo,
   ReorderWorkItemEntry,
   ResolveApprovalInput,
+  StopBackgroundTaskInput,
   ResolveQuestionInput,
   SendTurnInput,
   SlashCommandItem,
@@ -1057,6 +1058,8 @@ export interface WorkbenchApi {
   // Chat streaming
   sendTurn(input: SendTurnInput): Promise<{ userTurnId: string; assistantTurnId: string }>
   stopTurn(threadId: string): Promise<void>
+  /** Stop one background task (e.g. a subagent) of the thread's running turn. */
+  stopBackgroundTask(input: StopBackgroundTaskInput): Promise<boolean>
   resolveApproval(input: ResolveApprovalInput): Promise<boolean>
   resolveQuestion(input: ResolveQuestionInput): Promise<boolean>
   onEngineEvent(listener: (event: EngineStreamEvent) => void): () => void

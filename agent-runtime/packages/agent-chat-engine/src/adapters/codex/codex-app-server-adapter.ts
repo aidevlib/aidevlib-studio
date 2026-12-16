@@ -141,6 +141,24 @@ export function parseCodexUsageNotification(
   }
 }
 
+/**
+ * True when a notification names a thread other than this turn's primary thread, i.e. it
+ * belongs to a subagent the turn spawned. Notifications without a thread id are kept.
+ */
+export function isForeignCodexThreadNotification(
+  params: Record<string, unknown>,
+  primaryThreadId: string | null
+): boolean {
+  if (!primaryThreadId) return false
+  const threadId =
+    typeof params.threadId === 'string'
+      ? params.threadId
+      : typeof params.thread_id === 'string'
+        ? params.thread_id
+        : null
+  return threadId !== null && threadId !== primaryThreadId
+}
+
 const CODEX_PLAN_PROMPT_PREFIX =
   '[PLAN MODE · STRICTLY READ-ONLY] Analyze the codebase and formulate a concrete plan or structured blockers. Do NOT edit files or run mutating commands.'
 
@@ -401,6 +419,9 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
       onNotification: (method, params) => {
         const rec = asRecord(params)
         if (!rec) return
+        // Subagent (child thread) frames share this connection; they must not stream into the
+        // main reply, move its usage, or end/fail the parent turn.
+        if (isForeignCodexThreadNotification(rec, resolvedThreadId)) return
         if (method === 'item/agentMessage/delta' || method === 'codex/event/agent_message_delta') {
           const delta = typeof rec.delta === 'string' ? rec.delta : ''
           if (delta) request.callbacks.onTextDelta(delta)

@@ -3,6 +3,7 @@ import { getPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { useAccountStore } from './account-store'
 import type {
   AppSettings,
+  BackgroundTaskInfo,
   ChatAttachment,
   ClearThreadContextResult,
   EffortLevel,
@@ -111,6 +112,8 @@ interface WorkbenchState {
   runningThreads: Record<string, boolean>
   pendingApprovalThreads: Record<string, number>
   pendingQuestionThreads: Record<string, number>
+  /** Live background tasks (e.g. subagents) of each thread's running turn; replaced on every update. */
+  backgroundTasksByThread: Record<string, BackgroundTaskInfo[]>
 
   sidebarOpen: boolean
   projectsSectionOpen: boolean
@@ -172,6 +175,7 @@ interface WorkbenchState {
 
   sendTurn: (text: string, attachments?: ChatAttachment[]) => Promise<void>
   stopActiveTurn: () => Promise<void>
+  stopBackgroundTask: (threadId: string, taskId: string) => Promise<boolean>
   clearActiveThreadContext: () => Promise<ClearThreadContextResult>
   resolveApproval: (threadId: string, requestId: string, optionId: string) => Promise<void>
   resolveQuestion: (input: ResolveQuestionInput) => Promise<void>
@@ -618,6 +622,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   runningThreads: {},
   pendingApprovalThreads: {},
   pendingQuestionThreads: {},
+  backgroundTasksByThread: {},
 
   sidebarOpen: true,
   projectsSectionOpen: true,
@@ -1189,6 +1194,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const { activeThreadId } = get()
     if (!activeThreadId) return
     await window.workbenchApi.stopTurn(activeThreadId)
+  },
+
+  stopBackgroundTask: async (threadId, taskId) => {
+    try {
+      return await window.workbenchApi.stopBackgroundTask({ threadId, taskId })
+    } catch {
+      return false
+    }
   },
 
   clearActiveThreadContext: async () => {
@@ -2025,6 +2038,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             )
           }))
         }
+        return
+      }
+
+      case 'thread.background_tasks': {
+        set((s) => {
+          const next = { ...s.backgroundTasksByThread }
+          if (event.tasks.length > 0) {
+            next[event.threadId] = event.tasks
+          } else {
+            delete next[event.threadId]
+          }
+          return { backgroundTasksByThread: next }
+        })
         return
       }
 

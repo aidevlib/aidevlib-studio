@@ -872,6 +872,33 @@ export interface ApprovalOption {
   kind: 'allow_once' | 'allow_always' | 'deny'
 }
 
+/**
+ * Lifecycle of a subagent spawned by an Agent/Task tool call.
+ * `interrupted` means the run ended (turn finished, user stopped, process exited)
+ * without the provider ever reporting how the subagent itself ended.
+ */
+export type SubagentRunStatus = 'running' | 'completed' | 'failed' | 'stopped' | 'interrupted'
+
+export interface SubagentMeta {
+  status: SubagentRunStatus
+  /** Provider task id (Claude `task_id`), needed to stop a single subagent. */
+  taskId?: string
+  subagentType?: string
+  description?: string
+  model?: string
+  isBackgrounded?: boolean
+  totalTokens?: number
+  toolUses?: number
+  durationMs?: number
+  lastToolName?: string
+  /** What the subagent is doing right now (Claude `task_progress.description`). */
+  activity?: string
+  /** Latest one-line progress summary while running; final summary once ended. */
+  summary?: string
+  /** Free-form reason shown when the subagent failed or was stopped. */
+  endReason?: string
+}
+
 export interface ToolCallMeta {
   toolCallId?: string
   toolName: string
@@ -884,6 +911,24 @@ export interface ToolCallMeta {
   output?: string
   exitCode?: number
   durationMs?: number
+  /** Set when this call was made inside a subagent: the spawning Agent/Task tool call id. */
+  parentToolUseId?: string
+  /** Present on the Agent/Task tool call that spawned a subagent. */
+  subagent?: SubagentMeta
+}
+
+/** One live background task of a running provider session (REPLACE semantics per update). */
+export interface BackgroundTaskInfo {
+  taskId: string
+  taskType: string
+  description: string
+  subagentType?: string
+  toolUseId?: string
+}
+
+export interface StopBackgroundTaskInput {
+  threadId: string
+  taskId: string
 }
 
 export interface ApprovalMeta {
@@ -1080,6 +1125,12 @@ export type EngineStreamEvent =
       threadId: string
       turnId: string
       usage: TurnUsage
+    }
+  | {
+      /** Full set of live background tasks for the thread's running session (replace, don't merge). */
+      type: 'thread.background_tasks'
+      threadId: string
+      tasks: BackgroundTaskInfo[]
     }
   | {
       type: 'thread.context_cleared'

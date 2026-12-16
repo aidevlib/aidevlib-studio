@@ -49,12 +49,15 @@ import type {
   SlashCommandItem,
   SpecPackageFilter,
   SpecPackageRecord,
+  StopBackgroundTaskInput,
+  SubagentMeta,
   ThreadKind,
   ThreadRecord,
   ThreadTranscript,
   ToolCallMeta,
   TurnExecutionMode,
   TurnItemRecord,
+  TurnItemStatus,
   TurnUsage,
   UpdateBotEscalationPatch,
   UpdateBotPatch,
@@ -75,6 +78,13 @@ import { ProviderRegistry } from './adapters/provider-registry.js'
 import { summarizeQuestionAnswers } from './adapters/acp/acp-form-elicitation.js'
 import { createDeltaCoalescer } from './coalescer/delta-coalescer.js'
 import { buildCrossAgentHandoffPrompt } from './handoff.js'
+import {
+  isSubagentSettled,
+  mergeSubagentPatch,
+  settleSubagentAtRunEnd,
+  settleSubagentOnSpawnResult,
+  subagentItemStatus
+} from './subagent-state.js'
 
 export interface AgentChatEngineOptions {
   dbPath: string
@@ -99,6 +109,7 @@ interface PendingQuestionEntry {
 interface ActiveRunState {
   threadId: string
   turnId: string
+  provider: ProviderId
   abortController: AbortController
   startedAt: number
 }
@@ -826,6 +837,7 @@ export class AgentChatEngine {
     this.activeRuns.set(thread.id, {
       threadId: thread.id,
       turnId: assistantTurn.id,
+      provider,
       abortController,
       startedAt
     })
@@ -887,6 +899,19 @@ export class AgentChatEngine {
       }
     }
     active.abortController.abort()
+  }
+
+  /**
+   * Ask the provider to stop one background task (e.g. a subagent) of the thread's running turn.
+   * `true` only means the request was delivered: the CLI acknowledges unknown task ids too, so
+   * the task's own ending (task_notification / roster update) remains the source of truth.
+   */
+  async stopBackgroundTask(input: StopBackgroundTaskInput): Promise<boolean> {
+    const active = this.activeRuns.get(input.threadId)
+    if (!active) return false
+    const adapter = this.registry.get(active.provider)
+    if (!adapter.stopTask) return false
+    return adapter.stopTask(input.threadId, input.taskId)
   }
 
   resolveQuestion(input: ResolveQuestionInput): boolean {
@@ -1012,6 +1037,51 @@ export class AgentChatEngine {
     const liveItemMeta = new Map<string, { kind: TurnItemRecord['kind']; seq: number; meta: Record<string, unknown> | null }>()
     const latestTexts = new Map<string, string>()
     let finalUsage: TurnUsage | null = null
+    // Subagent state per spawning tool call id. The spawning call may return long before the
+    // subagent ends (background agents), so the item status follows this state, not the call.
+    const subagentStates = new Map<
+      string,
+      { state: SubagentMeta; spawnStatus?: 'completed' | 'error' }
+    >()
+    // Task frames can arrive before the spawning tool call is seen; hold them until it is.
+    const pendingSubagentPatches = new Map<string, Array<Partial<SubagentMeta>>>()
+    let reportedBackgroundTasks = false
+
+    const writeToolItem = (itemId: string): void => {
+      const entry = activeToolStates.get(itemId)
+      if (!entry) return
+      const toolUseId = entry.meta.toolCallId
+      const subagent = toolUseId ? subagentStates.get(toolUseId) : undefined
+      const meta: ToolCallMeta = subagent ? { ...entry.meta, subagent: subagent.state } : entry.meta
+      const status: TurnItemStatus = subagent ? subagentItemStatus(subagent.state) : entry.status
+      const persisted = this.db.upsertTurnItem({
+        id: itemId,
+        turnId: assistantTurnId,
+        seq: entry.seq,
+        kind: 'tool_call',
+        status,
+        text: meta.title,
+        meta: meta as unknown as Record<string, unknown>
+      })
+      this.emit({
+        type: 'item.updated',
+        threadId: thread.id,
+        turnId: assistantTurnId,
+        item: persisted
+      })
+    }
+
+    const sealRunningSubagents = (userStopped: boolean): void => {
+      for (const [toolUseId, entry] of subagentStates) {
+        if (isSubagentSettled(entry.state.status)) continue
+        entry.state = settleSubagentAtRunEnd(entry.state, {
+          spawnStatus: entry.spawnStatus,
+          userStopped
+        })
+        const itemId = toolItemIds.get(toolUseId)
+        if (itemId) writeToolItem(itemId)
+      }
+    }
 
     const coalescer = createDeltaCoalescer({
       emit: (itemId, text) => {
@@ -1086,6 +1156,8 @@ export class AgentChatEngine {
     const sealRunningToolCalls = (finalStatus: 'completed' | 'error'): void => {
       for (const entry of activeToolStates.values()) {
         if (entry.status !== 'running') continue
+        // Subagent items are settled by sealRunningSubagents with their own verdict.
+        if (entry.meta.toolCallId && subagentStates.has(entry.meta.toolCallId)) continue
         entry.status = finalStatus
         const persisted = this.db.upsertTurnItem({
           id: entry.itemId,
@@ -1155,40 +1227,74 @@ export class AgentChatEngine {
             coalescer.append(activeTextItemId, delta)
           },
           onToolCall: (toolCall) => {
-            // Lifecycle barrier: flush preceding thinking/text before showing tool activity
-            sealActiveStreamingItems()
+            // Lifecycle barrier: flush preceding thinking/text before showing tool activity.
+            // A subagent's own calls render inside its row, so they must not split the main
+            // agent's text, which may still be streaming while a background subagent works.
+            if (!toolCall.parentToolUseId) {
+              sealActiveStreamingItems()
+            }
             const key = toolCall.toolCallId || `${toolCall.toolName}-${nextItemSeq}`
             let itemId = toolItemIds.get(key)
-            let seq: number | undefined
+            let seq: number
             if (!itemId) {
               itemId = randomUUID()
               toolItemIds.set(key, itemId)
               seq = nextItemSeq++
               liveItemMeta.set(itemId, { kind: 'tool_call', seq, meta: null })
             } else {
-              seq = liveItemMeta.get(itemId)?.seq
+              seq = liveItemMeta.get(itemId)?.seq ?? nextItemSeq++
             }
-            const persisted = this.db.upsertTurnItem({
-              id: itemId,
-              turnId: assistantTurnId,
-              seq,
-              kind: 'tool_call',
-              status: toolCall.status,
-              text: toolCall.title,
-              meta: toolCall as unknown as Record<string, unknown>
-            })
+            const { status: toolStatus, ...toolMeta } = toolCall
+            const toolUseId = toolCall.toolCallId
+            if (toolUseId && toolCall.subagent) {
+              let entry = subagentStates.get(toolUseId)
+              if (!entry) {
+                // The adapter's spawn snapshot seeds the state once; task frames own it after.
+                let state = toolCall.subagent
+                for (const patch of pendingSubagentPatches.get(toolUseId) ?? []) {
+                  state = mergeSubagentPatch(state, patch)
+                }
+                pendingSubagentPatches.delete(toolUseId)
+                entry = { state }
+                subagentStates.set(toolUseId, entry)
+              }
+              if (toolStatus !== 'running') {
+                entry.spawnStatus = toolStatus
+                entry.state = settleSubagentOnSpawnResult(entry.state, toolStatus)
+              }
+            }
             activeToolStates.set(itemId, {
               itemId,
-              seq: seq ?? persisted.seq,
-              meta: toolCall,
-              status: toolCall.status
+              seq,
+              meta: toolMeta,
+              status: toolStatus
             })
-            this.emit({
-              type: 'item.updated',
-              threadId: thread.id,
-              turnId: assistantTurnId,
-              item: persisted
-            })
+            writeToolItem(itemId)
+          },
+          onSubagentUpdate: ({ toolUseId, patch }) => {
+            const entry = subagentStates.get(toolUseId)
+            if (!entry) {
+              // Only spawning Agent/Task calls become subagents; frames for other tool calls
+              // (e.g. background shell commands) are dropped here.
+              if (toolItemIds.has(toolUseId)) return
+              const queued = pendingSubagentPatches.get(toolUseId) ?? []
+              queued.push(patch)
+              pendingSubagentPatches.set(toolUseId, queued)
+              return
+            }
+            const wasSettled = isSubagentSettled(entry.state.status)
+            entry.state = mergeSubagentPatch(entry.state, patch)
+            if (!wasSettled && isSubagentSettled(entry.state.status)) {
+              // The main agent wakes on the subagent's result; start its follow-up as a new
+              // paragraph instead of gluing it onto the text written before the wake-up.
+              sealActiveStreamingItems()
+            }
+            const itemId = toolItemIds.get(toolUseId)
+            if (itemId) writeToolItem(itemId)
+          },
+          onBackgroundTasks: (tasks) => {
+            reportedBackgroundTasks = true
+            this.emit({ type: 'thread.background_tasks', threadId: thread.id, tasks })
           },
           onQuestionRequest: (question, reply) => {
             sealActiveStreamingItems()
@@ -1262,6 +1368,7 @@ export class AgentChatEngine {
 
       sealActiveStreamingItems()
       sealRunningToolCalls(result.stopped ? 'error' : 'completed')
+      sealRunningSubagents(result.stopped)
       const durationMs = Date.now() - startedAt
       const status = result.stopped ? 'stopped' : 'completed'
       const usage = result.usage ?? finalUsage
@@ -1282,6 +1389,7 @@ export class AgentChatEngine {
     } catch (error) {
       sealActiveStreamingItems()
       sealRunningToolCalls('error')
+      sealRunningSubagents(abortController.signal.aborted)
       const message = error instanceof Error ? error.message : String(error)
       const durationMs = Date.now() - startedAt
 
@@ -1315,6 +1423,10 @@ export class AgentChatEngine {
         }
       }
       coalescer.dispose()
+      if (reportedBackgroundTasks) {
+        // The turn's provider process is gone, and its background tasks with it.
+        this.emit({ type: 'thread.background_tasks', threadId: thread.id, tasks: [] })
+      }
       if (this.activeRuns.get(thread.id)?.turnId === assistantTurnId) {
         this.activeRuns.delete(thread.id)
       }

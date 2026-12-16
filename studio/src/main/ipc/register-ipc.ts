@@ -29,6 +29,7 @@ import type {
   ProviderId,
   ReorderWorkItemEntry,
   ResolveApprovalInput,
+  StopBackgroundTaskInput,
   ResolveQuestionInput,
   SendTurnInput,
   SpecPackageFilter,
@@ -329,6 +330,9 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
   // Chat streaming
   ipcMain.handle('chat:sendTurn', (_e, input: SendTurnInput) => engine.sendTurn(input))
   ipcMain.handle('chat:stopTurn', (_e, threadId: string) => engine.stopTurn(threadId))
+  ipcMain.handle('chat:stopBackgroundTask', (_e, input: StopBackgroundTaskInput) =>
+    engine.stopBackgroundTask(input)
+  )
   ipcMain.handle('chat:resolveApproval', (_e, input: ResolveApprovalInput) =>
     engine.resolveApproval(input)
   )

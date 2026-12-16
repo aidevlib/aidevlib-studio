@@ -75,7 +75,7 @@ function toolKindIcon(kind?: ToolCallMeta['kind']): React.JSX.Element {
   }
 }
 
-function ToolStepRow({ item }: { item: TurnItemRecord }): React.JSX.Element {
+export function ToolStepRow({ item }: { item: TurnItemRecord }): React.JSX.Element {
   const [expanded, setExpanded] = useState(false)
   const meta = (item.meta ?? {}) as Partial<ToolCallMeta>
   const isRunning = item.status === 'running' || item.status === 'streaming'
