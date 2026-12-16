@@ -13,6 +13,7 @@ import { TeamPlanCard } from '@/modules/team/TeamPlanCard'
 import { Tooltip } from '@/components/ui/tooltip'
 import { showToast } from '@/components/ui/toast'
 import { cn } from '@/lib/cn'
+import { ConversationRuler } from './ConversationRuler'
 
 const PROJECT_QUICK_PROMPTS = [
   '/team ',
@@ -414,11 +415,13 @@ export function ChatStage({
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       {compactContextBanner}
 
+      <div className="relative flex min-h-0 flex-1 flex-col">
       <div
         ref={scrollRef}
         className={cn(
           'thin-scroll min-h-0 flex-1 overflow-y-auto transition-opacity duration-150',
-          compact ? 'px-3.5 pt-3 pb-6' : 'px-6 pt-4 pb-10',
+          // Non-compact keeps a 40px right gutter so the conversation ruler never covers user bubbles.
+          compact ? 'px-3.5 pt-3 pb-6' : 'px-10 pt-4 pb-10',
           transcriptLoading && 'opacity-55'
         )}
       >
@@ -442,6 +445,8 @@ export function ChatStage({
             )
           )}
         </div>
+      </div>
+      {!compact && <ConversationRuler turns={activeTurns} scrollRef={scrollRef} />}
       </div>
 
       {/* Floating circular jump-to-latest button */}

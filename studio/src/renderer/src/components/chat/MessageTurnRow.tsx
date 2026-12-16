@@ -213,7 +213,7 @@ const UserTurnRow = memo(function UserTurnRow({
   }
 
   return (
-    <div className="group flex flex-col items-end py-3">
+    <div data-turn-anchor={turn.id} className="group flex flex-col items-end py-3">
       {images.length > 0 && (
         <div className="mb-2 flex max-w-[78%] flex-wrap justify-end gap-2">
           {images.map((img) => {
