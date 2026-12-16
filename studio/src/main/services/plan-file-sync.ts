@@ -142,6 +142,7 @@ export interface PlanSyncRepository {
   createPlan(input: CreatePlanInput): MaybePromise<PlanSyncPlanRecord>
   updatePlan(planId: string, patch: UpdatePlanPatch): MaybePromise<PlanSyncPlanRecord | null>
   listWorkItemsByPlan(projectId: string, planId: string): MaybePromise<PlanSyncWorkItemRecord[]>
+  listWorkItemsByProject?(projectId: string): MaybePromise<PlanSyncWorkItemRecord[]>
   createWorkItem(input: CreateWorkItemInput): MaybePromise<PlanSyncWorkItemRecord>
   updateWorkItem(workItemId: string, patch: UpdateWorkItemPatch): MaybePromise<PlanSyncWorkItemRecord | null>
   createWorkItemStep(input: CreateWorkItemStepInput): MaybePromise<PlanSyncWorkItemStepRecord>
@@ -251,6 +252,12 @@ function buildTaskMetaJson(
   const prevSerialized = existingMeta ? JSON.stringify(existingMeta) : ''
 
   base.sourceLine = parsedTask.sourceLine
+  const trimmedCode = parsedTask.code?.trim()
+  if (trimmedCode) {
+    base.sourceCode = trimmedCode
+  } else if ('sourceCode' in base) {
+    delete base.sourceCode
+  }
   if (base.orphaned === true) {
     delete base.orphaned
   }
@@ -307,6 +314,12 @@ function getSourceLineFromMeta(metaJson: string | undefined): number | null {
   const meta = parseMetaJson(metaJson)
   const raw = meta.sourceLine
   return typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 ? raw : null
+}
+
+function getSourceCodeFromMeta(metaJson: string | undefined): string | null {
+  const meta = parseMetaJson(metaJson)
+  const raw = meta.sourceCode
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null
 }
 
 function dedupeCode(base: string, existingCodes: Iterable<string>): string {
@@ -648,7 +661,12 @@ export class PlanFileSyncService {
       sortOrder: existingPlans.length
     })
 
+    const projectItems = (await this.repo.listWorkItemsByProject?.(projectId)) ?? []
     const usedTaskCodes = new Set<string>()
+    for (const item of projectItems) {
+      const codeKey = item.code.trim().toUpperCase()
+      if (codeKey) usedTaskCodes.add(codeKey)
+    }
     let addedTasks = 0
     let addedSteps = 0
 
@@ -803,16 +821,28 @@ export class PlanFileSyncService {
 
     const parsed = parsePlanMarkdown(markdown, { sourcePath: normalizedRel })
     const existingItems = await this.repo.listWorkItemsByPlan(projectId, planId)
+    const projectItems = (await this.repo.listWorkItemsByProject?.(projectId)) ?? existingItems
 
     const existingByCode = new Map<string, PlanSyncWorkItemRecord>()
     const existingByTitle = new Map<string, PlanSyncWorkItemRecord[]>()
     const usedCodes = new Set<string>()
+
+    for (const item of projectItems) {
+      const codeKey = item.code.trim().toUpperCase()
+      if (codeKey) {
+        usedCodes.add(codeKey)
+      }
+    }
 
     for (const item of existingItems) {
       const codeKey = item.code.trim().toUpperCase()
       if (codeKey) {
         existingByCode.set(codeKey, item)
         usedCodes.add(codeKey)
+      }
+      const sourceCodeKey = getSourceCodeFromMeta(item.metaJson)?.toUpperCase()
+      if (sourceCodeKey && !existingByCode.has(sourceCodeKey)) {
+        existingByCode.set(sourceCodeKey, item)
       }
       const titleKey = normalizeTitleForMatch(item.title)
       if (titleKey) {
@@ -1292,7 +1322,7 @@ export class PlanFileSyncService {
       if (!isHeadingTask) {
         const locatedTask = locateCheckboxLineIndex(lines, fenceMask, {
           title: workItem.title,
-          code: workItem.code,
+          code: getSourceCodeFromMeta(workItem.metaJson) ?? workItem.code,
           sourceLine: itemSourceLine
         })
         if (
@@ -1421,7 +1451,9 @@ export class PlanFileSyncService {
   ): { startIdx: number; endIdx: number } | undefined {
     if (!targetItem) return undefined
     const totalLines = lines.length
-    const targetCodeUpper = targetItem.code.trim().toUpperCase()
+    const targetCodeUpper = (getSourceCodeFromMeta(targetItem.metaJson) ?? targetItem.code)
+      .trim()
+      .toUpperCase()
     const targetTitleNorm = normalizeTitleForMatch(targetItem.title)
     const hintLine = getSourceLineFromMeta(targetItem.metaJson)
 

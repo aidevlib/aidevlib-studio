@@ -123,14 +123,34 @@ class InMemoryPlanSyncRepo implements PlanSyncRepository {
       }))
   }
 
+  listWorkItemsByProject(projectId: string): PlanSyncWorkItemRecord[] {
+    return Array.from(this.workItems.values())
+      .filter((item) => item.projectId === projectId)
+      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .map((item) => ({
+        ...item,
+        steps: Array.from(this.steps.values())
+          .filter((s) => s.workItemId === item.id)
+          .sort((a, b) => a.sortOrder - b.sortOrder)
+          .map((s) => ({ ...s }))
+      }))
+  }
+
   createWorkItem(input: CreateWorkItemInput): PlanSyncWorkItemRecord {
+    const code = input.code ?? `T-${String(this.itemSeq + 1).padStart(3, '0')}`
+    const duplicate = Array.from(this.workItems.values()).some(
+      (item) => item.projectId === input.projectId && item.code === code
+    )
+    if (duplicate) {
+      throw new Error(`UNIQUE constraint failed: work_items.project_id, work_items.code (${code})`)
+    }
     this.itemSeq += 1
     const id = `wi-${this.itemSeq}`
     const record: PlanSyncWorkItemRecord = {
       id,
       projectId: input.projectId,
       planId: input.planId ?? null,
-      code: input.code ?? `T-${String(this.itemSeq).padStart(3, '0')}`,
+      code,
       kind: input.kind,
       title: input.title,
       descriptionMd: input.descriptionMd ?? '',
@@ -1211,6 +1231,113 @@ describe('PlanFileSyncService', () => {
     expect(updatedRaw).toContain('- 证据：vitest + e2e green')
     expect(updatedRaw).toContain('- 结论：失败')
     expect(updatedRaw).toContain('- 证据：403 missing header check')
+
+    service.dispose()
+  })
+
+  it('deduplicates overlapping task codes across multiple plans in the same project and preserves bidirectional sync', async () => {
+    const repoDir = makeTempDir()
+    const plansDir = join(repoDir, '.coding', 'plans')
+    mkdirSync(plansDir, { recursive: true })
+
+    const planAPath = join(plansDir, 'plan-a-impl.md')
+    const planBPath = join(plansDir, 'plan-b-impl.md')
+    const planCPath = join(plansDir, 'plan-c-impl.md')
+
+    writeFileSync(
+      planAPath,
+      [
+        '---',
+        'status: working',
+        '---',
+        '# Plan A',
+        '- [x] T0 主控基础组件',
+        '- [x] T1 开放平台接口',
+        '- [x] T99 收尾门禁',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+
+    writeFileSync(
+      planBPath,
+      [
+        '---',
+        'status: working',
+        '---',
+        '# Plan B',
+        '- [ ] T0（主控端）扩展页头 help 弹层',
+        '  - [ ] T0.1 扩展 DxPageHeader',
+        '- [ ] T1 部门负责人迁入统一组织关系表',
+        '  - [ ] T1.1 扩展 sql_model.py',
+        '- [ ] T99 收尾门禁',
+        ''
+      ].join('\n'),
+      'utf8'
+    )
+
+    writeFileSync(
+      planCPath,
+      ['# Plan C', '- [ ] T0 第三个计划前置任务', '- [ ] T1 第三个计划主任务', ''].join('\n'),
+      'utf8'
+    )
+
+    const repo = new InMemoryPlanSyncRepo()
+    repo.addProject('proj-dup', repoDir)
+    const service = new PlanFileSyncService({ repo })
+    activeServices.push(service)
+
+    const importedA = await service.importPlanFromFile('proj-dup', '.coding/plans/plan-a-impl.md')
+    const importedB = await service.importPlanFromFile('proj-dup', '.coding/plans/plan-b-impl.md')
+
+    expect(importedA.addedTasks).toBe(3)
+    expect(importedB.addedTasks).toBe(3)
+
+    const itemsB = repo.listWorkItemsByPlan('proj-dup', importedB.plan.id)
+    expect(itemsB.map((i) => i.code)).toEqual(['T0-2', 'T1-2', 'T99-2'])
+    expect(JSON.parse(itemsB[0]!.metaJson)).toMatchObject({ sourceCode: 'T0' })
+    expect(JSON.parse(itemsB[1]!.metaJson)).toMatchObject({ sourceCode: 'T1' })
+
+    // File -> DB sync updates T0-2 in-place without duplicating
+    const rawB = readFileSync(planBPath, 'utf8')
+    writeFileSync(
+      planBPath,
+      rawB
+        .replace('- [ ] T0（主控端）扩展页头 help 弹层', '- [x] T0（主控端）扩展页头 help 弹层')
+        .replace('  - [ ] T0.1 扩展 DxPageHeader', '  - [x] T0.1 扩展 DxPageHeader'),
+      'utf8'
+    )
+    const syncedB = await service.syncPlanFromFile('proj-dup', importedB.plan.id, { force: true })
+    expect(syncedB.addedTasks).toBe(0)
+    const afterFileSyncB = repo.listWorkItemsByPlan('proj-dup', importedB.plan.id)
+    expect(afterFileSyncB).toHaveLength(3)
+    expect(afterFileSyncB[0]!.code).toBe('T0-2')
+    expect(afterFileSyncB[0]!.status).toBe('done')
+
+    // DB -> File write-back updates Plan B's `- [ ] T1 ...` line using sourceCode
+    const writeRes = await service.writeWorkItemStatusToFile({
+      projectId: 'proj-dup',
+      planId: importedB.plan.id,
+      workItemId: itemsB[1]!.id,
+      status: 'done'
+    })
+    expect(writeRes.updated).toBe(true)
+    const updatedRawB = readFileSync(planBPath, 'utf8')
+    expect(updatedRawB).toContain('- [x] T1 部门负责人迁入统一组织关系表')
+    expect(updatedRawB).toContain('  - [x] T1.1 扩展 sql_model.py')
+
+    // Simulate an orphan empty bound plan left behind by a prior failed import and re-import
+    repo.createPlan({
+      projectId: 'proj-dup',
+      code: 'P-003',
+      title: 'Plan C',
+      sourcePath: '.coding/plans/plan-c-impl.md',
+      contentHash: ''
+    })
+    const recoveredC = await service.importPlanFromFile('proj-dup', '.coding/plans/plan-c-impl.md')
+    expect(recoveredC.addedTasks).toBe(2)
+    const itemsC = repo.listWorkItemsByPlan('proj-dup', recoveredC.plan.id)
+    expect(itemsC.map((i) => i.code)).toEqual(['T0-3', 'T1-3'])
 
     service.dispose()
   })

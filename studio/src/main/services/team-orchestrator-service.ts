@@ -1201,6 +1201,13 @@ export function compileTriadBundleToSteps(args: {
   const workItemByTitle = new Map<string, WorkItemRecord>()
   for (const wi of existingWorkItems) {
     if (wi.code) workItemByCode.set(normalizeTaskCodeKey(wi.code), wi)
+    const wiMeta = parseJsonObjectSafe(wi.metaJson)
+    if (typeof wiMeta.sourceCode === 'string' && wiMeta.sourceCode.trim()) {
+      const sourceKey = normalizeTaskCodeKey(wiMeta.sourceCode)
+      if (!workItemByCode.has(sourceKey)) {
+        workItemByCode.set(sourceKey, wi)
+      }
+    }
     const wiTitleUpper = wi.title.trim().toUpperCase()
     workItemByTitle.set(wiTitleUpper, wi)
     const leadingMatch = wiTitleUpper.match(/^((?:T|WP|F|B|TASK)[-_]?\d+)\b/)

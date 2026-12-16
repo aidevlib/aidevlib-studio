@@ -60,6 +60,7 @@ function createEnginePlanSyncRepo(chatEngine: AgentChatEngine): PlanSyncReposito
     createPlan: (input) => chatEngine.createPlan(input),
     updatePlan: (planId, patch) => chatEngine.updatePlan(planId, patch),
     listWorkItemsByPlan: (projectId, planId) => chatEngine.listWorkItems(projectId, { planId }),
+    listWorkItemsByProject: (projectId) => chatEngine.listWorkItems(projectId),
     createWorkItem: (input) => chatEngine.createWorkItem(input),
     updateWorkItem: (workItemId, patch) => chatEngine.updateWorkItem(workItemId, patch),
     createWorkItemStep: (input) => chatEngine.createWorkItemStep(input),
