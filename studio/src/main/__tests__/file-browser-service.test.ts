@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
@@ -131,7 +131,7 @@ describe('file-browser-service', () => {
       mkdirSync(join(projectRoot, 'assets', 'diagrams'), { recursive: true })
       mkdirSync(join(projectRoot, 'node_modules', 'pkg'), { recursive: true })
       mkdirSync(join(projectRoot, 'dist'), { recursive: true })
-      mkdirSync(join(projectRoot, 'a', 'b', 'c', 'd', 'e'), { recursive: true })
+      mkdirSync(join(projectRoot, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'), { recursive: true })
 
       const spacedFile = join(projectRoot, 'docs', 'my notes', 'design doc.md')
       writeFileSync(spacedFile, '# Design\nline2\n', 'utf8')
@@ -142,8 +142,8 @@ describe('file-browser-service', () => {
       // Hidden/ignored dirs should not be matched by bare-filename BFS
       writeFileSync(join(projectRoot, 'node_modules', 'pkg', 'only-in-nm.ts'), 'export {}\n', 'utf8')
       writeFileSync(join(projectRoot, 'dist', 'only-in-dist.js'), 'console.log(1)\n', 'utf8')
-      // Beyond max depth 4 (5 subdirs deep) should not be matched
-      writeFileSync(join(projectRoot, 'a', 'b', 'c', 'd', 'e', 'too-deep.txt'), 'deep\n', 'utf8')
+      // Beyond max depth 8 (9 subdirs deep) should not be matched
+      writeFileSync(join(projectRoot, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'too-deep.txt'), 'deep\n', 'utf8')
 
       const externalHtml = join(externalDir, 'preview page.html')
       writeFileSync(externalHtml, '<html><body><h1>Preview</h1></body></html>', 'utf8')
@@ -174,7 +174,7 @@ describe('file-browser-service', () => {
       expect(resolvedBare.relativePath).toBe('assets/diagrams/pelicans-xiangqi.svg')
       expect(resolvedBare.absolutePath).toBe(resolve(svgFile))
 
-      // 4. Bare filename skips node_modules, dist, and files deeper than max depth 4
+      // 4. Bare filename skips node_modules, dist, and files deeper than max depth 8
       const skippedNm = await resolveChatFilePath('only-in-nm.ts', projectRoot)
       expect(skippedNm.exists).toBe(false)
 
@@ -229,6 +229,105 @@ describe('file-browser-service', () => {
     } finally {
       rmSync(projectRoot, { recursive: true, force: true })
       rmSync(externalDir, { recursive: true, force: true })
+    }
+  })
+
+  it('resolves bare names / sub-repo relative paths via message hints, thread paths and bounded search', async () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'wb-chat-ws-'))
+    try {
+      // Mirrors the reported layout: project root = workspace, file lives in a nested sub-repo.
+      const plansDir = join(workspaceRoot, 'aidevlib-studio', '.coding', 'plans')
+      mkdirSync(plansDir, { recursive: true })
+      const planFile = join(plansDir, 'triad-role-autoloop.md')
+      writeFileSync(planFile, '# Plan\n', 'utf8')
+      // Push the target well past the old 600-entry BFS budget.
+      const noiseDir = join(workspaceRoot, 'aaa-noise')
+      mkdirSync(noiseDir)
+      for (let i = 0; i < 900; i += 1) {
+        writeFileSync(join(noiseDir, `n-${i}.txt`), '', 'utf8')
+      }
+      // Ignored build outputs must never match.
+      for (const ignored of ['release', 'target', 'out']) {
+        mkdirSync(join(workspaceRoot, ignored), { recursive: true })
+        writeFileSync(join(workspaceRoot, ignored, 'ignored-only.md'), '', 'utf8')
+      }
+
+      // (d) bare filename -> bounded BFS
+      const bare = await resolveChatFilePath('triad-role-autoloop.md', workspaceRoot)
+      expect(bare.exists).toBe(true)
+      expect(bare.absolutePath).toBe(planFile)
+      expect(bare.relativePath).toBe('aidevlib-studio/.coding/plans/triad-role-autoloop.md')
+
+      // Paths relative to a nested sub-repo, with :line / #L suffixes
+      const subRepoRel = await resolveChatFilePath('.coding/plans/triad-role-autoloop.md:12', workspaceRoot)
+      expect(subRepoRel.exists).toBe(true)
+      expect(subRepoRel.absolutePath).toBe(planFile)
+      expect(subRepoRel.startLine).toBe(12)
+      const hashRange = await resolveChatFilePath('plans/triad-role-autoloop.md#L3-L9', workspaceRoot)
+      expect(hashRange.absolutePath).toBe(planFile)
+      expect(hashRange).toMatchObject({ startLine: 3, endLine: 9 })
+
+      // Suffix match must be exact per segment
+      const wrongSuffix = await resolveChatFilePath('other/triad-role-autoloop.md', workspaceRoot)
+      expect(wrongSuffix.exists).toBe(false)
+      const ignoredOnly = await resolveChatFilePath('ignored-only.md', workspaceRoot)
+      expect(ignoredOnly.exists).toBe(false)
+
+      // (c) directory hint from the message wins over BFS
+      const viaHint = await resolveChatFilePath('triad-role-autoloop.md', workspaceRoot, {
+        directoryHints: ['aidevlib-studio/.coding/plans/']
+      })
+      expect(viaHint.absolutePath).toBe(planFile)
+
+      // (c) known absolute path from tool calls works even without a project root
+      const viaKnown = await resolveChatFilePath('triad-role-autoloop.md', null, {
+        knownPaths: [planFile]
+      })
+      expect(viaKnown.exists).toBe(true)
+      expect(viaKnown.absolutePath).toBe(planFile)
+      expect(viaKnown.inProject).toBe(false)
+
+      // Hints may not escape the project root via `..`
+      const escaped = await resolveChatFilePath('x.md', workspaceRoot, { directoryHints: ['../..'] })
+      expect(escaped.exists).toBe(false)
+
+      // Duplicates: message directory hint first, otherwise most recently modified
+      const dupA = join(workspaceRoot, 'pkg-a', 'docs')
+      const dupB = join(workspaceRoot, 'pkg-b', 'docs')
+      mkdirSync(dupA, { recursive: true })
+      mkdirSync(dupB, { recursive: true })
+      writeFileSync(join(dupA, 'notes.md'), 'a', 'utf8')
+      writeFileSync(join(dupB, 'notes.md'), 'b', 'utf8')
+      utimesSync(join(dupA, 'notes.md'), new Date(1_000_000), new Date(1_000_000))
+      utimesSync(join(dupB, 'notes.md'), new Date(2_000_000), new Date(2_000_000))
+      const newest = await resolveChatFilePath('notes.md', workspaceRoot)
+      expect(newest.absolutePath).toBe(join(dupB, 'notes.md'))
+      // A hint naming a directory that only partially exists still ranks BFS matches
+      const hinted = await resolveChatFilePath('notes.md', workspaceRoot, {
+        directoryHints: ['pkg-a/']
+      })
+      expect(hinted.absolutePath).toBe(join(dupA, 'notes.md'))
+
+      // Chinese characters + spaces, URL-encoded (as Markdown link hrefs arrive)
+      const cnDir = join(workspaceRoot, 'aidevlib-studio', '文档 目录')
+      mkdirSync(cnDir, { recursive: true })
+      const cnFile = join(cnDir, '设计 说明.md')
+      writeFileSync(cnFile, '# 设计\n', 'utf8')
+      const encodedRel = await resolveChatFilePath(
+        `${encodeURI('aidevlib-studio/文档 目录/设计 说明.md')}#L2`,
+        workspaceRoot
+      )
+      expect(encodedRel.absolutePath).toBe(cnFile)
+      expect(encodedRel.startLine).toBe(2)
+      const encodedBare = await resolveChatFilePath(encodeURIComponent('设计 说明.md'), workspaceRoot)
+      expect(encodedBare.absolutePath).toBe(cnFile)
+      const rawSubRel = await resolveChatFilePath('文档 目录/设计 说明.md:4', workspaceRoot)
+      expect(rawSubRel.absolutePath).toBe(cnFile)
+      const cnUrl = await resolveChatFilePath(`${pathToFileURL(cnFile).href}#L5`, null)
+      expect(cnUrl.absolutePath).toBe(cnFile)
+      expect(cnUrl.startLine).toBe(5)
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true })
     }
   })
 })

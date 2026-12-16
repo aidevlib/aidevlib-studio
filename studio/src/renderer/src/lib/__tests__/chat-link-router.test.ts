@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ResolvedChatPath } from '@shared/ipc-contract'
-import { useWorkbenchStore } from '@/store/workbench-store'
+import { turnItemStore, useWorkbenchStore, type TurnShell } from '@/store/workbench-store'
 import { useToastStore } from '@/components/ui/toast'
 import {
   classifyChatHref,
@@ -179,7 +179,11 @@ describe('openChatLink', () => {
     })
 
     await openChatLink('src/App.tsx#L10-L25')
-    expect(resolveChatFilePath).toHaveBeenCalledWith('src/App.tsx#L10-L25', '/workspace/demo')
+    expect(resolveChatFilePath).toHaveBeenCalledWith(
+      'src/App.tsx#L10-L25',
+      '/workspace/demo',
+      expect.objectContaining({ directoryHints: [], knownPaths: [] })
+    )
 
     const state = useWorkbenchStore.getState()
     expect(state.rightDrawerOpen).toBe(true)
@@ -191,6 +195,59 @@ describe('openChatLink', () => {
       startLine: 10,
       endLine: 25
     })
+  })
+
+  it('passes message directory hints and thread tool-call paths to the resolver', async () => {
+    turnItemStore.set('item-write', {
+      id: 'item-write',
+      turnId: 'turn-1',
+      seq: 1,
+      kind: 'tool_call',
+      status: 'completed',
+      text: '',
+      meta: {
+        toolName: 'Write',
+        title: 'Write',
+        kind: 'edit',
+        filePath: '/workspace/demo/sub/.coding/plans/plan-a.md',
+        cwd: '/workspace/demo'
+      },
+      updatedAt: 1
+    })
+    useWorkbenchStore.setState({
+      activeTurns: [
+        {
+          id: 'turn-1',
+          threadId: 'thread-1',
+          seq: 1,
+          status: 'completed',
+          createdAt: 1,
+          updatedAt: 1,
+          itemIds: ['item-write']
+        } as unknown as TurnShell
+      ]
+    })
+    resolveChatFilePath.mockResolvedValueOnce({
+      exists: true,
+      isDirectory: false,
+      absolutePath: '/workspace/demo/sub/.coding/plans/plan-a.md',
+      relativePath: 'sub/.coding/plans/plan-a.md',
+      inProject: true
+    })
+
+    await openChatLink('plan-a.md', {
+      contextText: '已写入 `plan-a.md`，目录见 `sub/.coding/plans/`。'
+    })
+    expect(resolveChatFilePath).toHaveBeenCalledWith('plan-a.md', '/workspace/demo', {
+      directoryHints: ['sub/.coding/plans', '/workspace/demo'],
+      knownPaths: ['/workspace/demo/sub/.coding/plans/plan-a.md']
+    })
+    expect(useWorkbenchStore.getState().previewTarget).toMatchObject({
+      kind: 'file',
+      absolutePath: '/workspace/demo/sub/.coding/plans/plan-a.md'
+    })
+    turnItemStore.delete('item-write')
+    useWorkbenchStore.setState({ activeTurns: [] })
   })
 
   it('opens directories in Finder instead of file preview', async () => {

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import type {
   AppSettings,
   ChangedFileStat,
+  ClearThreadContextResult,
   CreateEntityLinkInput,
   CreatePlanInput,
   CreateWorkItemInput,
@@ -12,6 +13,7 @@ import type {
   EffortLevel,
   EngineStreamEvent,
   EntityLinkRecord,
+  PermissionMode,
   PlanRecord,
   ProjectRecord,
   ProjectRoleRecord,
@@ -24,6 +26,7 @@ import type {
   ThreadRecord,
   ThreadTranscript,
   TurnExecutionMode,
+  TurnRecord,
   TurnUsage,
   UpdateWorkItemPatch,
   UpdateWorkItemStepPatch,
@@ -37,6 +40,9 @@ import type {
 } from '@aidevlib/agent-chat-engine'
 import type {
   CompleteTeamManualStepInput,
+  HandbackTeamStepInput,
+  TakeoverTeamStepInput,
+  TeamQueuedBlocker,
   ParsedPlanDocument,
   PlanBlockerTier,
   PmSyncEvent,
@@ -66,6 +72,7 @@ import type {
   TriadAcceptanceOutcome,
   TriadAutopilotPolicy,
   TriadBlockerEscalation,
+  TriadContextReusePolicy,
   UpdateTeamProjectSettingsInput,
   UpdateTeamStepPatch,
   UpsertTeamRoleConfigInput,
@@ -122,17 +129,33 @@ export interface TeamOrchestratorEngine {
   stopTurn(threadId: string): Promise<void>
   resolveApproval(input: ResolveApprovalInput): boolean | Promise<boolean>
   resolveQuestion?(input: ResolveQuestionInput): boolean | Promise<boolean>
+  clearThreadContext?(threadId: string): Promise<ClearThreadContextResult>
 }
 
 export interface TeamOrchestratorGitService {
   getHeadCommit(projectRoot: string): Promise<string | null>
   getWorkingDiffStats(projectRoot: string, baseCommit?: string | null): Promise<ChangedFileStat[]>
+  getWorkingDiffPatch?(
+    projectRoot: string,
+    baseCommit: string | null,
+    files: readonly string[],
+    maxLines: number
+  ): Promise<string>
 }
 
 export type TeamCommandRunner = (
   cwd: string,
-  command: string
+  command: string,
+  timeoutMs?: number
 ) => Promise<{ exitCode: number; output: string; durationMs: number }>
+
+export interface TeamAttentionNotice {
+  run: TeamRunRecord
+  key: string
+  title: string
+  body: string
+  stepId: string | null
+}
 
 export interface TeamOrchestratorPlanSyncService {
   syncPlanFromFile(projectId: string, planId: string): Promise<unknown>
@@ -158,6 +181,10 @@ export interface TeamOrchestratorOptions {
   onTeamEvent: (event: TeamStreamEvent) => void
   onWorkEvent: (event: WorkSyncEvent) => void
   onPmEvent?: (event: PmSyncEvent) => void
+  /** Called once per newly-appearing "needs human" item (approval, Tier C, manual, budget, run end). */
+  onAttention?: (notice: TeamAttentionNotice) => void
+  /** Injectable clock for deterministic tests. */
+  now?: () => number
 }
 
 interface EffectiveTeamRole {
@@ -207,6 +234,12 @@ export interface ParsedBoardDirective {
   blockerTier?: PlanBlockerTier
 }
 
+export const DEFAULT_TRIAD_CONTEXT_REUSE: TriadContextReusePolicy = {
+  cacheIdleTtlSec: 300,
+  maxReuseContextTokens: 40_000,
+  reworkDiffMaxLines: 200
+}
+
 export const DEFAULT_TRIAD_AUTOPILOT_POLICY: TriadAutopilotPolicy = {
   autoHealTierA: true,
   requireTierBApproval: true,
@@ -214,11 +247,26 @@ export const DEFAULT_TRIAD_AUTOPILOT_POLICY: TriadAutopilotPolicy = {
   maxAutoHealPerStep: 2,
   maxReviewRounds: 2,
   enforceFileScopeGuard: true,
-  tokenBudgetSoftLimit: null
+  tokenBudgetSoftLimit: null,
+  confirmBeforeVerify: true,
+  strictDirectives: true,
+  maxDirectiveNudges: 1,
+  leadBriefTierC: true,
+  verifyAccess: 'read_only',
+  contextReuse: DEFAULT_TRIAD_CONTEXT_REUSE
+}
+
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.max(min, Math.min(max, Math.round(value)))
+}
+
+export type TriadAutopilotPolicyInput = Partial<Omit<TriadAutopilotPolicy, 'contextReuse'>> & {
+  contextReuse?: Partial<TriadContextReusePolicy>
 }
 
 export function normalizeTriadAutopilotPolicy(
-  partial?: Partial<TriadAutopilotPolicy>
+  partial?: TriadAutopilotPolicyInput
 ): TriadAutopilotPolicy {
   const maxHeal =
     typeof partial?.maxAutoHealPerStep === 'number' && Number.isFinite(partial.maxAutoHealPerStep)
@@ -244,7 +292,38 @@ export function normalizeTriadAutopilotPolicy(
     maxReviewRounds: maxReview,
     enforceFileScopeGuard:
       partial?.enforceFileScopeGuard ?? DEFAULT_TRIAD_AUTOPILOT_POLICY.enforceFileScopeGuard,
-    tokenBudgetSoftLimit: budget
+    tokenBudgetSoftLimit: budget,
+    confirmBeforeVerify:
+      partial?.confirmBeforeVerify ?? DEFAULT_TRIAD_AUTOPILOT_POLICY.confirmBeforeVerify,
+    strictDirectives: partial?.strictDirectives ?? DEFAULT_TRIAD_AUTOPILOT_POLICY.strictDirectives,
+    maxDirectiveNudges: clampInt(
+      partial?.maxDirectiveNudges,
+      0,
+      2,
+      DEFAULT_TRIAD_AUTOPILOT_POLICY.maxDirectiveNudges
+    ),
+    leadBriefTierC: partial?.leadBriefTierC ?? DEFAULT_TRIAD_AUTOPILOT_POLICY.leadBriefTierC,
+    verifyAccess: partial?.verifyAccess === 'run_commands' ? 'run_commands' : 'read_only',
+    contextReuse: {
+      cacheIdleTtlSec: clampInt(
+        partial?.contextReuse?.cacheIdleTtlSec,
+        30,
+        3600,
+        DEFAULT_TRIAD_CONTEXT_REUSE.cacheIdleTtlSec
+      ),
+      maxReuseContextTokens: clampInt(
+        partial?.contextReuse?.maxReuseContextTokens,
+        5_000,
+        400_000,
+        DEFAULT_TRIAD_CONTEXT_REUSE.maxReuseContextTokens
+      ),
+      reworkDiffMaxLines: clampInt(
+        partial?.contextReuse?.reworkDiffMaxLines,
+        0,
+        1000,
+        DEFAULT_TRIAD_CONTEXT_REUSE.reworkDiffMaxLines
+      )
+    }
   }
 }
 
@@ -256,8 +335,10 @@ interface ActiveThreadTrack {
     | 'lead_tier_a_heal'
     | 'lead_tier_b_plan'
     | 'lead_tier_b_patch'
+    | 'lead_tier_c_brief'
     | 'lead_tier_c_revise'
   stepId?: string
+  unitKey?: string
   turnId?: string
   mode?: 'work' | 'peer_reply'
   replyToStepId?: string
@@ -368,20 +449,49 @@ function addTokenUsages(list: readonly (TeamTokenUsage | undefined)[]): TeamToke
  * Strictly allowlists safe, non-destructive local verification commands for the 0-token
  * deterministic gate before waking any AI verifier.
  */
-export function isSafeVerifyCommand(rawCommand: string): boolean {
+export function isSafeVerifyCommand(
+  rawCommand: string,
+  extraAllowPrefixes: readonly string[] = []
+): boolean {
   const cmd = rawCommand.trim()
   if (!cmd || cmd.length > 220) return false
   if (/[;&|`$<>]/.test(cmd) || /\b(rm|mv|sudo|curl|wget|chmod|chown|git\s+push|git\s+reset)\b/i.test(cmd)) {
     return false
+  }
+  if (extraAllowPrefixes.some((prefix) => prefix.trim().length >= 2 && cmd.startsWith(prefix))) {
+    return true
   }
   return /^(?:(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?(?:typecheck(?::\w+)?|lint|test(?::\w+)?|build|check|vitest|tsc|oxlint|eslint)|npx\s+(?:tsc|vitest|eslint|oxlint)|vitest\s+run|tsc\s+--noEmit|pytest|cargo\s+(?:check|test|clippy)|go\s+(?:test|vet))\b/i.test(
     cmd
   )
 }
 
+/**
+ * D15: extracts up to 3 safe verify commands from backtick-quoted snippets in a task's
+ * 「完成标志 / 验收标准」 text. File names such as `module_deps.py` never pass the allowlist.
+ */
+export function extractVerifyCommandsFromAcceptance(
+  text: string,
+  extraAllowPrefixes: readonly string[] = []
+): string[] {
+  const result: string[] = []
+  const re = /`([^`\n]{2,220})`/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text)) !== null) {
+    const cmd = (m[1] ?? '').trim()
+    if (!cmd || result.includes(cmd)) continue
+    if (isSafeVerifyCommand(cmd, extraAllowPrefixes)) {
+      result.push(cmd)
+      if (result.length >= 3) break
+    }
+  }
+  return result
+}
+
 function defaultRunLocalVerifyCommand(
   cwd: string,
-  command: string
+  command: string,
+  timeoutMs = 60_000
 ): Promise<{ exitCode: number; output: string; durationMs: number }> {
   const startedAt = Date.now()
   return new Promise((resolve) => {
@@ -393,7 +503,7 @@ function defaultRunLocalVerifyCommand(
     execFile(
       shellBin,
       shellArgs,
-      { cwd, timeout: 60_000, maxBuffer: 2 * 1024 * 1024 },
+      { cwd, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 },
       (error, stdout, stderr) => {
         const combined = [stdout, stderr].filter(Boolean).join('\n').trim()
         const exitCode =
@@ -528,12 +638,107 @@ export function extractSeqRefs(text: string): number[] {
 }
 
 /**
+ * Normalizes a single reply line before directive matching (S2 tolerance):
+ * strips list markers and wrapping `**` / `__` / backticks, maps 【】 to [], and trims trailing 。.
+ */
+export function normalizeDirectiveLine(rawLine: string): string {
+  let line = rawLine.trim()
+  line = line.replace(/^[-*+]\s+/, '')
+  for (let i = 0; i < 3; i++) {
+    const before = line
+    line = line.replace(/^(\*\*|__|`)+/, '').replace(/(\*\*|__|`)+$/, '').trim()
+    if (line === before) break
+  }
+  line = line.replace(/【/g, '[').replace(/】/g, ']')
+  line = line.replace(/[。．]+$/, '').trim()
+  return line
+}
+
+function parseDirectiveLine(
+  rawLine: string,
+  normalizedValid: Map<string, string>
+): ParsedBoardDirective | null {
+  const trimmed = normalizeDirectiveLine(rawLine)
+  if (!trimmed) return null
+  const resolveTarget = (rawTarget: string): string | null =>
+    rawTarget === 'all'
+      ? 'all'
+      : normalizedValid.size > 0
+        ? (normalizedValid.get(rawTarget) ?? null)
+        : rawTarget
+
+  const targetFirst = trimmed.match(
+    /^@([a-z0-9][a-z0-9_-]{0,23})\s*\[(ask|handoff|reject)\]\s*[:：]?\s*(.+)$/i
+  )
+  if (targetFirst?.[1] && targetFirst[2] && targetFirst[3]) {
+    const kind = targetFirst[2].toLowerCase() as 'ask' | 'handoff' | 'reject'
+    const message = targetFirst[3].trim()
+    const resolvedTarget = resolveTarget(targetFirst[1].toLowerCase())
+    return resolvedTarget && message
+      ? { kind, targetHandle: resolvedTarget, message, refs: extractSeqRefs(message) }
+      : null
+  }
+
+  const tagFirst = trimmed.match(
+    /^\[(ask|handoff|reject)\]\s*@([a-z0-9][a-z0-9_-]{0,23})\s*[:：]?\s*(.+)$/i
+  )
+  if (tagFirst?.[1] && tagFirst[2] && tagFirst[3]) {
+    const kind = tagFirst[1].toLowerCase() as 'ask' | 'handoff' | 'reject'
+    const message = tagFirst[3].trim()
+    const resolvedTarget = resolveTarget(tagFirst[2].toLowerCase())
+    return resolvedTarget && message
+      ? { kind, targetHandle: resolvedTarget, message, refs: extractSeqRefs(message) }
+      : null
+  }
+
+  const blockedMatch = trimmed.match(
+    /^(?:@([a-z0-9][a-z0-9_-]{0,23})\s*)?\[blocked(?:\s*[:：]\s*(tier_[abc]))?\]\s*[:：]?\s*(.+)$/i
+  )
+  if (blockedMatch?.[3]) {
+    const rawTier = blockedMatch[2]?.toLowerCase() as PlanBlockerTier | undefined
+    const message = blockedMatch[3].trim()
+    return message
+      ? {
+          kind: 'blocked',
+          targetHandle: blockedMatch[1] ? blockedMatch[1].toLowerCase() : 'lead',
+          message,
+          refs: extractSeqRefs(message),
+          blockerTier: rawTier ?? classifyBlockerTier(message, message, 'general')
+        }
+      : null
+  }
+
+  const doneMatch = trimmed.match(/^\[done\]\s*[:：]?\s*(.+)$/i)
+  if (doneMatch?.[1]) {
+    const message = doneMatch[1].trim()
+    return message ? { kind: 'done', targetHandle: null, message, refs: extractSeqRefs(message) } : null
+  }
+  return null
+}
+
+const CONCLUSION_DIRECTIVE_KINDS = new Set<ParsedBoardDirective['kind']>(['done', 'blocked', 'reject'])
+
+/** Returns the effective conclusion directive (the LAST done / blocked / reject), if any. */
+export function pickConclusionDirective(
+  directives: readonly ParsedBoardDirective[]
+): ParsedBoardDirective | null {
+  for (let i = directives.length - 1; i >= 0; i--) {
+    const d = directives[i]!
+    if (CONCLUSION_DIRECTIVE_KINDS.has(d.kind)) return d
+  }
+  return null
+}
+
+/**
  * Parses `/swarm`-inspired structured cross-CLI collaboration directives from a worker's reply:
  * - `@<handle> [ask] <question>`
  * - `@<handle> [handoff] <interface contract / update>`
  * - `@<handle> [reject] <defect / test failure details>`
+ * - `@lead [blocked:tier_a|tier_b|tier_c] <detail>`
  * - `[done] <completion summary>`
- * Ignores lines inside fenced code blocks so sample snippets never trigger false wakeups.
+ * Ignores lines inside fenced code blocks so sample snippets never trigger false wakeups. When no
+ * conclusion directive is found outside fences, falls back to the LAST fenced block that ends within
+ * the final 15 lines of the reply (models sometimes wrap the closing tag in ```).
  */
 export function parseWorkerBoardDirectives(
   text: string,
@@ -543,93 +748,37 @@ export function parseWorkerBoardDirectives(
   const normalizedValid = new Map(validHandles.map((h) => [h.toLowerCase(), h]))
   const lines = text.split(/\r?\n/)
   let inFence = false
+  let lastFence: { start: number; end: number } | null = null
+  let openFenceAt = -1
 
-  for (const rawLine of lines) {
+  lines.forEach((rawLine, idx) => {
     const trimmed = rawLine.trim()
     if (trimmed.startsWith('```')) {
+      if (!inFence) {
+        openFenceAt = idx
+      } else {
+        lastFence = { start: openFenceAt, end: idx }
+      }
       inFence = !inFence
-      continue
+      return
     }
-    if (inFence || !trimmed) continue
+    if (inFence || !trimmed) return
+    const directive = parseDirectiveLine(rawLine, normalizedValid)
+    if (directive) directives.push(directive)
+  })
 
-    const targetFirst = trimmed.match(
-      /^(?:[-*]\s+)?@([a-z0-9][a-z0-9_-]{0,23})\s+\[(ask|handoff|reject)\]\s*[:：]?\s*(.+)$/i
-    )
-    if (targetFirst?.[1] && targetFirst[2] && targetFirst[3]) {
-      const rawTarget = targetFirst[1].toLowerCase()
-      const kind = targetFirst[2].toLowerCase() as 'ask' | 'handoff' | 'reject'
-      const message = targetFirst[3].trim()
-      const resolvedTarget =
-        rawTarget === 'all'
-          ? 'all'
-          : normalizedValid.size > 0
-            ? (normalizedValid.get(rawTarget) ?? null)
-            : rawTarget
-      if (resolvedTarget && message) {
-        directives.push({
-          kind,
-          targetHandle: resolvedTarget,
-          message,
-          refs: extractSeqRefs(message)
-        })
-      }
-      continue
-    }
-
-    const tagFirst = trimmed.match(
-      /^(?:[-*]\s+)?\[(ask|handoff|reject)\]\s+@([a-z0-9][a-z0-9_-]{0,23})\s*[:：]?\s*(.+)$/i
-    )
-    if (tagFirst?.[1] && tagFirst[2] && tagFirst[3]) {
-      const kind = tagFirst[1].toLowerCase() as 'ask' | 'handoff' | 'reject'
-      const rawTarget = tagFirst[2].toLowerCase()
-      const message = tagFirst[3].trim()
-      const resolvedTarget =
-        rawTarget === 'all'
-          ? 'all'
-          : normalizedValid.size > 0
-            ? (normalizedValid.get(rawTarget) ?? null)
-            : rawTarget
-      if (resolvedTarget && message) {
-        directives.push({
-          kind,
-          targetHandle: resolvedTarget,
-          message,
-          refs: extractSeqRefs(message)
-        })
-      }
-      continue
-    }
-
-    const blockedMatch = trimmed.match(
-      /^(?:[-*]\s+)?(?:@([a-z0-9][a-z0-9_-]{0,23})\s+)?\[blocked(?::(tier_[abc]))?\]\s*[:：]?\s*(.+)$/i
-    )
-    if (blockedMatch?.[3]) {
-      const targetHandle = blockedMatch[1] ? blockedMatch[1].toLowerCase() : 'lead'
-      const rawTier = blockedMatch[2]?.toLowerCase() as PlanBlockerTier | undefined
-      const message = blockedMatch[3].trim()
-      if (message) {
-        directives.push({
-          kind: 'blocked',
-          targetHandle,
-          message,
-          refs: extractSeqRefs(message),
-          blockerTier: rawTier ?? classifyBlockerTier(message, message, 'general')
-        })
-      }
-      continue
-    }
-
-    const doneMatch = trimmed.match(/^(?:[-*]\s+)?\[done\]\s*[:：]?\s*(.+)$/i)
-    if (doneMatch?.[1]) {
-      const message = doneMatch[1].trim()
-      if (message) {
-        directives.push({
-          kind: 'done',
-          targetHandle: null,
-          message,
-          refs: extractSeqRefs(message)
-        })
-      }
+  // Fallback: the reply ENDS with a fenced block (nothing but whitespace after it) within the last
+  // 15 lines — treat conclusion lines inside that block as real. Mid-reply sample blocks never count.
+  const fence = lastFence as { start: number; end: number } | null
+  if (
+    !pickConclusionDirective(directives) &&
+    fence &&
+    fence.end >= lines.length - 15 &&
+    !lines.slice(fence.end + 1).some((l) => l.trim().length > 0)
+  ) {
+    for (let i = fence.start + 1; i < fence.end; i++) {
+      const directive = parseDirectiveLine(lines[i] ?? '', normalizedValid)
+      if (directive && CONCLUSION_DIRECTIVE_KINDS.has(directive.kind)) directives.push(directive)
     }
   }
 
@@ -653,8 +802,8 @@ export function parseAcceptanceOutcomeDirectives(text: string): TriadAcceptanceO
     }
     if (inFence || !trimmed) continue
 
-    const match = trimmed.match(
-      /^(?:[-*+]\s+)?\[(?:ac[:：])?(AC[-_]?\d+)\s*[:：]\s*(passed|failed|limited)\]\s*[:：-]?\s*(.*)$/i
+    const match = normalizeDirectiveLine(trimmed).match(
+      /^\[(?:ac[:：])?(AC[-_]?\d+)\s*[:：]\s*(passed|failed|limited)\]\s*[:：-]?\s*(.*)$/i
     )
     if (!match?.[1] || !match[2]) continue
     const code = match[1].toUpperCase().replace('_', '-')
@@ -664,6 +813,167 @@ export function parseAcceptanceOutcomeDirectives(text: string): TriadAcceptanceO
   }
 
   return Array.from(outcomes.values())
+}
+
+export interface LeadDecision {
+  rootCause: string
+  needsHumanDecision: boolean
+  options: Array<{
+    id: string
+    label: string
+    summary: string
+    affectedFiles: string[]
+    risk?: 'low' | 'medium' | 'high'
+    effort?: 'S' | 'M' | 'L'
+  }>
+  recommendedOptionId: string
+  rationale: string
+}
+
+export const LEAD_DECISION_TEMPLATE = [
+  '请在回复末尾输出且只输出一个 lead-decision 代码块（JSON，1–3 个方案，必须给出推荐）：',
+  '```lead-decision',
+  '{',
+  '  "rootCause": "一句话根因",',
+  '  "needsHumanDecision": true,',
+  '  "options": [',
+  '    { "id": "A", "label": "≤16 字方案名", "summary": "≤120 字：改什么、为什么", "affectedFiles": ["相对路径"], "risk": "low", "effort": "S" }',
+  '  ],',
+  '  "recommendedOptionId": "A",',
+  '  "rationale": "≤80 字推荐理由"',
+  '}',
+  '```'
+].join('\n')
+
+/**
+ * D7: parses the LAST ```lead-decision fenced JSON block. Returns null when missing or invalid
+ * (callers fall back to the legacy single-proposal flow). Never throws.
+ */
+export function parseLeadDecisionBlock(text: string): LeadDecision | null {
+  const re = /```lead-decision[^\n]*\n([\s\S]*?)```/g
+  let lastBody: string | null = null
+  let m: RegExpExecArray | null
+  while ((m = re.exec(text)) !== null) lastBody = m[1] ?? null
+  if (!lastBody) return null
+  let raw: unknown
+  try {
+    raw = JSON.parse(lastBody.replace(/,\s*([}\]])/g, '$1'))
+  } catch {
+    return null
+  }
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+  if (!Array.isArray(obj.options) || obj.options.length < 1 || obj.options.length > 3) return null
+  const ids = new Set<string>()
+  const options: LeadDecision['options'] = []
+  for (const item of obj.options) {
+    if (!item || typeof item !== 'object') return null
+    const o = item as Record<string, unknown>
+    const id = typeof o.id === 'string' ? o.id.trim() : ''
+    const label = typeof o.label === 'string' ? o.label.trim() : ''
+    if (!id || !label || ids.has(id)) return null
+    ids.add(id)
+    const files = Array.isArray(o.affectedFiles)
+      ? Array.from(
+          new Set(
+            o.affectedFiles
+              .filter((f): f is string => typeof f === 'string')
+              .map((f) => f.trim().replace(/^\.\//, ''))
+              .filter((f) => f.length > 0 && !f.startsWith('/'))
+          )
+        ).slice(0, 10)
+      : []
+    const risk = o.risk === 'low' || o.risk === 'medium' || o.risk === 'high' ? o.risk : undefined
+    const effort = o.effort === 'S' || o.effort === 'M' || o.effort === 'L' ? o.effort : undefined
+    options.push({
+      id,
+      label: label.slice(0, 32),
+      summary: typeof o.summary === 'string' ? o.summary.trim().slice(0, 400) : '',
+      affectedFiles: files,
+      ...(risk ? { risk } : {}),
+      ...(effort ? { effort } : {})
+    })
+  }
+  const recommended = typeof obj.recommendedOptionId === 'string' ? obj.recommendedOptionId.trim() : ''
+  if (!ids.has(recommended)) return null
+  return {
+    rootCause: typeof obj.rootCause === 'string' ? obj.rootCause.trim().slice(0, 300) : '',
+    needsHumanDecision: obj.needsHumanDecision !== false,
+    options,
+    recommendedOptionId: recommended,
+    rationale: typeof obj.rationale === 'string' ? obj.rationale.trim().slice(0, 300) : ''
+  }
+}
+
+function toSuggestedOptions(decision: LeadDecision): NonNullable<TriadBlockerEscalation['suggestedOptions']> {
+  return decision.options.map((o) => ({
+    id: o.id,
+    label: o.label,
+    description: o.summary,
+    affectedFiles: o.affectedFiles,
+    ...(o.risk ? { risk: o.risk } : {}),
+    ...(o.effort ? { effort: o.effort } : {})
+  }))
+}
+
+export type ReuseDecision = 'reuse' | 'clear' | 'new_thread'
+
+export function estimateContextTokens(usage: TurnUsage | null | undefined): number {
+  if (!usage) return 0
+  return (
+    usage.contextTokens ??
+    (usage.inputTokens ?? 0) + (usage.cachedInputTokens ?? 0) + (usage.cacheCreationInputTokens ?? 0)
+  )
+}
+
+/**
+ * D5: deterministic (0-token) decision whether a follow-up turn in the same work unit should reuse
+ * the conversation (prompt cache still warm and context small) or clear it first.
+ */
+export function decideContextReuse(args: {
+  relation: 'same_unit' | 'new_unit'
+  threadId: string | null
+  lastAssistantTurn: Pick<TurnRecord, 'usage' | 'createdAt' | 'completedAt'> | null
+  policy: TriadContextReusePolicy
+  now: number
+}): ReuseDecision {
+  if (!args.threadId || args.relation === 'new_unit') return 'new_thread'
+  const last = args.lastAssistantTurn
+  if (!last) return 'reuse'
+  const idleMs = args.now - (last.completedAt ?? last.createdAt)
+  const withinTtl = idleMs <= args.policy.cacheIdleTtlSec * 1000
+  const small = estimateContextTokens(last.usage) <= args.policy.maxReuseContextTokens
+  return withinTtl && small ? 'reuse' : 'clear'
+}
+
+export const TRIAD_PROMPT_DIVIDER = '--- 以下为本次任务 ---'
+
+export const DIRECTIVE_NUDGE_PROMPT = [
+  '[结论标签缺失 · 无需重复工作] 你上一轮回复末尾没有可识别的结论行。请只输出一行：',
+  '- 已完成：[done] <一句话摘要>',
+  '- 遇阻：@lead [blocked:tier_a|tier_b|tier_c] <详情>',
+  '- （仅测试端）发现缺陷：@<作者handle> [reject] <详情>'
+].join('\n')
+
+function bumpDirectiveMissStats(
+  stats: TeamRunRecord['directiveMissStats'],
+  step: Pick<TeamPlanStep, 'provider' | 'modelId'>,
+  field: 'misses' | 'recovered'
+): NonNullable<TeamRunRecord['directiveMissStats']> {
+  const list = [...(stats ?? [])]
+  const idx = list.findIndex((e) => e.provider === step.provider && e.modelId === step.modelId)
+  if (idx >= 0) {
+    const entry = list[idx]!
+    list[idx] = { ...entry, [field]: entry[field] + 1 }
+  } else {
+    list.push({
+      provider: step.provider,
+      modelId: step.modelId,
+      misses: field === 'misses' ? 1 : 0,
+      recovered: field === 'recovered' ? 1 : 0
+    })
+  }
+  return list
 }
 
 function normalizeBlockerHash(text: string): string {
@@ -1133,8 +1443,17 @@ export function compileTriadBundleToSteps(args: {
     modelId: string | null
     effort: EffortLevel | null
   }
+  /** D15: project-level extra allow prefixes for commands extracted from 「完成标志」. */
+  verifyCommandAllowPrefixes?: readonly string[]
 }): TeamPlanStep[] {
-  const { parsed, existingWorkItems = [], roster, policy, fallbackDefault } = args
+  const {
+    parsed,
+    existingWorkItems = [],
+    roster,
+    policy,
+    fallbackDefault,
+    verifyCommandAllowPrefixes = []
+  } = args
   const steps: TeamPlanStep[] = []
   const preflightId = 'step-preflight'
 
@@ -1227,6 +1546,7 @@ export function compileTriadBundleToSteps(args: {
     outOfScope?: string
     smokeAcs: string[]
     matchedWorkItem: WorkItemRecord | null
+    owner: 'lead' | 'implementer'
   }> = []
 
   pendingTasks.forEach((task, idx) => {
@@ -1257,6 +1577,8 @@ export function compileTriadBundleToSteps(args: {
         : parseMetaStringArray(wiMeta, 'smokeAcs')
     const outOfScope =
       task.outOfScope ?? (typeof wiMeta.outOfScope === 'string' ? wiMeta.outOfScope : undefined)
+    const owner: 'lead' | 'implementer' =
+      task.owner === 'lead' || wiMeta.owner === 'lead' ? 'lead' : 'implementer'
 
     const rawStepId = codeKey
       ? `step-${codeKey.toLowerCase().replace(/[^a-z0-9_-]/g, '')}`
@@ -1273,26 +1595,32 @@ export function compileTriadBundleToSteps(args: {
       createFiles,
       outOfScope,
       smokeAcs,
-      matchedWorkItem
+      matchedWorkItem,
+      owner
     })
   })
 
   const usedHandles = new Set<string>(['lead', 'verifier'])
   const rawImplSteps: TeamPlanStep[] = draftImplEntries.map((entry, idx) => {
     const { task, stepId, dependsOnCodes, modifyFiles, createFiles, outOfScope, smokeAcs } = entry
+    const isLeadTask = entry.owner === 'lead'
     const targetFiles = Array.from(new Set([...modifyFiles, ...createFiles]))
-    const capabilityTag = inferCapabilityTag({
-      roleName: `${task.moduleTag} ${task.title}`,
-      teamSlot: 'implementer',
-      targetFiles
-    })
-    const role = selectRoleFromEffectiveRoster({
-      roster,
-      capabilityTag,
-      teamSlot: 'implementer',
-      targetFiles,
-      fallbackDefault
-    })
+    const capabilityTag = isLeadTask
+      ? 'planning'
+      : inferCapabilityTag({
+          roleName: `${task.moduleTag} ${task.title}`,
+          teamSlot: 'implementer',
+          targetFiles
+        })
+    const role = isLeadTask
+      ? leadRole
+      : selectRoleFromEffectiveRoster({
+          roster,
+          capabilityTag,
+          teamSlot: 'implementer',
+          targetFiles,
+          fallbackDefault
+        })
     const resolvedDeps: string[] = policy.runPreflight ? [preflightId] : []
     for (const depCode of dependsOnCodes) {
       const depStepId = codeToStepId.get(normalizeTaskCodeKey(depCode))
@@ -1300,12 +1628,19 @@ export function compileTriadBundleToSteps(args: {
         resolvedDeps.push(depStepId)
       }
     }
-    const handle = slugifyWorkerHandle(
-      task.code || role.roleKey,
-      idx,
-      usedHandles,
-      capabilityTag,
-      'implementer'
+    const handle = isLeadTask
+      ? slugifyWorkerHandle(
+          `lead-${(task.code || `task${idx + 1}`).toLowerCase()}`,
+          idx,
+          usedHandles,
+          capabilityTag,
+          'coordinator'
+        )
+      : slugifyWorkerHandle(task.code || role.roleKey, idx, usedHandles, capabilityTag, 'implementer')
+
+    const verifyCommands = extractVerifyCommandsFromAcceptance(
+      [task.acceptanceMd, entry.matchedWorkItem?.acceptanceMd ?? ''].join('\n'),
+      verifyCommandAllowPrefixes
     )
 
     const descParts = [
@@ -1321,10 +1656,11 @@ export function compileTriadBundleToSteps(args: {
       title: task.code ? `${task.code} ${task.title}` : task.title,
       description: descParts.join('\n\n'),
       roleKey: role.roleKey,
-      roleName: role.name || '研发实施',
+      roleName: isLeadTask ? role.name || '主控规划' : role.name || '研发实施',
       workerHandle: handle,
       capabilityTag,
-      teamSlot: 'implementer',
+      teamSlot: isLeadTask ? 'coordinator' : 'implementer',
+      owner: isLeadTask ? 'lead' : 'implementer',
       provider: role.provider,
       modelId: role.modelId,
       effort: role.effort,
@@ -1341,6 +1677,7 @@ export function compileTriadBundleToSteps(args: {
       workItemStepId: null,
       stepKind: 'implement',
       executionMode: 'default',
+      ...(verifyCommands.length > 0 ? { verifyCommands } : {}),
       ...(outOfScope ? { outOfScope } : {}),
       ...(smokeAcs.length > 0 ? { smokeAcs } : {}),
       autoHealCount: 0,
@@ -1379,12 +1716,16 @@ export function compileTriadBundleToSteps(args: {
           .join('\n')}`
       : ''
 
+  const acceptPath = parsed.bundle?.acceptPath ?? null
+  const verifyRunsCommands = policy.verifyAccess === 'run_commands' && Boolean(acceptPath)
   steps.push({
     id: 'step-verify',
     order: steps.length + 1,
-    title: '独立只读验收与 AC 核验',
+    title: verifyRunsCommands ? '独立验收执行与 AC 核验' : '独立只读验收与 AC 核验',
     description: [
-      '严禁修改业务代码（Plan 只读模式），请逐条对照以下验收清单与实际 Diff 核验：',
+      verifyRunsCommands
+        ? `可启动服务、调接口、运行测试，逐条执行验收用例；严禁修改业务代码，唯一允许写入的文件是 ${acceptPath}。`
+        : '严禁修改业务代码（Plan 只读模式），请逐条对照以下验收清单与实际 Diff 核验：',
       acSummary,
       selfCheckSummary
     ]
@@ -1399,9 +1740,9 @@ export function compileTriadBundleToSteps(args: {
     modelId: verifierRole.modelId,
     effort: verifierRole.effort,
     dependsOn: verifyDeps,
-    targetFiles: [],
+    targetFiles: verifyRunsCommands && acceptPath ? [acceptPath] : [],
     stepKind: 'verify',
-    executionMode: 'plan',
+    executionMode: verifyRunsCommands ? 'default' : 'plan',
     acceptanceCriteria:
       parsed.acceptanceCases && parsed.acceptanceCases.length > 0
         ? `输出每条 AC 结论：[ac:AC-xx:passed|failed|limited] <证据>`
@@ -1465,8 +1806,11 @@ export class TeamOrchestratorService {
   private readonly onTeamEvent: (event: TeamStreamEvent) => void
   private readonly onWorkEvent: (event: WorkSyncEvent) => void
   private readonly onPmEvent?: (event: PmSyncEvent) => void
+  private readonly onAttention?: (notice: TeamAttentionNotice) => void
+  private readonly now: () => number
 
   private readonly activeThreads = new Map<string, ActiveThreadTrack>()
+  private readonly notifiedAttentionKeys = new Map<string, Set<string>>()
   private readonly unsubscribeEngine: () => void
 
   constructor(options: TeamOrchestratorOptions) {
@@ -1478,6 +1822,8 @@ export class TeamOrchestratorService {
     this.onTeamEvent = options.onTeamEvent
     this.onWorkEvent = options.onWorkEvent
     this.onPmEvent = options.onPmEvent
+    this.onAttention = options.onAttention
+    this.now = options.now ?? (() => Date.now())
 
     this.store.recoverStaleRuns()
     this.unsubscribeEngine = this.engine.onEvent((event) => {
@@ -2028,7 +2374,8 @@ export class TeamOrchestratorService {
       existingWorkItems,
       roster,
       policy,
-      fallbackDefault
+      fallbackDefault,
+      verifyCommandAllowPrefixes: projectSettings.verifyCommandAllowPrefixes
     })
 
     const now = Date.now()
@@ -2060,11 +2407,28 @@ export class TeamOrchestratorService {
       }
     ]
 
+    if (policy.verifyAccess === 'run_commands' && !parsed.bundle?.acceptPath) {
+      boardMessages.push({
+        id: `tmsg_${randomUUID().slice(0, 8)}`,
+        runId,
+        seq: boardMessages.length + 1,
+        stepId: 'step-verify',
+        fromRole: '协同编排器',
+        toRole: '用户',
+        provider: null,
+        modelId: null,
+        kind: 'gate',
+        content: '未找到 -accept.md 验收清单，测试端已回退为只读核验模式。',
+        artifactFiles: [],
+        createdAt: now
+      })
+    }
+
     if (parsed.blockers && parsed.blockers.length > 0) {
       boardMessages.push({
         id: `tmsg_${randomUUID().slice(0, 8)}`,
         runId,
-        seq: 2,
+        seq: boardMessages.length + 1,
         stepId: null,
         fromRole: '三件套解析器',
         toRole: coordinator.name || '主控规划',
@@ -2271,7 +2635,7 @@ export class TeamOrchestratorService {
             .filter(Boolean)
             .join('\n\n')
         : undefined
-      await this.launchWorkerStep(updatedRun.id, step.id, resumePrompt)
+      await this.launchWorkerStep(updatedRun.id, step.id, resumePrompt, { preserveContext: true })
     }
 
     return this.store.getRun(updatedRun.id)
@@ -2343,7 +2707,7 @@ export class TeamOrchestratorService {
         this.buildBoardDigestSection(nextRun),
         `请结合已有上下文执行该补充指示；如有需要可用 @<handle> [ask] 或 @<handle> [handoff] 联动其他成员，完成后回复 [done] 摘要。`
       ].join('\n\n')
-      await this.launchWorkerStep(nextRun.id, targetStep.id, steerPrompt)
+      await this.launchWorkerStep(nextRun.id, targetStep.id, steerPrompt, { preserveContext: true })
       return this.store.getRun(nextRun.id)
     }
 
@@ -2409,13 +2773,13 @@ export class TeamOrchestratorService {
     const run = this.store.getRun(runId)
     if (!run) return null
 
-    const threadIdsToStop: string[] = []
-    if (run.coordinatorThreadId && this.activeThreads.has(run.coordinatorThreadId)) {
-      threadIdsToStop.push(run.coordinatorThreadId)
+    const threadIdsToStop = new Set<string>()
+    for (const [threadId, track] of this.activeThreads.entries()) {
+      if (track.runId === run.id) threadIdsToStop.add(threadId)
     }
     for (const step of run.steps) {
       if (step.threadId && this.activeThreads.has(step.threadId)) {
-        threadIdsToStop.push(step.threadId)
+        threadIdsToStop.add(step.threadId)
       }
     }
 
@@ -2432,6 +2796,8 @@ export class TeamOrchestratorService {
       ...run,
       status: 'cancelled',
       pendingApproval: null,
+      approvalQueue: [],
+      blockerQueue: [],
       steps: run.steps.map((s) =>
         s.status === 'running' ||
         s.status === 'queued' ||
@@ -2460,6 +2826,7 @@ export class TeamOrchestratorService {
     if (!existing) return
     await this.cancelTeamRun(runId)
     this.store.deleteRun(runId)
+    this.notifiedAttentionKeys.delete(runId)
     this.onTeamEvent({
       type: 'team.run_deleted',
       projectId: existing.projectId,
@@ -2474,6 +2841,9 @@ export class TeamOrchestratorService {
     }
 
     const approval = run.pendingApproval
+    if (approval.kind === 'verify_gate') {
+      return this.resolveVerifyGate(run, approval, input)
+    }
     if (approval.kind === 'tier_b_patch' && approval.blockerId) {
       const action: ResolveTriadBlockerInput['action'] =
         input.optionId === 'skip_step'
@@ -2481,10 +2851,15 @@ export class TeamOrchestratorService {
           : input.optionId === 'manual_takeover' || input.optionId === 'deny'
             ? 'manual_takeover'
             : 'approve_patch'
+      const selectedOptionId = input.optionId.startsWith('approve_patch:')
+        ? input.optionId.slice('approve_patch:'.length)
+        : undefined
       const resolved = await this.resolveTriadBlocker({
         runId: input.runId,
         blockerId: approval.blockerId,
-        action
+        action,
+        ...(selectedOptionId ? { selectedOptionId } : {}),
+        ...(input.note?.trim() ? { note: input.note.trim() } : {})
       })
       return Boolean(resolved)
     }
@@ -2497,15 +2872,19 @@ export class TeamOrchestratorService {
 
     const chosenLabel =
       approval.options.find((o) => o.id === input.optionId)?.label ?? input.optionId
-    const updated = this.store.saveRun({
+    const promoted = this.promoteNextApproval({
       ...run,
-      status: 'running',
       pendingApproval: null,
       steps: run.steps.map((s) =>
         s.id === approval.stepId && s.status === 'awaiting_approval'
-          ? { ...s, status: 'running' }
+          ? { ...s, status: 'running' as const }
           : s
-      ),
+      )
+    })
+    const updated = this.store.saveRun({
+      ...promoted,
+      status: computeRunStatusFromSteps(promoted.steps, promoted.pendingApproval),
+      steps: promoted.steps,
       boardMessages: [
         ...run.boardMessages,
         this.makeBoardMessage(run, {
@@ -2524,11 +2903,403 @@ export class TeamOrchestratorService {
     return ok
   }
 
+  // ---------------------------------------------------------------------------
+  // Approval queue (D12) & verify gate (D4)
+  // ---------------------------------------------------------------------------
+
+  /** Sets `approval` as the focus approval, or appends it to `approvalQueue` when one is pending. */
+  private setOrQueueApproval(run: TeamRunRecord, approval: TeamPendingApproval): TeamRunRecord {
+    if (!run.pendingApproval) {
+      return { ...run, pendingApproval: approval }
+    }
+    if (run.pendingApproval.requestId === approval.requestId) {
+      return { ...run, pendingApproval: approval }
+    }
+    const queue = (run.approvalQueue ?? []).filter((a) => a.requestId !== approval.requestId)
+    return { ...run, approvalQueue: [...queue, approval] }
+  }
+
+  /** When no focus approval is set, promotes the next queued approval whose step still awaits it. */
+  private promoteNextApproval(run: TeamRunRecord): TeamRunRecord {
+    if (run.pendingApproval) return run
+    const queue = [...(run.approvalQueue ?? [])]
+    while (queue.length > 0) {
+      const next = queue.shift()!
+      const step = run.steps.find((s) => s.id === next.stepId)
+      if (step && step.status === 'awaiting_approval') {
+        return { ...run, pendingApproval: next, approvalQueue: queue }
+      }
+    }
+    return { ...run, approvalQueue: [] }
+  }
+
+  private async raiseVerifyGate(run: TeamRunRecord, step: TeamPlanStep): Promise<TeamRunRecord> {
+    const project = this.engine.getProject(run.projectId)
+    const changedFiles =
+      project && run.baseCommit !== undefined
+        ? await this.gitService
+            .getWorkingDiffStats(project.rootPath, run.baseCommit)
+            .catch(() => run.changedFiles)
+        : run.changedFiles
+    const implSteps = run.steps.filter(
+      (s) => s.enabled && s.stepKind === 'implement' && s.id !== step.id
+    )
+    const gateResults = implSteps
+      .filter((s) => (s.gateResults?.length ?? 0) > 0)
+      .map((s) => ({ stepId: s.id, stepTitle: s.title, results: s.gateResults ?? [] }))
+    const scopeViolations = implSteps
+      .filter((s) => (s.scopeViolationFiles?.length ?? 0) > 0)
+      .map((s) => ({ stepId: s.id, stepTitle: s.title, files: s.scopeViolationFiles ?? [] }))
+    const uncheckedTasks = implSteps
+      .filter((s) => s.status !== 'completed')
+      .map((s) => ({ stepId: s.id, title: s.title, status: s.status }))
+    const ecoSkippable =
+      run.costProfile === 'eco' &&
+      run.enableDeterministicGate !== false &&
+      implSteps.length > 0 &&
+      implSteps.every(
+        (s) =>
+          s.status === 'completed' &&
+          (s.gateResults?.length ?? 0) > 0 &&
+          s.gateResults!.every((g) => g.passed)
+      )
+    const totalTokens = run.totalUsage?.totalTokens ?? 0
+    const round = step.roundCount ?? 1
+
+    const detailLines = [
+      `本轮改动 ${changedFiles.length} 个文件：${changedFiles
+        .slice(0, 12)
+        .map((f) => `${f.path} (+${f.additions}/-${f.deletions})`)
+        .join('，')}${changedFiles.length > 12 ? ` 等 +${changedFiles.length - 12}` : ''}`,
+      gateResults.length > 0
+        ? `本地门禁：${gateResults
+            .map((g) => `${g.stepTitle} ${g.results.every((r) => r.passed) ? '通过' : '未通过'}`)
+            .join('；')}`
+        : '本地门禁：未配置',
+      scopeViolations.length > 0
+        ? `越界文件：${scopeViolations.map((v) => `${v.stepTitle} → ${v.files.join(', ')}`).join('；')}`
+        : '',
+      uncheckedTasks.length > 0
+        ? `未完成的实施项：${uncheckedTasks.map((t) => t.title).join('，')}`
+        : '',
+      `累计 Token：${totalTokens.toLocaleString()}`
+    ].filter(Boolean)
+
+    const options: TeamPendingApproval['options'] = [
+      { id: 'start_verify', label: '开始测试端验收', kind: 'allow_once', recommended: true },
+      { id: 'manual_fix', label: '先补充修改', kind: 'manual' },
+      { id: 'finish_unverified', label: '完结（未验收）', kind: 'deny' }
+    ]
+    if (ecoSkippable) {
+      options.push({ id: 'skip_eco', label: '按省流规则跳过 AI 验收', kind: 'deny' })
+    }
+
+    const approval: TeamPendingApproval = {
+      requestId: `req_verify_gate_${step.id}_${round}`,
+      threadId: '',
+      turnId: '',
+      stepId: step.id,
+      roleName: step.roleName,
+      provider: step.provider,
+      modelId: step.modelId,
+      title: '实施已完成，确认后开始测试端验收',
+      detail: detailLines.join('\n'),
+      kind: 'verify_gate',
+      options,
+      verifyGate: {
+        changedFiles,
+        gateResults,
+        scopeViolations,
+        uncheckedTasks,
+        totalTokens,
+        ecoSkippable
+      },
+      createdAt: this.now()
+    }
+
+    const withSteps: TeamRunRecord = {
+      ...run,
+      steps: run.steps.map((s) =>
+        s.id === step.id
+          ? { ...s, status: 'awaiting_approval' as const, verifyGate: 'pending' as const }
+          : s
+      )
+    }
+    const queued = this.setOrQueueApproval(withSteps, approval)
+    const saved = this.store.saveRun({
+      ...queued,
+      status: computeRunStatusFromSteps(queued.steps, queued.pendingApproval),
+      boardMessages: [
+        ...queued.boardMessages,
+        this.makeBoardMessage(queued, {
+          stepId: step.id,
+          fromRole: '协同编排器',
+          toRole: '用户',
+          kind: 'approval',
+          content: `[开测确认] 全部实施步骤已完成，等待你确认后唤醒测试端。\n${detailLines.join('\n')}`,
+          artifactFiles: changedFiles.slice(0, 8).map((f) => f.path)
+        })
+      ]
+    })
+    this.syncLinkedWorkItem(saved)
+    this.emitRun(saved)
+    return saved
+  }
+
+  private async resolveVerifyGate(
+    run: TeamRunRecord,
+    approval: TeamPendingApproval,
+    input: ResolveTeamApprovalInput
+  ): Promise<boolean> {
+    const step = run.steps.find((s) => s.id === approval.stepId)
+    if (!step) return false
+    const note = input.note?.trim()
+    const chosenLabel = approval.options.find((o) => o.id === input.optionId)?.label ?? input.optionId
+    const userMsg = this.makeBoardMessage(run, {
+      stepId: step.id,
+      fromRole: '用户',
+      toRole: '协同编排器',
+      kind: 'approval',
+      content: `开测确认 → ${chosenLabel}${note ? `：${note}` : ''}`
+    })
+
+    let nextStep: TeamPlanStep
+    let verifyOutcome: TeamRunRecord['verifyOutcome'] = run.verifyOutcome ?? null
+    switch (input.optionId) {
+      case 'start_verify':
+        nextStep = { ...step, status: 'pending', verifyGate: 'approved', forceAiVerify: true }
+        break
+      case 'manual_fix':
+        nextStep = {
+          ...step,
+          status: 'awaiting_manual',
+          verifyGate: 'deferred',
+          manualInstruction: '人工修改完成后点击「我已改完，继续」，系统会用最新改动重新生成开测确认卡片。'
+        }
+        break
+      case 'finish_unverified':
+      case 'skip_eco':
+        nextStep = { ...step, status: 'skipped', verifyGate: null, completedAt: this.now() }
+        verifyOutcome = input.optionId === 'skip_eco' ? 'skipped_eco' : 'unverified'
+        break
+      default:
+        return false
+    }
+
+    const promoted = this.promoteNextApproval({
+      ...run,
+      pendingApproval: null,
+      verifyOutcome,
+      steps: run.steps.map((s) => (s.id === step.id ? nextStep : s))
+    })
+    const saved = this.store.saveRun({
+      ...promoted,
+      status: computeRunStatusFromSteps(promoted.steps, promoted.pendingApproval),
+      boardMessages: [...promoted.boardMessages, userMsg]
+    })
+    this.syncLinkedWorkItem(saved)
+    this.emitRun(saved)
+    await this.scheduleReadySteps(saved.id)
+    return true
+  }
+
+  /**
+   * Runs up to 3 safe local verify commands for a step (0-token gate). Stops at the first failure.
+   * Honors project-level allow prefixes and timeout (D15).
+   */
+  private async runStepVerifyCommands(
+    run: TeamRunRecord,
+    step: TeamPlanStep,
+    projectRoot: string
+  ): Promise<TeamGateCheckResult[]> {
+    const settings = this.store.getProjectSettings(run.projectId)
+    const safeCommands = (step.verifyCommands ?? [])
+      .filter((c) => isSafeVerifyCommand(c, settings.verifyCommandAllowPrefixes))
+      .slice(0, 3)
+    const executed: TeamGateCheckResult[] = []
+    for (const cmd of safeCommands) {
+      const res = await this.commandRunner(projectRoot, cmd, settings.verifyCommandTimeoutSec * 1000)
+      executed.push({
+        command: cmd,
+        passed: res.exitCode === 0,
+        exitCode: res.exitCode,
+        durationMs: res.durationMs,
+        outputExcerpt: res.output.slice(-1200),
+        ranAt: this.now()
+      })
+      if (res.exitCode !== 0) break
+    }
+    return executed
+  }
+
+  /**
+   * D13: completion path for a step the human handled manually (「我已改完」 / handback mark_done).
+   * Implement steps must pass the local gate and the scope guard bookkeeping before completing.
+   */
+  private async finalizeManualCompletion(
+    run: TeamRunRecord,
+    step: TeamPlanStep,
+    note: string
+  ): Promise<TeamRunRecord | null> {
+    const project = this.engine.getProject(run.projectId)
+    const now = this.now()
+    let gateResults = step.gateResults ?? []
+    const messages: TeamBoardMessage[] = []
+
+    if (step.stepKind === 'implement' && project && run.enableDeterministicGate !== false) {
+      const executed = await this.runStepVerifyCommands(run, step, project.rootPath)
+      if (executed.length > 0) {
+        gateResults = executed
+        const failed = executed.find((g) => !g.passed)
+        if (failed) {
+          const failedRun = this.store.saveRun({
+            ...run,
+            steps: run.steps.map((s) => (s.id === step.id ? { ...s, gateResults } : s)),
+            boardMessages: [
+              ...run.boardMessages,
+              this.makeBoardMessage(run, {
+                stepId: step.id,
+                fromRole: '零 Token 门禁',
+                toRole: '用户',
+                kind: 'gate',
+                content: `[手动完成前本地校验未通过] \`${failed.command}\` 退出码 ${failed.exitCode}，步骤保持待人工处理：\n${failed.outputExcerpt.slice(-600)}`
+              })
+            ]
+          })
+          this.emitRun(failedRun)
+          return failedRun
+        }
+        messages.push(
+          this.makeBoardMessage(run, {
+            stepId: step.id,
+            fromRole: '零 Token 门禁',
+            toRole: '用户',
+            kind: 'gate',
+            content: `[本地校验全部通过 · 0 Token] ${executed.map((g) => `\`${g.command}\``).join(' · ')}`
+          })
+        )
+      }
+    }
+
+    const snapshotFiles =
+      project && run.baseCommit
+        ? await this.gitService.getWorkingDiffStats(project.rootPath, run.baseCommit).catch(() => [])
+        : []
+    const policy = normalizeTriadAutopilotPolicy(run.autopilotPolicy)
+    const scopeViolationFiles =
+      policy.enforceFileScopeGuard && step.stepKind === 'implement'
+        ? this.computeStepScopeViolations(run, step, snapshotFiles)
+        : []
+    if (scopeViolationFiles.length > 0) {
+      messages.push(
+        this.makeBoardMessage(run, {
+          stepId: step.id,
+          fromRole: '文件边界守卫',
+          toRole: '主控规划',
+          kind: 'gate',
+          content: `检测到步骤「${step.title}」改动了计划 targetFiles 以外的文件：${scopeViolationFiles.slice(0, 6).join(', ')}`,
+          artifactFiles: scopeViolationFiles.slice(0, 6)
+        })
+      )
+    }
+
+    if (step.workItemStepId) {
+      this.engine.updateWorkItemStep(step.workItemStepId, { isDone: true })
+    }
+    if (step.stepKind === 'implement' && step.workItemId) {
+      const updatedChildWi = this.engine.updateWorkItem(step.workItemId, { status: 'in_review' })
+      if (updatedChildWi) {
+        this.onWorkEvent({ type: 'workItem.updated', projectId: run.projectId, workItem: updatedChildWi })
+      }
+      if (run.planId && this.planSyncService) {
+        await this.planSyncService
+          .writeWorkItemStatusToFile({
+            projectId: run.projectId,
+            planId: run.planId,
+            workItemId: step.workItemId,
+            status: 'in_review'
+          })
+          .catch(() => {})
+      }
+    }
+
+    const updatedSteps = run.steps.map((s) =>
+      s.id === step.id
+        ? {
+            ...s,
+            status: 'completed' as const,
+            summary: note,
+            gateResults,
+            ...(scopeViolationFiles.length > 0 ? { scopeViolationFiles } : {}),
+            changedFiles: snapshotFiles.length > 0 ? snapshotFiles : s.changedFiles,
+            takeover: s.takeover ? { ...s.takeover, active: false, endedAt: now } : null,
+            completedAt: now,
+            durationMs: s.startedAt ? Math.max(0, now - s.startedAt) : 0
+          }
+        : s
+    )
+    const nextRun = this.store.saveRun({
+      ...run,
+      status: computeRunStatusFromSteps(updatedSteps, run.pendingApproval),
+      steps: updatedSteps,
+      changedFiles: snapshotFiles.length > 0 ? snapshotFiles : run.changedFiles,
+      boardMessages: [
+        ...run.boardMessages,
+        ...messages,
+        this.makeBoardMessage(run, {
+          stepId: step.id,
+          fromRole: '用户',
+          toRole: '全体协同角色',
+          kind: 'manual',
+          content: `[done] 人工处理完成「${step.title}」：${note}`
+        })
+      ]
+    })
+    this.syncLinkedWorkItem(nextRun)
+    this.emitRun(nextRun)
+    await this.scheduleReadySteps(nextRun.id)
+    return this.store.getRun(nextRun.id)
+  }
+
   async completeTeamManualStep(input: CompleteTeamManualStepInput): Promise<TeamRunRecord | null> {
     const run = this.store.getRun(input.runId)
     if (!run) return null
     const targetStep = run.steps.find((s) => s.id === input.stepId)
     if (!targetStep || targetStep.status !== 'awaiting_manual') return run
+
+    if (targetStep.stepKind === 'verify' && targetStep.verifyGate === 'deferred') {
+      // 「先补充修改」完成：重新生成开测闸门卡片（用最新 diff），而不是直接标记验收完成
+      const reopened = this.store.saveRun({
+        ...run,
+        status: 'running',
+        steps: run.steps.map((s) =>
+          s.id === targetStep.id
+            ? { ...s, status: 'pending' as const, verifyGate: null, manualInstruction: undefined }
+            : s
+        ),
+        boardMessages: [
+          ...run.boardMessages,
+          this.makeBoardMessage(run, {
+            stepId: targetStep.id,
+            fromRole: '用户',
+            toRole: '协同编排器',
+            kind: 'manual',
+            content: `补充修改已完成，重新生成开测确认卡片。${input.note?.trim() ? `说明：${input.note.trim()}` : ''}`
+          })
+        ]
+      })
+      this.emitRun(reopened)
+      await this.scheduleReadySteps(reopened.id)
+      return this.store.getRun(reopened.id)
+    }
+
+    if (!targetStep.manualAction && targetStep.stepKind !== 'verify') {
+      return this.finalizeManualCompletion(
+        run,
+        targetStep,
+        input.note?.trim() || '人工处理完成'
+      )
+    }
 
     const now = Date.now()
     if (targetStep.workItemStepId) {
@@ -2569,6 +3340,106 @@ export class TeamOrchestratorService {
     return this.store.getRun(nextRun.id)
   }
 
+  /**
+   * D9: in-app takeover. Stops the step's running turn and parks it for the human. While taken over,
+   * the step thread is no longer tracked, so manual chatting in it never triggers orchestration.
+   */
+  async takeoverTeamStep(input: TakeoverTeamStepInput): Promise<TeamRunRecord | null> {
+    const run = this.store.getRun(input.runId)
+    if (!run) return null
+    const step = run.steps.find((s) => s.id === input.stepId)
+    if (!step || step.status === 'completed' || step.status === 'skipped' || step.status === 'pending') {
+      return run
+    }
+    if (step.threadId && this.activeThreads.has(step.threadId)) {
+      this.activeThreads.delete(step.threadId)
+      await this.engine.stopTurn(step.threadId).catch(() => {})
+    }
+    const now = this.now()
+    const ownsApproval = run.pendingApproval?.stepId === step.id
+    const base: TeamRunRecord = {
+      ...run,
+      pendingApproval: ownsApproval ? null : run.pendingApproval,
+      approvalQueue: (run.approvalQueue ?? []).filter((a) => a.stepId !== step.id),
+      steps: run.steps.map((s) =>
+        s.id === step.id
+          ? {
+              ...s,
+              status: 'awaiting_manual' as const,
+              takeover: { active: true, startedAt: now },
+              manualInstruction:
+                '你已接管该步骤：可在「打开会话」中直接与模型对话或手动修改，完成后选择「交回·标记完成」或「交回·AI 继续」。'
+            }
+          : s
+      )
+    }
+    const promoted = this.promoteNextApproval(base)
+    const saved = this.store.saveRun({
+      ...promoted,
+      status: computeRunStatusFromSteps(promoted.steps, promoted.pendingApproval),
+      boardMessages: [
+        ...promoted.boardMessages,
+        this.makeBoardMessage(promoted, {
+          stepId: step.id,
+          fromRole: '用户',
+          toRole: this.formatStepActor(step),
+          kind: 'manual',
+          content: `已接管步骤「${step.title}」，编排器暂停该步骤的自动流转。`
+        })
+      ]
+    })
+    this.syncLinkedWorkItem(saved)
+    this.emitRun(saved)
+    await this.scheduleReadySteps(saved.id)
+    return this.store.getRun(saved.id)
+  }
+
+  async handbackTeamStep(input: HandbackTeamStepInput): Promise<TeamRunRecord | null> {
+    const run = this.store.getRun(input.runId)
+    if (!run) return null
+    const step = run.steps.find((s) => s.id === input.stepId)
+    if (!step || step.status !== 'awaiting_manual') return run
+    const note = input.note?.trim() || ''
+
+    if (input.mode === 'mark_done') {
+      return this.finalizeManualCompletion(run, step, `人工接管完成${note ? `：${note}` : ''}`)
+    }
+
+    const now = this.now()
+    const saved = this.store.saveRun({
+      ...run,
+      steps: run.steps.map((s) =>
+        s.id === step.id
+          ? {
+              ...s,
+              takeover: s.takeover ? { ...s.takeover, active: false, endedAt: now } : null,
+              manualInstruction: undefined
+            }
+          : s
+      ),
+      boardMessages: [
+        ...run.boardMessages,
+        this.makeBoardMessage(run, {
+          stepId: step.id,
+          fromRole: '用户',
+          toRole: this.formatStepActor(step),
+          kind: 'manual',
+          content: `人工接管结束，交回 AI 继续「${step.title}」${note ? `：${note}` : ''}`
+        })
+      ]
+    })
+    this.emitRun(saved)
+    const handbackPrompt = [
+      '[人工接管已结束 · 交回 AI 继续]',
+      '人工接管已结束。先用 git diff 了解人工改动，再继续完成本步骤，末尾输出结论标签（[done] 或 @lead [blocked:tier_x]）。',
+      note ? `用户说明：${note}` : ''
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+    await this.launchWorkerStep(saved.id, step.id, handbackPrompt, { preserveContext: true })
+    return this.store.getRun(saved.id)
+  }
+
   async resolveTriadBlocker(input: ResolveTriadBlockerInput): Promise<TeamRunRecord | null> {
     const run = this.store.getRun(input.runId)
     if (!run) return null
@@ -2577,31 +3448,40 @@ export class TeamOrchestratorService {
       return run
     }
 
-    const targetStep = run.steps.find((s) => s.id === blocker.stepId) ?? null
-    const now = Date.now()
+    const now = this.now()
+    const note = input.note?.trim() || ''
+    // Only clear the focus approval when it belongs to THIS blocker (D12: never drop another approval)
+    const clearOwnApproval = (r: TeamRunRecord): TeamRunRecord =>
+      this.promoteNextApproval(
+        r.pendingApproval?.blockerId === blocker.id
+          ? { ...r, pendingApproval: null }
+          : {
+              ...r,
+              approvalQueue: (r.approvalQueue ?? []).filter((a) => a.blockerId !== blocker.id)
+            }
+      )
 
     if (input.action === 'skip_step') {
-      const nextSteps = run.steps.map((s) =>
-        s.id === blocker.stepId
-          ? {
-              ...s,
-              status: 'skipped' as const,
-              summary: '用户选择跳过该阻塞步骤',
-              completedAt: now
-            }
-          : s
-      )
-      const nextPending =
-        run.pendingApproval?.blockerId === blocker.id ? null : run.pendingApproval
-      const nextRun = this.store.saveRun({
+      const cleared = clearOwnApproval({
         ...run,
         activeBlocker: null,
-        pendingApproval: nextPending,
-        status: computeRunStatusFromSteps(nextSteps, nextPending),
-        steps: nextSteps,
+        steps: run.steps.map((s) =>
+          s.id === blocker.stepId
+            ? {
+                ...s,
+                status: 'skipped' as const,
+                summary: '用户选择跳过该阻塞步骤',
+                completedAt: now
+              }
+            : s
+        )
+      })
+      const nextRun = this.store.saveRun({
+        ...cleared,
+        status: computeRunStatusFromSteps(cleared.steps, cleared.pendingApproval),
         boardMessages: [
-          ...run.boardMessages,
-          this.makeBoardMessage(run, {
+          ...cleared.boardMessages,
+          this.makeBoardMessage(cleared, {
             stepId: blocker.stepId,
             fromRole: '用户',
             toRole: '协同编排器',
@@ -2617,36 +3497,34 @@ export class TeamOrchestratorService {
     }
 
     if (input.action === 'manual_takeover') {
-      if (targetStep?.workItemId) {
-        this.engine.updateWorkItem(targetStep.workItemId, { status: 'in_review' })
-      }
-      const nextSteps = run.steps.map((s) =>
-        s.id === blocker.stepId
-          ? {
-              ...s,
-              status: 'completed' as const,
-              summary: input.decisionText?.trim() || '已转人工接管处理完成',
-              completedAt: now,
-              durationMs: s.startedAt ? Math.max(0, now - s.startedAt) : 0
-            }
-          : s
-      )
-      const nextPending =
-        run.pendingApproval?.blockerId === blocker.id ? null : run.pendingApproval
-      const nextRun = this.store.saveRun({
+      // D13: hand the step to the human — do NOT complete it or unlock downstream yet
+      const instruction = `请手动处理「${blocker.title}」，改完后点击「我已改完，继续」。`
+      const cleared = clearOwnApproval({
         ...run,
         activeBlocker: null,
-        pendingApproval: nextPending,
-        status: computeRunStatusFromSteps(nextSteps, nextPending),
-        steps: nextSteps,
+        steps: run.steps.map((s) =>
+          s.id === blocker.stepId
+            ? {
+                ...s,
+                status: 'awaiting_manual' as const,
+                takeover: { active: true, startedAt: now },
+                manualInstruction: instruction,
+                summary: `等待你手动处理：${blocker.title.slice(0, 100)}`
+              }
+            : s
+        )
+      })
+      const nextRun = this.store.saveRun({
+        ...cleared,
+        status: computeRunStatusFromSteps(cleared.steps, cleared.pendingApproval),
         boardMessages: [
-          ...run.boardMessages,
-          this.makeBoardMessage(run, {
+          ...cleared.boardMessages,
+          this.makeBoardMessage(cleared, {
             stepId: blocker.stepId,
             fromRole: '用户',
-            toRole: '全体协同角色',
+            toRole: '协同编排器',
             kind: 'manual',
-            content: `[done] 人工接管完成阻塞步骤「${blocker.stepTitle}」${input.decisionText ? `：${input.decisionText.trim()}` : ''}`
+            content: `改为我手动处理阻塞步骤「${blocker.stepTitle}」${input.decisionText?.trim() ? `：${input.decisionText.trim()}` : ''}。${instruction}`
           })
         ]
       })
@@ -2656,37 +3534,64 @@ export class TeamOrchestratorService {
       return this.store.getRun(nextRun.id)
     }
 
+    const selectedOption =
+      input.selectedOptionId && blocker.suggestedOptions
+        ? (blocker.suggestedOptions.find((o) => o.id === input.selectedOptionId) ?? null)
+        : null
+
     if (input.action === 'approve_patch') {
-      const nextSteps = run.steps.map((s) =>
-        s.id === blocker.stepId ? { ...s, status: 'queued' as const } : s
-      )
-      const updated = this.store.saveRun({
+      const approvedFiles =
+        selectedOption?.affectedFiles && selectedOption.affectedFiles.length > 0
+          ? selectedOption.affectedFiles
+          : (blocker.affectedFiles ?? [])
+      const cleared = clearOwnApproval({
         ...run,
-        status: 'running',
         activeBlocker: null,
-        pendingApproval: null,
-        steps: nextSteps,
+        steps: run.steps.map((s) =>
+          s.id === blocker.stepId
+            ? {
+                ...s,
+                status: 'queued' as const,
+                scopeAllowExtra: Array.from(new Set([...(s.scopeAllowExtra ?? []), ...approvedFiles]))
+              }
+            : s
+        )
+      })
+      const updated = this.store.saveRun({
+        ...cleared,
+        status: computeRunStatusFromSteps(cleared.steps, cleared.pendingApproval),
         boardMessages: [
-          ...run.boardMessages,
-          this.makeBoardMessage(run, {
+          ...cleared.boardMessages,
+          this.makeBoardMessage(cleared, {
             stepId: blocker.stepId,
             fromRole: '用户',
             toRole: '主控规划',
             kind: 'approval',
-            content: `已批准 Tier B 补丁方案，派发主控执行最小修改并恢复「${blocker.stepTitle}」。`
+            content: `已批准 Tier B 补丁方案${selectedOption ? `「${selectedOption.id} · ${selectedOption.label}」` : ''}${note ? `（附言：${note}）` : ''}，派发主控执行最小修改并恢复「${blocker.stepTitle}」。`
           })
         ]
       })
       this.emitRun(updated)
 
+      const allowedFiles =
+        selectedOption?.affectedFiles && selectedOption.affectedFiles.length > 0
+          ? selectedOption.affectedFiles
+          : (blocker.affectedFiles ?? [])
       const patchPrompt = [
         `[Tier B 补丁已获用户批准 · 执行最小落盘修改]`,
         `阻塞步骤：${blocker.stepTitle}`,
         `原阻断描述：${blocker.title}\n${blocker.detail}`,
-        blocker.proposalMd ? `你此前给出的只读方案：\n${blocker.proposalMd}` : '',
-        blocker.affectedFiles && blocker.affectedFiles.length > 0
-          ? `仅允许在以下批准范围内修改文件：${blocker.affectedFiles.join(', ')}（并按需同步更新三件套文档）。`
+        selectedOption
+          ? `用户选定的方案 ${selectedOption.id}「${selectedOption.label}」：\n${selectedOption.description ?? ''}`
+          : blocker.proposalMd
+            ? `你此前给出的只读方案：\n${blocker.proposalMd}`
+            : '',
+        note ? `用户附言：${note}` : '',
+        this.buildTriadPathsSection(updated),
+        allowedFiles.length > 0
+          ? `仅允许在以下批准范围内修改文件：${allowedFiles.join(', ')}（并按需同步更新三件套文档）。`
           : '请严格执行最小补丁修改，并按需同步更新三件套文档。',
+        this.buildLeadPostEditSection(updated),
         `完成后请输出 \`[done] <补丁摘要>\`，系统将自动重新唤醒阻塞步骤。`
       ]
         .filter(Boolean)
@@ -2702,23 +3607,34 @@ export class TeamOrchestratorService {
       return this.store.getRun(updated.id)
     }
 
-    const decision = input.decisionText?.trim() || input.selectedOptionId?.trim()
+    if (blocker.leadBriefing) {
+      throw new Error('主控正在整理推荐方案，请稍候再拍板')
+    }
+
+    const decisionParts = [
+      selectedOption
+        ? `选定方案 ${selectedOption.id}「${selectedOption.label}」：${selectedOption.description ?? ''}${selectedOption.affectedFiles && selectedOption.affectedFiles.length > 0 ? `\n影响文件：${selectedOption.affectedFiles.join(', ')}` : ''}`
+        : '',
+      input.decisionText?.trim() || (!selectedOption ? input.selectedOptionId?.trim() || '' : '')
+    ].filter(Boolean)
+    const decision = decisionParts.join('\n')
     if (!decision) {
       throw new Error('Tier C 决策需要填写明确拍板结论或选择决策选项')
     }
 
-    const nextSteps = run.steps.map((s) =>
-      s.id === blocker.stepId ? { ...s, status: 'queued' as const } : s
-    )
-    const updated = this.store.saveRun({
+    const cleared = clearOwnApproval({
       ...run,
-      status: 'running',
       activeBlocker: null,
-      pendingApproval: null,
-      steps: nextSteps,
+      steps: run.steps.map((s) =>
+        s.id === blocker.stepId ? { ...s, status: 'queued' as const } : s
+      )
+    })
+    const updated = this.store.saveRun({
+      ...cleared,
+      status: computeRunStatusFromSteps(cleared.steps, cleared.pendingApproval),
       boardMessages: [
-        ...run.boardMessages,
-        this.makeBoardMessage(run, {
+        ...cleared.boardMessages,
+        this.makeBoardMessage(cleared, {
           stepId: blocker.stepId,
           fromRole: '用户',
           toRole: '主控规划',
@@ -2734,9 +3650,10 @@ export class TeamOrchestratorService {
       `阻塞步骤：${blocker.stepTitle}`,
       `原矛盾/待决策项：${blocker.title}\n${blocker.detail}`,
       `用户拍板结论：\n${decision}`,
-      run.triadBundle?.specPath ? `需求契约路径：${run.triadBundle.specPath}` : '',
-      run.triadBundle?.implPath ? `实施计划路径：${run.triadBundle.implPath}` : '',
-      `请按用户拍板结论更新对应三件套文档（契约与实施计划，严禁顺手大改无关业务代码），完成后输出 \`[done] <修订摘要>\`，系统将恢复后续执行。`
+      this.buildTriadPathsSection(updated),
+      `请按用户拍板结论更新对应三件套文档（契约与实施计划，严禁顺手大改无关业务代码）。`,
+      this.buildLeadPostEditSection(updated),
+      `完成后输出 \`[done] <修订摘要>\`，系统将恢复后续执行。`
     ]
       .filter(Boolean)
       .join('\n\n')
@@ -2749,6 +3666,69 @@ export class TeamOrchestratorService {
       executionMode: 'default'
     })
     return this.store.getRun(updated.id)
+  }
+
+  /** D14: the triad verify step runs with command execution (only writes -accept.md). */
+  private verifierRunsCommands(run: TeamRunRecord, step: TeamPlanStep): boolean {
+    return (
+      Boolean(run.triadBundle) &&
+      step.stepKind === 'verify' &&
+      step.executionMode !== 'plan' &&
+      normalizeTriadAutopilotPolicy(run.autopilotPolicy).verifyAccess === 'run_commands'
+    )
+  }
+
+  /** Self-contained pointer block to the triad bundle (keeps lead prompts valid after context clears). */
+  private buildTriadPathsSection(run: TeamRunRecord): string {
+    const b = run.triadBundle
+    if (!b) return ''
+    return `[三件套] spec=${b.specPath ?? '-'} | impl=${b.implPath ?? '-'} | accept=${b.acceptPath ?? '-'}`
+  }
+
+  /** D16: project-level instruction appended to lead prompts that may write files. */
+  private buildLeadPostEditSection(run: TeamRunRecord): string {
+    const raw = this.store.getProjectSettings(run.projectId).leadPostEditInstruction
+    if (!raw) return ''
+    const b = run.triadBundle
+    const text = raw
+      .replaceAll('{specPath}', b?.specPath ?? '')
+      .replaceAll('{implPath}', b?.implPath ?? '')
+      .replaceAll('{acceptPath}', b?.acceptPath ?? '')
+    return `[项目附加要求] ${text}`
+  }
+
+  /** True when any lead phase turn for this run is in flight (D12: lead work is serialized). */
+  private isLeadBusy(runId: string): boolean {
+    for (const track of this.activeThreads.values()) {
+      if (track.runId === runId && track.phase.startsWith('lead_')) return true
+    }
+    return false
+  }
+
+  /**
+   * D12: when there is no focus blocker and the lead is idle, re-triages the oldest queued blocker.
+   * Returns true when a queued blocker was dispatched.
+   */
+  private async drainBlockerQueue(runId: string): Promise<boolean> {
+    let run = this.store.getRun(runId)
+    if (!run || run.activeBlocker || this.isLeadBusy(runId)) return false
+    const queue = [...(run.blockerQueue ?? [])]
+    while (queue.length > 0) {
+      const next = queue.shift()!
+      const step = run.steps.find((s) => s.id === next.stepId)
+      run = this.store.saveRun({ ...run, blockerQueue: queue })
+      if (!step || step.status !== 'queued') continue
+      const directive: ParsedBoardDirective = {
+        kind: 'blocked',
+        targetHandle: 'lead',
+        message: next.message,
+        refs: next.refs ?? [],
+        ...(next.tier ? { blockerTier: next.tier } : {})
+      }
+      await this.handleBlockedDirective(run, step, directive, next.assistantText, { fromQueue: true })
+      return true
+    }
+    return false
   }
 
   // ---------------------------------------------------------------------------
@@ -2819,13 +3799,19 @@ export class TeamOrchestratorService {
         createdAt: Date.now()
       }
 
+      const queuedRun = this.setOrQueueApproval(
+        {
+          ...run,
+          steps: run.steps.map((s) =>
+            s.id === step.id ? { ...s, status: 'awaiting_approval' as const } : s
+          )
+        },
+        pending
+      )
       const updated = this.store.saveRun({
-        ...run,
+        ...queuedRun,
+        // Preserve legacy semantics: a pending tool approval surfaces the run as awaiting_approval
         status: 'awaiting_approval',
-        pendingApproval: pending,
-        steps: run.steps.map((s) =>
-          s.id === step.id ? { ...s, status: 'awaiting_approval' } : s
-        ),
         boardMessages: [
           ...run.boardMessages,
           this.makeBoardMessage(run, {
@@ -2882,6 +3868,8 @@ export class TeamOrchestratorService {
         await this.finalizePlanningTurn(track.runId, fullText, event.usage ?? null)
       } else if (track.phase === 'lead_tier_a_heal' && track.stepId) {
         await this.finalizeLeadTierAHealTurn(track.runId, track.stepId, fullText, event.usage ?? null)
+      } else if (track.phase === 'lead_tier_c_brief' && track.blockerId) {
+        await this.finalizeLeadTierCBriefTurn(track.runId, track.blockerId, fullText, event.usage ?? null)
       } else if (track.phase === 'lead_tier_b_plan' && track.stepId) {
         await this.finalizeLeadTierBPlanTurn(
           track.runId,
@@ -2936,6 +3924,17 @@ export class TeamOrchestratorService {
           track.replyToStepId,
           track.replyToSeq ?? null,
           `[协作回复失败] ${event.message || '对方 CLI 暂未返回有效答复，请依据现有代码上下文独立判断。'}`
+        )
+        return
+      }
+
+      if (track.phase === 'lead_tier_c_brief' && track.blockerId) {
+        await this.finalizeLeadTierCBriefTurn(
+          track.runId,
+          track.blockerId,
+          '',
+          null,
+          event.message || '未知错误'
         )
         return
       }
@@ -3282,6 +4281,18 @@ export class TeamOrchestratorService {
   }
 
   private async scheduleReadySteps(runId: string): Promise<void> {
+    const initial = this.store.getRun(runId)
+    if (
+      !initial ||
+      initial.status === 'cancelled' ||
+      initial.status === 'failed' ||
+      initial.status === 'completed'
+    ) {
+      return
+    }
+    if ((initial.blockerQueue?.length ?? 0) > 0) {
+      await this.drainBlockerQueue(runId)
+    }
     const run = this.store.getRun(runId)
     if (!run || run.status === 'cancelled' || run.status === 'failed' || run.status === 'completed') {
       return
@@ -3367,6 +4378,17 @@ export class TeamOrchestratorService {
         continue
       }
 
+      // Triad verify gate (D4): pause BEFORE any Eco skip so the user confirms before testing starts
+      if (
+        step.stepKind === 'verify' &&
+        latestRun.triadBundle &&
+        normalizeTriadAutopilotPolicy(latestRun.autopilotPolicy).confirmBeforeVerify &&
+        step.verifyGate !== 'approved'
+      ) {
+        latestRun = await this.raiseVerifyGate(latestRun, step)
+        continue
+      }
+
       // Eco Mode 0-Token Savings: if all upstream implementers already passed local deterministic gates,
       // skip launching an extra AI verifier turn to save tokens!
       const isVerifierSlot = step.teamSlot === 'reviewer' || step.teamSlot === 'tester'
@@ -3374,6 +4396,7 @@ export class TeamOrchestratorService {
         isVerifierSlot || step.executionMode === 'plan' || step.stepKind === 'preflight'
       if (
         isVerifierSlot &&
+        !step.forceAiVerify &&
         latestRun.costProfile === 'eco' &&
         latestRun.enableDeterministicGate !== false
       ) {
@@ -3400,6 +4423,9 @@ export class TeamOrchestratorService {
           }
           latestRun = this.store.saveRun({
             ...latestRun,
+            ...(latestRun.triadBundle && step.stepKind === 'verify'
+              ? { verifyOutcome: 'skipped_eco' as const }
+              : {}),
             gateChecksSavedAiTurns: (latestRun.gateChecksSavedAiTurns ?? 0) + 1,
             steps: latestRun.steps.map((s) =>
               s.id === step.id
@@ -3453,7 +4479,8 @@ export class TeamOrchestratorService {
   private async launchWorkerStep(
     runId: string,
     stepId: string,
-    customFollowUpPrompt?: string
+    customFollowUpPrompt?: string,
+    launchOptions: { preserveContext?: boolean } = {}
   ): Promise<void> {
     const run = this.store.getRun(runId)
     if (!run) return
@@ -3461,9 +4488,12 @@ export class TeamOrchestratorService {
     const step = run.steps.find((s) => s.id === stepId)
     if (!project || !step) return
 
-    const reusingThread = Boolean(step.threadId)
+    // D5/D6: decide whether this follow-up round may reuse the step's conversation
+    const round0 = await this.prepareStepThreadForRound(run, step, launchOptions.preserveContext)
+    const reusingThread = Boolean(round0.threadId) && !round0.cleared
+    const contextCleared = round0.cleared
     const workerThreadId =
-      step.threadId ??
+      round0.threadId ??
       this.engine.createThread({
         projectId: project.id,
         title: `Team · ${this.formatStepActor(step)} · ${step.title}`,
@@ -3477,16 +4507,30 @@ export class TeamOrchestratorService {
     const now = Date.now()
     const round = step.roundCount ?? 1
     const actorLabel = this.formatStepActor(step)
+    // T8.1: per-step diff baseline captured on first dispatch, so upstream changes are never charged here
+    let diffBaseline = step.diffBaseline
+    if (diffBaseline == null && run.triadBundle && run.baseCommit) {
+      const snapshot = await this.gitService
+        .getWorkingDiffStats(project.rootPath, run.baseCommit)
+        .catch(() => null)
+      if (snapshot) {
+        diffBaseline = Object.fromEntries(
+          snapshot.map((f) => [f.path, { additions: f.additions, deletions: f.deletions }])
+        )
+      }
+    }
+    const latestBeforeLaunch = this.store.getRun(runId) ?? run
     const updatedRun = this.store.saveRun({
-      ...run,
-      status: run.pendingApproval ? 'awaiting_approval' : 'running',
-      steps: run.steps.map((s) =>
+      ...latestBeforeLaunch,
+      status: latestBeforeLaunch.pendingApproval ? 'awaiting_approval' : 'running',
+      steps: latestBeforeLaunch.steps.map((s) =>
         s.id === step.id
           ? {
               ...s,
               status: 'running',
               threadId: workerThreadId,
               startedAt: s.startedAt ?? now,
+              ...(diffBaseline != null ? { diffBaseline } : {}),
               error: null
             }
           : s
@@ -3515,13 +4559,27 @@ export class TeamOrchestratorService {
     const agentsGuide = await readProjectAgentsExcerpt(project.rootPath)
     const updatedStep = updatedRun.steps.find((s) => s.id === step.id) ?? step
     const slicedAgentsGuide = sliceAgentsGuideForStep(agentsGuide, updatedStep)
-    const briefPrompt =
-      customFollowUpPrompt ??
+    const verifierRunsCommands = this.verifierRunsCommands(updatedRun, updatedStep)
+    const briefPrompt = contextCleared
+      ? [
+          this.buildWorkerStepPrompt(updatedRun, updatedStep, project.name, slicedAgentsGuide),
+          `[本轮追加 · 第 ${round} 轮]`,
+          customFollowUpPrompt ??
+            (updatedStep.teamSlot === 'reviewer' || updatedStep.teamSlot === 'tester'
+              ? '这是复验轮次：上一轮打回的问题已由实施端修复，请完整核验并按协议输出结论。'
+              : '主控已处理上一轮的阻断或计划已更新，请按最新三件套完成本步骤。'),
+          await this.buildReworkDiffSection(updatedRun, updatedStep, project.rootPath)
+        ]
+          .filter(Boolean)
+          .join('\n\n')
+      : customFollowUpPrompt ??
       (reusingThread && (updatedStep.teamSlot === 'reviewer' || updatedStep.teamSlot === 'tester')
         ? [
             `[复核唤醒 · 第 ${round} 轮] 你（${actorLabel}）此前打回的问题已由上游修复完成。`,
             this.buildBoardDigestSection(updatedRun, updatedStep),
-            `请仅复查最新改动与门禁结果（避免重读无关文件）：若仍有缺陷，请输出 \`@<handle> [reject] <问题细节>\`；若验证全部通过，请输出 \`[done] <验证通过摘要>\`。`
+            verifierRunsCommands
+              ? `请按 accept 中失败或受限的用例重新执行并追加本轮记录（只允许写 ${updatedStep.targetFiles.join(', ')}）：若仍有缺陷，请输出 \`@<handle> [reject] <问题细节>\`；若验证全部通过，请输出 \`[done] <验证通过摘要>\`。`
+              : `请仅复查最新改动与门禁结果（避免重读无关文件）：若仍有缺陷，请输出 \`@<handle> [reject] <问题细节>\`；若验证全部通过，请输出 \`[done] <验证通过摘要>\`。`
           ].join('\n\n')
         : this.buildWorkerStepPrompt(updatedRun, updatedStep, project.name, slicedAgentsGuide))
 
@@ -3540,7 +4598,8 @@ export class TeamOrchestratorService {
         provider: step.provider,
         modelId: step.modelId,
         effort: step.effort,
-        ...(updatedStep.executionMode ? { executionMode: updatedStep.executionMode } : {})
+        ...(updatedStep.executionMode ? { executionMode: updatedStep.executionMode } : {}),
+        ...(verifierRunsCommands ? { permissionMode: 'auto' as PermissionMode } : {})
       })
       const track = this.activeThreads.get(workerThreadId)
       if (track) track.turnId = turn.assistantTurnId
@@ -3702,7 +4761,7 @@ export class TeamOrchestratorService {
       `请基于上述联调结论继续完成你的步骤 #${asker.order}「${asker.title}」，完成后输出 \`[done] <改动摘要>\`。`
     ].join('\n\n')
 
-    await this.launchWorkerStep(nextRun.id, asker.id, resumeAskerPrompt)
+    await this.launchWorkerStep(nextRun.id, asker.id, resumeAskerPrompt, { preserveContext: true })
   }
 
   private async finalizeStepTurn(
@@ -3739,16 +4798,24 @@ export class TeamOrchestratorService {
     const directives = parseWorkerBoardDirectives(assistantText, validHandles)
     const isVerifier = step.teamSlot === 'reviewer' || step.teamSlot === 'tester'
     const actorLabel = this.formatStepActor(step)
+    // The LAST done / blocked / reject line is the effective conclusion (S2 tolerance rule 2)
+    const conclusion = pickConclusionDirective(directives)
 
     // 0. Blocker Triage Router (@lead [blocked:tier_a|tier_b|tier_c] / [blocked]) with 5-layer guardrails
-    const blockedDirective = directives.find((d) => d.kind === 'blocked')
+    const blockedDirective = conclusion?.kind === 'blocked' ? conclusion : undefined
     if (blockedDirective) {
-      await this.handleBlockedDirective(run, step, blockedDirective, assistantText)
+      await this.handleBlockedDirective(
+        this.recordDirectiveRecovery(run, step),
+        step,
+        blockedDirective,
+        assistantText
+      )
       return
     }
 
     // 1. Verifier / Reviewer [reject] -> bounce back to author's persistent thread + auto re-verify!
-    const rejectDirective = isVerifier ? directives.find((d) => d.kind === 'reject') : undefined
+    const rejectDirective =
+      isVerifier && conclusion?.kind === 'reject' ? conclusion : undefined
     if (rejectDirective) {
       const targetStep =
         (rejectDirective.targetHandle && rejectDirective.targetHandle !== 'all'
@@ -3870,7 +4937,7 @@ export class TeamOrchestratorService {
     }
 
     // 2. Peer-to-peer [ask] -> wake target peer on its persistent thread and return answer to asker!
-    const doneDirective = directives.find((d) => d.kind === 'done')
+    const doneDirective = conclusion?.kind === 'done' ? conclusion : undefined
     const askDirective = !doneDirective ? directives.find((d) => d.kind === 'ask') : undefined
     if (askDirective && askDirective.targetHandle && askDirective.targetHandle !== 'all') {
       const targetStep = this.findStepByHandle(run, askDirective.targetHandle)
@@ -3921,6 +4988,176 @@ export class TeamOrchestratorService {
       }
     }
 
+    // 2b. Strict directive mode (triad runs only): never treat a tag-less reply as completion
+    const strictOutcome = await this.applyStrictDirectiveMode(run, step, assistantText, conclusion)
+    if (strictOutcome.handled) return
+    await this.finalizeStepTurnAfterDirectives(
+      strictOutcome.run,
+      stepId,
+      assistantText,
+      durationMs,
+      directives,
+      doneDirective
+    )
+  }
+
+  /** Increments `recovered` when a step that was nudged finally produced a conclusion tag. */
+  private recordDirectiveRecovery(run: TeamRunRecord, step: TeamPlanStep): TeamRunRecord {
+    if (!step.directiveNudgeCount) return run
+    return {
+      ...run,
+      directiveMissStats: bumpDirectiveMissStats(run.directiveMissStats, step, 'recovered'),
+      steps: run.steps.map((s) => (s.id === step.id ? { ...s, directiveNudgeCount: 0 } : s))
+    }
+  }
+
+  /**
+   * D3 strict directive mode. Returns `{ handled: true }` when this turn was consumed (nudge sent or
+   * step parked for manual decision); otherwise `{ handled: false, run }` to continue completion.
+   */
+  private async applyStrictDirectiveMode(
+    run: TeamRunRecord,
+    step: TeamPlanStep,
+    assistantText: string,
+    conclusion: ParsedBoardDirective | null
+  ): Promise<{ handled: true } | { handled: false; run: TeamRunRecord }> {
+    if (conclusion) return { handled: false, run: this.recordDirectiveRecovery(run, step) }
+    const policy = normalizeTriadAutopilotPolicy(run.autopilotPolicy)
+    if (!run.triadBundle || !policy.strictDirectives) {
+      if (run.triadBundle || run.dynamicRoster) {
+        // Non-strict: still record the miss for observability (D10)
+        return {
+          handled: false,
+          run: { ...run, directiveMissStats: bumpDirectiveMissStats(run.directiveMissStats, step, 'misses') }
+        }
+      }
+      return { handled: false, run }
+    }
+
+    const nudges = step.directiveNudgeCount ?? 0
+    const canNudge = nudges < policy.maxDirectiveNudges
+    const missRun: TeamRunRecord = {
+      ...run,
+      directiveMissStats: bumpDirectiveMissStats(run.directiveMissStats, step, 'misses')
+    }
+
+    // Verify step: AC lines without failures count as a pass; failures without [reject] get a targeted nudge
+    if (step.stepKind === 'verify') {
+      const outcomes = parseAcceptanceOutcomeDirectives(assistantText)
+      if (outcomes.length > 0 && !outcomes.some((o) => o.status === 'failed')) {
+        return { handled: false, run: missRun }
+      }
+      if (outcomes.some((o) => o.status === 'failed')) {
+        const authors = missRun.steps
+          .filter((s) => s.enabled && s.stepKind === 'implement' && s.workerHandle)
+          .map((s) => `@${s.workerHandle}`)
+        return this.nudgeOrPark(missRun, step, canNudge, [
+          `[结论标签缺失 · 无需重复工作] 你的验收结论中有 failed 的 AC，但没有给出打回指令。`,
+          `请只输出一行：@<作者handle> [reject] <缺陷详情>${authors.length > 0 ? `（可选：${authors.join(' ')}）` : ''}`,
+          `若你认为用例或契约本身有误，请输出：@lead [blocked:tier_c] <详情>`
+        ].join('\n'))
+      }
+    }
+
+    // Preflight is read-only: nudge once, then pass with a warning
+    if (step.stepKind === 'preflight' && !canNudge) {
+      const warned: TeamRunRecord = {
+        ...missRun,
+        boardMessages: [
+          ...missRun.boardMessages,
+          this.makeBoardMessage(missRun, {
+            stepId: step.id,
+            fromRole: '协同编排器',
+            toRole: '用户',
+            kind: 'gate',
+            content: `预检「${step.title}」补问后仍未给出结论标签，按只读预检通过处理（请留意预检输出）。`
+          })
+        ]
+      }
+      return { handled: false, run: warned }
+    }
+
+    return this.nudgeOrPark(missRun, step, canNudge, DIRECTIVE_NUDGE_PROMPT)
+  }
+
+  private async nudgeOrPark(
+    run: TeamRunRecord,
+    step: TeamPlanStep,
+    canNudge: boolean,
+    nudgePrompt: string
+  ): Promise<{ handled: true }> {
+    const actorLabel = this.formatStepActor(step)
+    if (canNudge) {
+      const nextCount = (step.directiveNudgeCount ?? 0) + 1
+      const saved = this.store.saveRun({
+        ...run,
+        steps: run.steps.map((s) =>
+          s.id === step.id ? { ...s, directiveNudgeCount: nextCount, status: 'running' as const } : s
+        ),
+        boardMessages: [
+          ...run.boardMessages,
+          this.makeBoardMessage(run, {
+            stepId: step.id,
+            fromRole: '协同编排器',
+            toRole: actorLabel,
+            provider: step.provider,
+            modelId: step.modelId,
+            kind: 'gate',
+            content: `未识别到结论标签，已在同一会话补问（第 ${nextCount} 次，不重复执行任务）。`
+          })
+        ]
+      })
+      this.emitRun(saved)
+      await this.launchWorkerStep(saved.id, step.id, nudgePrompt, { preserveContext: true })
+      return { handled: true }
+    }
+
+    const nextSteps = run.steps.map((s) =>
+      s.id === step.id
+        ? {
+            ...s,
+            status: 'awaiting_manual' as const,
+            manualInstruction: '模型未给出结论：请选择「我已改完，继续」、「再跑一轮」或「接管」。',
+            summary: '模型补问后仍未给出结论标签，等待你决定'
+          }
+        : s
+    )
+    const saved = this.store.saveRun({
+      ...run,
+      status: computeRunStatusFromSteps(nextSteps, run.pendingApproval),
+      steps: nextSteps,
+      boardMessages: [
+        ...run.boardMessages,
+        this.makeBoardMessage(run, {
+          stepId: step.id,
+          fromRole: '协同编排器',
+          toRole: '用户',
+          kind: 'manual',
+          content: `${actorLabel} 的步骤「${step.title}」模型未给出结论（已补问 ${step.directiveNudgeCount ?? 0} 次）：请选择标记完成 / 再跑一轮 / 接管。下游步骤暂不推进。`
+        })
+      ]
+    })
+    this.syncLinkedWorkItem(saved)
+    this.emitRun(saved)
+    await this.scheduleReadySteps(saved.id)
+    return { handled: true }
+  }
+
+  /**
+   * Gate → scope guard → completion tail of `finalizeStepTurn`, shared by strict-mode pass-through.
+   */
+  private async finalizeStepTurnAfterDirectives(
+    run: TeamRunRecord,
+    stepId: string,
+    assistantText: string,
+    durationMs: number | null,
+    directives: readonly ParsedBoardDirective[],
+    doneDirective: ParsedBoardDirective | undefined
+  ): Promise<void> {
+    const step = run.steps.find((s) => s.id === stepId)!
+    const isVerifier = step.teamSlot === 'reviewer' || step.teamSlot === 'tester'
+    const actorLabel = this.formatStepActor(step)
+
     // 3. Zero-Token Deterministic Gate for implementer steps (runs local checks FREE before AI verifier!)
     const project = this.engine.getProject(run.projectId)
     let gateResults: TeamGateCheckResult[] = step.gateResults ?? []
@@ -3933,21 +5170,8 @@ export class TeamOrchestratorService {
       run.enableDeterministicGate !== false &&
       (step.verifyCommands?.length ?? 0) > 0
     ) {
-      const safeCommands = (step.verifyCommands ?? []).filter(isSafeVerifyCommand).slice(0, 3)
-      if (safeCommands.length > 0) {
-        const executed: TeamGateCheckResult[] = []
-        for (const cmd of safeCommands) {
-          const res = await this.commandRunner(project.rootPath, cmd)
-          executed.push({
-            command: cmd,
-            passed: res.exitCode === 0,
-            exitCode: res.exitCode,
-            durationMs: res.durationMs,
-            outputExcerpt: res.output.slice(-1200),
-            ranAt: Date.now()
-          })
-          if (res.exitCode !== 0) break
-        }
+      const executed = await this.runStepVerifyCommands(run, step, project.rootPath)
+      if (executed.length > 0) {
         gateResults = executed
         const failedGate = executed.find((g) => !g.passed)
         const gateMsg = this.makeBoardMessage(draftRun, {
@@ -3995,8 +5219,8 @@ export class TeamOrchestratorService {
               failedGate.outputExcerpt.slice(-1200) || '(无输出)',
               '```',
               step.targetFiles.length > 0
-                ? `请直接在当前原线程（复用上下文）内于 ${step.targetFiles.join(', ')} 修复上述报错，完成后输出 \`[done] <修复摘要>\`。`
-                : `请直接在当前原线程内修复上述报错，完成后输出 \`[done] <修复摘要>\`。`
+                ? `请在 ${step.targetFiles.join(', ')} 内修复上述报错，完成后输出 \`[done] <修复摘要>\`。`
+                : `请修复上述报错，完成后输出 \`[done] <修复摘要>\`。`
             ].join('\n\n')
 
             await this.launchWorkerStep(selfFixRun.id, step.id, gateFixPrompt)
@@ -4046,7 +5270,7 @@ export class TeamOrchestratorService {
       step.stepKind === 'implement' &&
       step.targetFiles.length > 0 &&
       snapshotFiles.length > 0
-        ? this.computeScopeViolationFiles(snapshotFiles, step.targetFiles)
+        ? this.computeStepScopeViolations(run, step, snapshotFiles)
         : []
 
     if (scopeViolationFiles.length > 0) {
@@ -4062,12 +5286,52 @@ export class TeamOrchestratorService {
       )
     }
 
+    const verifierRunsCommands = this.verifierRunsCommands(run, step)
+    if (verifierRunsCommands && snapshotFiles.length > 0) {
+      const verifyViolations = this.computeStepScopeViolations(run, step, snapshotFiles)
+      if (verifyViolations.length > 0) {
+        const parkedSteps = run.steps.map((s) =>
+          s.id === step.id
+            ? {
+                ...s,
+                status: 'awaiting_manual' as const,
+                scopeViolationFiles: verifyViolations,
+                manualInstruction: `测试端改动了验收清单以外的文件：${verifyViolations.slice(0, 6).join(', ')}。请确认后点击「我已改完，继续」或打回。`
+              }
+            : s
+        )
+        const parked = this.store.saveRun({
+          ...run,
+          acceptanceOutcomes: parseAcceptanceOutcomeDirectives(assistantText),
+          status: computeRunStatusFromSteps(parkedSteps, run.pendingApproval),
+          steps: parkedSteps,
+          boardMessages: [
+            ...run.boardMessages,
+            ...gateMessages,
+            this.makeBoardMessage(run, {
+              stepId: step.id,
+              fromRole: '文件边界守卫',
+              toRole: '用户',
+              kind: 'gate',
+              content: `测试端改动了验收清单以外的文件：${verifyViolations.slice(0, 6).join(', ')}（已暂停，等待你确认）`,
+              artifactFiles: verifyViolations.slice(0, 6)
+            })
+          ]
+        })
+        this.syncLinkedWorkItem(parked)
+        this.emitRun(parked)
+        await this.scheduleReadySteps(parked.id)
+        return
+      }
+    }
+
     let nextAcceptanceOutcomes = run.acceptanceOutcomes ?? []
     if (step.stepKind === 'verify') {
       const parsedOutcomes = parseAcceptanceOutcomeDirectives(assistantText)
       if (parsedOutcomes.length > 0) {
         nextAcceptanceOutcomes = parsedOutcomes
-        if (run.planId && this.planSyncService?.writeAcceptanceEvidenceToFile) {
+        // D14: in run_commands mode the tester maintains -accept.md itself — never double-write
+        if (!verifierRunsCommands && run.planId && this.planSyncService?.writeAcceptanceEvidenceToFile) {
           await this.planSyncService
             .writeAcceptanceEvidenceToFile(run.projectId, run.planId, parsedOutcomes)
             .catch(() => {})
@@ -4112,7 +5376,12 @@ export class TeamOrchestratorService {
     )
 
     const hasOtherApproval = run.pendingApproval && run.pendingApproval.stepId !== stepId
-    const nextPending = hasOtherApproval ? run.pendingApproval : null
+    const promotedRun = this.promoteNextApproval({
+      ...run,
+      steps: updatedSteps,
+      pendingApproval: hasOtherApproval ? run.pendingApproval : null
+    })
+    const nextPending = promotedRun.pendingApproval
 
     const doneMsg = this.makeBoardMessage(draftRun, {
       stepId: step.id,
@@ -4130,6 +5399,7 @@ export class TeamOrchestratorService {
       ...run,
       status: computeRunStatusFromSteps(updatedSteps, nextPending),
       pendingApproval: nextPending,
+      approvalQueue: promotedRun.approvalQueue ?? [],
       ...(step.stepKind === 'verify' ? { acceptanceOutcomes: nextAcceptanceOutcomes } : {}),
       steps: updatedSteps,
       changedFiles: snapshotFiles.length > 0 ? snapshotFiles : run.changedFiles,
@@ -4139,7 +5409,47 @@ export class TeamOrchestratorService {
     this.syncLinkedWorkItem(updatedRun)
     this.emitRun(updatedRun)
 
-    await this.scheduleReadySteps(runId)
+    await this.scheduleReadySteps(run.id)
+  }
+
+  /**
+   * S4: files this step changed outside its targetFiles, measured against the step's own baseline
+   * (falls back to the run-wide diff when no baseline was recorded).
+   */
+  private computeStepScopeViolations(
+    run: TeamRunRecord,
+    step: TeamPlanStep,
+    snapshot: readonly ChangedFileStat[]
+  ): string[] {
+    if (step.targetFiles.length === 0 || snapshot.length === 0) return []
+    const baseline = step.diffBaseline
+    if (!baseline) {
+      // Legacy runs without a per-step baseline: fall back to run-wide diff (T8.4)
+      return this.computeScopeViolationFiles(snapshot, step.targetFiles)
+    }
+    const normalize = (p: string): string => p.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+    // T8.2: only files that appeared or changed since this step's baseline
+    const delta = snapshot.filter((f) => {
+      const before = baseline[f.path] ?? baseline[normalize(f.path)]
+      return !before || before.additions !== f.additions || before.deletions !== f.deletions
+    })
+    // T8.3: exclude other active/completed steps' scopes (parallel work) and approved patch files
+    const otherScopes = run.steps
+      .filter(
+        (s) =>
+          s.id !== step.id &&
+          s.enabled &&
+          (s.status === 'running' ||
+            s.status === 'completed' ||
+            s.status === 'queued' ||
+            s.status === 'awaiting_approval' ||
+            s.status === 'awaiting_manual')
+      )
+      .flatMap((s) => s.targetFiles)
+    const allowed = [...step.targetFiles, ...(step.scopeAllowExtra ?? [])]
+    return this.computeScopeViolationFiles(delta, allowed).filter(
+      (p) => otherScopes.length === 0 || !doFileScopesOverlap([normalize(p)], otherScopes)
+    )
   }
 
   private computeScopeViolationFiles(
@@ -4157,6 +5467,200 @@ export class TeamOrchestratorService {
     return violations
   }
 
+  /**
+   * D5/D6/T5.4: for follow-up rounds on an existing step thread, reuse or clear the context.
+   * Returns the thread to use (null → create a new one) and whether the context was cleared.
+   */
+  private async prepareStepThreadForRound(
+    run: TeamRunRecord,
+    step: TeamPlanStep,
+    preserveContext = false
+  ): Promise<{ threadId: string | null; cleared: boolean }> {
+    if (!step.threadId) return { threadId: null, cleared: false }
+    if (preserveContext || !run.triadBundle) return { threadId: step.threadId, cleared: false }
+    const policy = normalizeTriadAutopilotPolicy(run.autopilotPolicy)
+    const last = this.getLastAssistantTurnSinceClear(step.threadId)
+    const decision = decideContextReuse({
+      relation: 'same_unit',
+      threadId: step.threadId,
+      lastAssistantTurn: last,
+      policy: policy.contextReuse,
+      now: this.now()
+    })
+    const logDecision = (content: string): void => {
+      const latest = this.store.getRun(run.id) ?? run
+      const saved = this.store.saveRun({
+        ...latest,
+        boardMessages: [
+          ...latest.boardMessages,
+          this.makeBoardMessage(latest, {
+            stepId: step.id,
+            fromRole: '协同编排器',
+            toRole: this.formatStepActor(step),
+            kind: 'gate',
+            content
+          })
+        ]
+      })
+      this.emitRun(saved)
+    }
+    if (decision !== 'clear') {
+      logDecision(`上下文：${this.describeReuse('reuse', last)}`)
+      return { threadId: step.threadId, cleared: false }
+    }
+    if (!this.engine.clearThreadContext) {
+      return { threadId: step.threadId, cleared: false }
+    }
+    let result = await this.engine.clearThreadContext(step.threadId).catch(() => null)
+    if (result && !result.cleared && result.reason === 'running') {
+      // T5.5: stop the stray turn once and retry, else fall back to a fresh thread
+      await this.engine.stopTurn(step.threadId).catch(() => {})
+      result = await this.engine.clearThreadContext(step.threadId).catch(() => null)
+    }
+    if (result?.cleared || result?.reason === 'empty') {
+      logDecision(`上下文：${this.describeReuse('clear', last)}`)
+      return { threadId: step.threadId, cleared: true }
+    }
+    logDecision('上下文：原会话无法清空，已改用新会话')
+    return { threadId: null, cleared: true }
+  }
+
+  /** Rework section appended after a context clear: diff stats + size-capped patch of targetFiles. */
+  private async buildReworkDiffSection(
+    run: TeamRunRecord,
+    step: TeamPlanStep,
+    projectRoot: string
+  ): Promise<string> {
+    if (step.targetFiles.length === 0) return ''
+    const policy = normalizeTriadAutopilotPolicy(run.autopilotPolicy)
+    const stats = await this.gitService
+      .getWorkingDiffStats(projectRoot, run.baseCommit)
+      .catch(() => [] as ChangedFileStat[])
+    const inScope = stats.filter((f) => doFileScopesOverlap([f.path], step.targetFiles))
+    const statLines =
+      inScope.length > 0
+        ? `本步骤文件当前改动：${inScope.map((f) => `${f.path} (+${f.additions}/-${f.deletions})`).join('，')}`
+        : '本步骤文件当前无改动。'
+    const patch =
+      policy.contextReuse.reworkDiffMaxLines > 0 && this.gitService.getWorkingDiffPatch
+        ? await this.gitService
+            .getWorkingDiffPatch(
+              projectRoot,
+              run.baseCommit,
+              step.targetFiles,
+              policy.contextReuse.reworkDiffMaxLines
+            )
+            .catch(() => '')
+        : ''
+    return [statLines, patch ? `当前补丁片段：\n\`\`\`diff\n${patch}\n\`\`\`` : '']
+      .filter(Boolean)
+      .join('\n')
+  }
+
+  /** Last assistant turn after the most recent `context_cleared` divider of a thread. */
+  private getLastAssistantTurnSinceClear(threadId: string): TurnRecord | null {
+    const turns = this.engine.getThreadTranscript(threadId)?.turns ?? []
+    let last: TurnRecord | null = null
+    for (const turn of turns) {
+      if (turn.role === 'system' && turn.userText === 'context_cleared') {
+        last = null
+        continue
+      }
+      if (turn.role === 'assistant') last = turn
+    }
+    return last
+  }
+
+  private describeReuse(decision: ReuseDecision, last: TurnRecord | null): string {
+    if (!last) return decision === 'new_thread' ? '新会话' : '复用（无历史）'
+    const idleSec = Math.max(0, Math.round((this.now() - (last.completedAt ?? last.createdAt)) / 1000))
+    const ctx = estimateContextTokens(last.usage)
+    const ctxLabel = `${Math.round(ctx / 1000)}k`
+    return decision === 'reuse'
+      ? `复用（空闲 ${idleSec}s / ${ctxLabel}）`
+      : `已清空（空闲 ${idleSec}s / ${ctxLabel}）`
+  }
+
+  /**
+   * D1/D5: lead blocker work runs in one thread per work unit (`blk:<blockerId>`). The first unit
+   * adopts the run's coordinator thread; later units get fresh threads. Within a unit the context is
+   * reused or cleared deterministically by idle time and size.
+   */
+  private async resolveLeadThreadForUnit(
+    run: TeamRunRecord,
+    unitKey: string | null,
+    summary: string
+  ): Promise<string> {
+    const policy = normalizeTriadAutopilotPolicy(run.autopilotPolicy)
+    const byUnit: Record<string, string> = { ...run.leadThreadByUnit }
+    const createLeadThread = (): string =>
+      this.engine.createThread({
+        projectId: run.projectId,
+        title: `主控处理 · ${summary.slice(0, 40)}`,
+        provider: run.coordinatorProvider,
+        modelId: run.coordinatorModelId,
+        effort: run.coordinatorEffort,
+        threadKind: 'task_exec'
+      }).id
+
+    let threadId: string | null = unitKey ? (byUnit[unitKey] ?? null) : null
+    let note: string | null = null
+
+    if (threadId && unitKey) {
+      const last = this.getLastAssistantTurnSinceClear(threadId)
+      const decision = decideContextReuse({
+        relation: 'same_unit',
+        threadId,
+        lastAssistantTurn: last,
+        policy: policy.contextReuse,
+        now: this.now()
+      })
+      note = `主控上下文：${this.describeReuse(decision, last)}`
+      if (decision === 'clear') {
+        const result = this.engine.clearThreadContext
+          ? await this.engine.clearThreadContext(threadId).catch(() => null)
+          : null
+        if (!result || (!result.cleared && result.reason === 'running')) {
+          threadId = null
+          note = '主控上下文：原会话仍在运行，改用新会话'
+        }
+      }
+    } else if (!threadId) {
+      const usedThreads = new Set(Object.values(byUnit))
+      const coordinatorIdle =
+        run.coordinatorThreadId &&
+        !usedThreads.has(run.coordinatorThreadId) &&
+        !this.activeThreads.has(run.coordinatorThreadId)
+      if (coordinatorIdle) threadId = run.coordinatorThreadId
+    }
+
+    if (!threadId || this.activeThreads.has(threadId)) {
+      // Defensive: never clobber an in-flight lead turn's track (D12 should already prevent this)
+      threadId = createLeadThread()
+    }
+    if (unitKey) byUnit[unitKey] = threadId
+
+    const latest = this.store.getRun(run.id) ?? run
+    const saved = this.store.saveRun({
+      ...latest,
+      coordinatorThreadId: threadId,
+      leadThreadByUnit: byUnit,
+      boardMessages: note
+        ? [
+            ...latest.boardMessages,
+            this.makeBoardMessage(latest, {
+              fromRole: '协同编排器',
+              toRole: '主控规划',
+              kind: 'gate',
+              content: note
+            })
+          ]
+        : latest.boardMessages
+    })
+    if (note) this.emitRun(saved)
+    return threadId
+  }
+
   private async dispatchLeadTurn(
     runId: string,
     phase: Exclude<ActiveThreadTrack['phase'], 'planning' | 'step'>,
@@ -4171,23 +5675,16 @@ export class TeamOrchestratorService {
   ): Promise<void> {
     const run = this.store.getRun(runId)
     if (!run) return
-    let coordThreadId = run.coordinatorThreadId
-    if (!coordThreadId) {
-      const thread = this.engine.createThread({
-        projectId: run.projectId,
-        title: `主控处理 · ${run.title}`,
-        provider: run.coordinatorProvider,
-        modelId: run.coordinatorModelId,
-        effort: run.coordinatorEffort,
-        threadKind: 'task_exec'
-      })
-      coordThreadId = thread.id
-      this.store.saveRun({ ...run, coordinatorThreadId: coordThreadId })
-    }
+    const coordThreadId = await this.resolveLeadThreadForUnit(
+      run,
+      options.blockerId ? `blk:${options.blockerId}` : null,
+      options.blockerSummary ?? run.title
+    )
 
     this.activeThreads.set(coordThreadId, {
       runId,
       phase,
+      unitKey: options.blockerId ? `blk:${options.blockerId}` : undefined,
       stepId: options.stepId,
       blockerId: options.blockerId,
       blockerSummary: options.blockerSummary,
@@ -4251,8 +5748,55 @@ export class TeamOrchestratorService {
     run: TeamRunRecord,
     step: TeamPlanStep,
     directive: ParsedBoardDirective,
-    assistantText: string
+    assistantText: string,
+    options: { fromQueue?: boolean } = {}
   ): Promise<void> {
+    // D12: one focus blocker at a time and lead work is serialized — queue everything else
+    if (!options.fromQueue && (run.activeBlocker || this.isLeadBusy(run.id))) {
+      const queueEntry: TeamQueuedBlocker = {
+        stepId: step.id,
+        message: directive.message,
+        tier: directive.blockerTier ?? null,
+        ...(directive.refs.length > 0 ? { refs: directive.refs } : {}),
+        assistantText: assistantText.slice(0, 4000),
+        enqueuedAt: this.now()
+      }
+      const queue = [...(run.blockerQueue ?? []).filter((q) => q.stepId !== step.id), queueEntry]
+      const ahead = queue.length - 1 + (run.activeBlocker || this.isLeadBusy(run.id) ? 1 : 0)
+      const nextSteps = run.steps.map((s) =>
+        s.id === step.id
+          ? {
+              ...s,
+              status: 'queued' as const,
+              summary: `排队等待主控处理（前方 ${ahead} 个）：${directive.message.slice(0, 80)}`
+            }
+          : s
+      )
+      const saved = this.store.saveRun({
+        ...run,
+        blockerQueue: queue,
+        status: computeRunStatusFromSteps(nextSteps, run.pendingApproval),
+        steps: nextSteps,
+        boardMessages: [
+          ...run.boardMessages,
+          this.makeBoardMessage(run, {
+            stepId: step.id,
+            fromRole: this.formatStepActor(step),
+            toRole: '主控规划',
+            provider: step.provider,
+            modelId: step.modelId,
+            kind: 'blocked',
+            content: `[已排队 · 前方 ${ahead} 个] ${directive.message}`,
+            refs: directive.refs
+          })
+        ]
+      })
+      this.syncLinkedWorkItem(saved)
+      this.emitRun(saved)
+      await this.scheduleReadySteps(saved.id)
+      return
+    }
+
     const policy = normalizeTriadAutopilotPolicy(run.autopilotPolicy)
     const blockerHash = normalizeBlockerHash(directive.message)
     const rawTier =
@@ -4339,9 +5883,10 @@ export class TeamOrchestratorService {
         `[Tier A 自动自愈 · 机械性契约与清单对齐]`,
         `触发步骤：${step.title}`,
         `Worker 阻断汇报：${fullDetail}`,
-        run.triadBundle?.implPath ? `实施计划文档：${run.triadBundle.implPath}` : '',
-        run.triadBundle?.specPath ? `需求契约文档：${run.triadBundle.specPath}` : '',
-        `指令：请仅修改三件套计划文档中的遗漏文件路径、别名或命名字段以解除阻断（严禁大改业务代码），完成后输出 \`[done] <对齐摘要>\`。`
+        this.buildTriadPathsSection(run),
+        `指令：请仅修改三件套计划文档中的遗漏文件路径、别名或命名字段以解除阻断（严禁大改业务代码）。`,
+        this.buildLeadPostEditSection(run),
+        `完成后输出 \`[done] <对齐摘要>\`。`
       ]
         .filter(Boolean)
         .join('\n\n')
@@ -4390,7 +5935,9 @@ export class TeamOrchestratorService {
         `严禁修改任何文件！请针对以下阻断制定最小改动补丁方案，列出：1) 根因说明；2) 需修改的精确相对文件路径清单；3) 修改风险评估。`,
         `触发步骤：${step.title}`,
         `阻断内容：${fullDetail}`,
-        escalationNote ? `熔断升格原因：${escalationNote}` : ''
+        escalationNote ? `熔断升格原因：${escalationNote}` : '',
+        this.buildTriadPathsSection(saved),
+        LEAD_DECISION_TEMPLATE
       ]
         .filter(Boolean)
         .join('\n\n')
@@ -4437,12 +5984,96 @@ export class TeamOrchestratorService {
           }
         : s
     )
+    const wantsLeadBrief = Boolean(run.triadBundle) && policy.leadBriefTierC
     const saved = this.store.saveRun({
       ...run,
       status: computeRunStatusFromSteps(nextSteps, run.pendingApproval),
-      activeBlocker: escalation,
+      activeBlocker: wantsLeadBrief ? { ...escalation, leadBriefing: true } : escalation,
       steps: nextSteps,
       boardMessages: [...run.boardMessages, blockerMsg]
+    })
+    this.syncLinkedWorkItem(saved)
+    this.emitRun(saved)
+
+    if (wantsLeadBrief) {
+      // D8: lead drafts structured options (read-only) before the human decides
+      const briefPrompt = [
+        `[Tier C 出方案 · PLAN MODE ONLY · 严禁修改任何文件]`,
+        `触发步骤：${step.title}（${actorLabel}）`,
+        `阻断内容：${fullDetail}`,
+        escalationNote ? `熔断升格原因：${escalationNote}` : '',
+        this.buildTriadPathsSection(saved),
+        `请只读分析根因，给出 1–3 个可落地方案并推荐其一，供用户拍板。`,
+        LEAD_DECISION_TEMPLATE
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+      await this.dispatchLeadTurn(saved.id, 'lead_tier_c_brief', briefPrompt, {
+        stepId: step.id,
+        blockerId,
+        blockerSummary: directive.message.slice(0, 140),
+        blockerDetail: fullDetail,
+        executionMode: 'plan'
+      })
+    }
+    await this.scheduleReadySteps(saved.id)
+  }
+
+  private async finalizeLeadTierCBriefTurn(
+    runId: string,
+    blockerId: string,
+    fullText: string,
+    usage: TurnUsage | null,
+    failedMessage?: string
+  ): Promise<void> {
+    const run = this.store.getRun(runId)
+    if (!run || run.status === 'cancelled') return
+    const nextCoordUsage = mergeTokenUsage(run.coordinatorUsage, usage)
+    const totalUsage = addTokenUsages([nextCoordUsage, ...run.steps.map((s) => s.usage)])
+    const blocker = run.activeBlocker
+    if (!blocker || blocker.id !== blockerId) {
+      const saved = this.store.saveRun({ ...run, coordinatorUsage: nextCoordUsage, totalUsage })
+      this.emitRun(saved)
+      await this.scheduleReadySteps(saved.id)
+      return
+    }
+    const decision = failedMessage ? null : parseLeadDecisionBlock(fullText)
+    const nextBlocker: TriadBlockerEscalation = decision
+      ? {
+          ...blocker,
+          leadBriefing: false,
+          rootCause: decision.rootCause,
+          recommendedOptionId: decision.recommendedOptionId,
+          suggestedOptions: toSuggestedOptions(decision),
+          affectedFiles: Array.from(new Set(decision.options.flatMap((o) => o.affectedFiles))).slice(0, 10),
+          proposalMd: decision.rationale || summarizeAssistantOutput(fullText)
+        }
+      : { ...blocker, leadBriefing: false }
+    const content = decision
+      ? `[Tier C 推荐方案已就绪] 根因：${decision.rootCause || '见方案'}；推荐 ${decision.recommendedOptionId}：${
+          decision.options.find((o) => o.id === decision.recommendedOptionId)?.label ?? ''
+        }（共 ${decision.options.length} 个方案）`
+      : failedMessage
+        ? `主控出方案失败（${failedMessage}），请直接根据阻断详情拍板。`
+        : `主控未给出可解析的 lead-decision 方案，已保留实施端摘要，请直接拍板。`
+    const saved = this.store.saveRun({
+      ...run,
+      coordinatorUsage: nextCoordUsage,
+      totalUsage,
+      activeBlocker: nextBlocker,
+      boardMessages: [
+        ...run.boardMessages,
+        this.makeBoardMessage(run, {
+          stepId: blocker.stepId,
+          fromRole: '主控规划',
+          toRole: '用户',
+          provider: run.coordinatorProvider,
+          modelId: run.coordinatorModelId,
+          kind: decision ? 'approval' : 'gate',
+          content,
+          artifactFiles: nextBlocker.affectedFiles ?? []
+        })
+      ]
     })
     this.syncLinkedWorkItem(saved)
     this.emitRun(saved)
@@ -4470,7 +6101,8 @@ export class TeamOrchestratorService {
         ...s,
         status: 'pending' as const,
         roundCount: (s.roundCount ?? 1) + 1,
-        ...(refreshedFiles.length > 0 ? { targetFiles: refreshedFiles } : {}),
+        ...(s.stepKind === 'verify' ? { verifyGate: null, forceAiVerify: false } : {}),
+        ...(refreshedFiles.length > 0 && s.stepKind !== 'verify' ? { targetFiles: refreshedFiles } : {}),
         ...(refreshedAcs.length > 0 ? { smokeAcs: refreshedAcs } : {}),
         ...(refreshedOut ? { outOfScope: refreshedOut } : {}),
         error: null
@@ -4529,8 +6161,11 @@ export class TeamOrchestratorService {
     const nextCoordUsage = mergeTokenUsage(run.coordinatorUsage, usage)
     const totalUsage = addTokenUsages([nextCoordUsage, ...run.steps.map((s) => s.usage)])
 
+    const decision = parseLeadDecisionBlock(fullText)
     const pathMatches = fullText.match(/(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[a-z0-9]+/g) ?? []
-    const affectedFiles = Array.from(new Set(pathMatches)).slice(0, 10)
+    const affectedFiles = decision
+      ? Array.from(new Set(decision.options.flatMap((o) => o.affectedFiles))).slice(0, 10)
+      : Array.from(new Set(pathMatches)).slice(0, 10)
     const requestId = `req_${blockerId}`
     const escalation: TriadBlockerEscalation = {
       id: blockerId,
@@ -4542,8 +6177,45 @@ export class TeamOrchestratorService {
       detail: blockerDetail,
       proposalMd: fullText.trim() || summarizeAssistantOutput(fullText),
       ...(affectedFiles.length > 0 ? { affectedFiles } : {}),
+      ...(decision
+        ? {
+            rootCause: decision.rootCause,
+            recommendedOptionId: decision.recommendedOptionId,
+            suggestedOptions: toSuggestedOptions(decision)
+          }
+        : {}),
       createdAt: Date.now()
     }
+    const orderedOptions = decision
+      ? [
+          ...decision.options.filter((o) => o.id === decision.recommendedOptionId),
+          ...decision.options.filter((o) => o.id !== decision.recommendedOptionId)
+        ]
+      : []
+    const approvalOptions: TeamPendingApproval['options'] = decision
+      ? [
+          ...orderedOptions.map((o) => ({
+            id: `approve_patch:${o.id}`,
+            label: `批准方案 ${o.id}：${o.label}`,
+            kind: 'allow_once',
+            description: [
+              o.summary,
+              o.affectedFiles.length > 0 ? `影响：${o.affectedFiles.join(', ')}` : '',
+              o.risk ? `风险 ${o.risk}` : '',
+              o.effort ? `工作量 ${o.effort}` : ''
+            ]
+              .filter(Boolean)
+              .join(' · '),
+            ...(o.id === decision.recommendedOptionId ? { recommended: true } : {})
+          })),
+          { id: 'manual_takeover', label: '改为我手动处理', kind: 'manual' },
+          { id: 'skip_step', label: '跳过此步', kind: 'deny' }
+        ]
+      : [
+          { id: 'approve_patch', label: '批准主控打补丁并继续', kind: 'allow_once' },
+          { id: 'manual_takeover', label: '改为我手动处理', kind: 'manual' },
+          { id: 'skip_step', label: '跳过此步', kind: 'deny' }
+        ]
     const pendingApproval: TeamPendingApproval = {
       requestId,
       threadId: run.coordinatorThreadId ?? '',
@@ -4557,11 +6229,7 @@ export class TeamOrchestratorService {
       kind: 'tier_b_patch',
       blockerId,
       affectedFiles,
-      options: [
-        { id: 'approve_patch', label: '批准主控打补丁并继续', kind: 'allow_once' },
-        { id: 'manual_takeover', label: '改为我手动处理', kind: 'manual' },
-        { id: 'skip_step', label: '跳过此步', kind: 'deny' }
-      ],
+      options: approvalOptions,
       createdAt: Date.now()
     }
 
@@ -4574,13 +6242,13 @@ export class TeamOrchestratorService {
           }
         : s
     )
+    const queuedRun = this.setOrQueueApproval({ ...run, steps: nextSteps }, pendingApproval)
     const saved = this.store.saveRun({
-      ...run,
+      ...queuedRun,
       coordinatorUsage: nextCoordUsage,
       totalUsage,
       activeBlocker: escalation,
-      pendingApproval,
-      status: computeRunStatusFromSteps(nextSteps, pendingApproval),
+      status: computeRunStatusFromSteps(nextSteps, queuedRun.pendingApproval),
       steps: nextSteps,
       boardMessages: [
         ...run.boardMessages,
@@ -4591,9 +6259,22 @@ export class TeamOrchestratorService {
           provider: run.coordinatorProvider,
           modelId: run.coordinatorModelId,
           kind: 'approval',
-          content: `[Tier B 只读方案已生成，等待审批]\n${summarizeAssistantOutput(fullText)}`,
+          content: decision
+            ? `[Tier B 方案已生成，等待审批] 根因：${decision.rootCause || '见方案'}；推荐 ${decision.recommendedOptionId}（共 ${decision.options.length} 个方案）`
+            : `[Tier B 只读方案已生成，等待审批]\n${summarizeAssistantOutput(fullText)}`,
           artifactFiles: affectedFiles
-        })
+        }),
+        ...(decision
+          ? []
+          : [
+              this.makeBoardMessage(run, {
+                stepId,
+                fromRole: '协同编排器',
+                toRole: '用户',
+                kind: 'gate' as const,
+                content: '主控方案未包含可解析的 lead-decision 代码块，已按单方案处理。'
+              })
+            ])
       ]
     })
     this.syncLinkedWorkItem(saved)
@@ -4751,10 +6432,24 @@ export class TeamOrchestratorService {
     this.store.addChangeLog(changeLog)
     this.onTeamEvent({ type: 'team.changelog_added', entry: changeLog })
 
+    const verifyStep = run.steps.find((s) => s.stepKind === 'verify' && s.enabled)
+    const verifyOutcome: TeamRunRecord['verifyOutcome'] =
+      run.verifyOutcome ??
+      (run.triadBundle && verifyStep ? (verifyStep.status === 'completed' ? 'verified' : 'unverified') : null)
+    const verifyNote =
+      verifyOutcome === 'unverified'
+        ? '（未经测试端验收）'
+        : verifyOutcome === 'skipped_eco'
+          ? '（按省流规则跳过 AI 验收）'
+          : ''
+
     const completedRun = this.store.saveRun({
       ...run,
       status: 'completed',
       pendingApproval: null,
+      approvalQueue: [],
+      blockerQueue: [],
+      verifyOutcome,
       finalCommit,
       changedFiles,
       completedAt,
@@ -4764,7 +6459,7 @@ export class TeamOrchestratorService {
           fromRole: '协同编排器',
           toRole: '项目管理',
           kind: 'delivery',
-          content: `协同执行已完成并自动归档至项目管理（${kindLabel} → 已完成）：改动 ${changedFiles.length} 个文件（+${totalAdds} / -${totalDels}）。`,
+          content: `协同执行已完成并自动归档至项目管理${verifyNote}（${kindLabel} → 已完成）：改动 ${changedFiles.length} 个文件（+${totalAdds} / -${totalDels}）。`,
           artifactFiles: changedFiles.slice(0, 10).map((f) => f.path)
         })
       ]
@@ -4885,7 +6580,25 @@ export class TeamOrchestratorService {
             `- 若发现阻断请输出：\`@lead [blocked:tier_a|tier_b|tier_c] <阻断详情>\`（A=漏列路径/命名对齐，B=需改共享底座包，C=契约矛盾或架构决策）；`,
             `- 若无阻断请输出：\`[done] 预检通过摘要\`。`
           ]
-        : isVerifier
+        : isVerifier && this.verifierRunsCommands(run, step)
+          ? [
+              `[WORKBENCH TRIAD · 测试端协议 · 可执行]`,
+              `- 你可以启动本地服务、调用接口、运行测试与检查脚本，按 accept=${run.triadBundle?.acceptPath ?? '-'} 逐条执行验收用例。`,
+              `- 严禁修改业务代码、契约与设计文档、冻结的用例期望；唯一允许写入的文件是 ${run.triadBundle?.acceptPath || step.targetFiles.join(', ') || '-accept.md'}（按项目约定追加轮次记录与缺陷）。`,
+              `- 每条用例输出一行：\`[ac:AC-xx:passed|failed|limited] <证据>\`。`,
+              `- 实现不符合用例：末尾单独一行 \`@<作者handle> [reject] <缺陷>\`。`,
+              `- 用例或契约本身疑似有误：末尾单独一行 \`@lead [blocked:tier_c] <详情>\`。`,
+              `- 全部通过：末尾单独一行 \`[done] <验收结论>\`。`
+            ]
+          : step.owner === 'lead'
+          ? [
+              `主控端协议（主控静态任务）：`,
+              `- 你是主控端，允许修改共享层 / 契约层文件（以「文件边界」为准），改完必须同步更新三件套文档（契约、-impl.md 勾选）。`,
+              `- 若遇到需要用户拍板的决策，请输出：\`@lead [blocked:tier_c] <待决策项>\`，不要自行猜测。`,
+              ...(this.buildLeadPostEditSection(run) ? [`- ${this.buildLeadPostEditSection(run)}`] : []),
+              `- 完成后在末尾单独一行输出：\`[done] <改动摘要与自测结果>\`。`
+            ]
+          : isVerifier
           ? [
               `跨 CLI 协同板联动协议（只读验收 · 省 Token）：`,
               `- ${isReadOnlyPlanStep ? '当前为只读 Plan 模式，严禁修改任何业务代码；' : ''}上游本地门禁已通过的命令无需重复跑，请聚焦检查改动 Diff、边界逻辑与 AC 清单；引用上游请用 #序号。`,
@@ -4899,8 +6612,20 @@ export class TeamOrchestratorService {
               `- 若遇到契约矛盾、路径缺失或需修改范围外共享文件而无法继续，请输出：\`@lead [blocked:tier_a|tier_b|tier_c] <阻断详情>\`（切勿自行猜测或越界强改）；`,
               `- 若确需向同组成员确认未定义契约，可在末尾单独一行输出：\`@<对方handle> [ask] <具体问题>\`；`,
               `- 如需同步契约变更，可输出：\`@<对方handle> [handoff] <关键契约>\`；`,
-              `- 完成后在末尾单独一行输出：\`[done] <改动摘要与自测结果>\`。`
+              `- 完成后在末尾单独一行输出：\`[done] <改动摘要与自测结果>\`。`,
+              ...(run.triadBundle
+                ? [
+                    `- 需要停下等待主控时，最后一行必须是 \`@lead [blocked:tier_x] <原因>\`，不能只写回执后结束。`
+                  ]
+                : [])
             ]
+
+    if (run.triadBundle) {
+      return this.buildTriadWorkerStepPrompt(run, step, projectName, agentsGuide, protocolLines, {
+        actorLabel,
+        upstreamPassedGates
+      })
+    }
 
     const lines = [
       `[WORKBENCH /team WORKER] 工程="${projectName}" | 你的身份=${actorLabel} (${step.teamSlot}${step.capabilityTag ? ` / ${step.capabilityTag}` : ''})`,
@@ -4929,11 +6654,92 @@ export class TeamOrchestratorService {
     return lines.join('\n\n')
   }
 
+  /**
+   * D11 / T7: cache-friendly triad layout. Everything before `--- 以下为本次任务 ---` is byte-identical
+   * for the same run & role (no step order, round, peer status), so CLI prompt caches can hit.
+   */
+  private buildTriadWorkerStepPrompt(
+    run: TeamRunRecord,
+    step: TeamPlanStep,
+    projectName: string,
+    agentsGuide: string | null,
+    protocolLines: string[],
+    extras: { actorLabel: string; upstreamPassedGates: string[] }
+  ): string {
+    const roleHeader =
+      step.stepKind === 'preflight'
+        ? '[WORKBENCH TRIAD · 预检协议]'
+        : step.teamSlot === 'tester' || step.teamSlot === 'reviewer'
+          ? '[WORKBENCH TRIAD · 测试端协议]'
+          : step.owner === 'lead'
+            ? '[WORKBENCH TRIAD · 主控端协议]'
+            : '[WORKBENCH TRIAD · 实施端协议]'
+    const fixedProtocol = protocolLines[0]?.startsWith('[WORKBENCH TRIAD')
+      ? protocolLines
+      : [roleHeader, ...protocolLines]
+    const fixed = [
+      fixedProtocol.join('\n'),
+      this.buildTriadPathsSection(run),
+      run.sharedContextPack ? `[共享蓝图]\n${run.sharedContextPack}` : ''
+    ].filter(Boolean)
+
+    // T7.3: direct dependency summaries (≤5 lines)
+    const stepById = new Map(run.steps.map((s) => [s.id, s]))
+    const priorLines = step.dependsOn
+      .map((id) => stepById.get(id))
+      .filter((s): s is TeamPlanStep => Boolean(s && (s.status === 'completed' || s.status === 'skipped')))
+      .map((s) => {
+        const summary = (s.summary || '').replace(/\s+/g, ' ').slice(0, 100)
+        const files = s.targetFiles.slice(0, 4).join(', ')
+        return `- ${s.title}：${summary || s.status}${files ? `（文件：${files}）` : ''}`
+      })
+      .slice(0, 5)
+    // T7.2: only peers related by dependency or adjacent file scopes
+    const related = run.steps.filter(
+      (s) =>
+        s.enabled &&
+        s.id !== step.id &&
+        s.stepKind === 'implement' &&
+        (s.dependsOn.includes(step.id) ||
+          step.dependsOn.includes(s.id) ||
+          (s.targetFiles.length > 0 &&
+            step.targetFiles.length > 0 &&
+            s.targetFiles.some((f) =>
+              step.targetFiles.some((g) => f.split('/').slice(0, -1).join('/') === g.split('/').slice(0, -1).join('/'))
+            )))
+    )
+    const taskCode = step.title.match(/^((?:T|WP|F|B|TASK)[-_]?\d+(?:\.\d+)?)\b/i)?.[1]
+
+    const variable = [
+      `[本次任务] 工程="${projectName}" | 你的身份=${extras.actorLabel}`,
+      agentsGuide ? `[工程规范切片]\n${agentsGuide}` : '',
+      `[任务] ${step.title}（第 ${step.roundCount ?? 1} 轮）${taskCode && run.triadBundle?.implPath ? ` —— 只读 ${run.triadBundle.implPath} 中 ${taskCode} 段，不要通读整份计划` : ''}`,
+      `具体执行指令：\n${step.description}`,
+      step.interfaceContract ? `接口契约（严格对齐）：\n${step.interfaceContract}` : '',
+      step.targetFiles.length > 0 ? `[文件边界] ${step.targetFiles.join(', ')}` : '',
+      step.outOfScope ? `[禁区] ${step.outOfScope}` : '',
+      step.smokeAcs && step.smokeAcs.length > 0 ? `[冒烟 AC] ${step.smokeAcs.join(', ')}` : '',
+      step.acceptanceCriteria ? `[验收标准] ${step.acceptanceCriteria}` : '',
+      extras.upstreamPassedGates.length > 0
+        ? `[已通过的本地门禁（无需重复执行）] ${extras.upstreamPassedGates.join(' · ')}`
+        : '',
+      priorLines.length > 0 ? `[前序摘要]\n${priorLines.join('\n')}` : '',
+      related.length > 0
+        ? `[相关同伴] ${related.map((s) => `@${s.workerHandle ?? s.roleKey}（${s.status}）`).join(' ')}`
+        : '',
+      this.buildBoardDigestSection(run, step)
+    ].filter(Boolean)
+
+    return [...fixed, TRIAD_PROMPT_DIVIDER, ...variable].join('\n\n')
+  }
+
   private buildBoardDigestSection(run: TeamRunRecord, focusStep?: TeamPlanStep): string {
     const focusDeps = new Set(focusStep?.dependsOn ?? [])
     const focusHandle = (focusStep?.workerHandle ?? focusStep?.roleKey ?? '').toLowerCase()
     const filtered = run.boardMessages.filter((m) => {
       if (m.seq <= 1) return false
+      // Orchestrator bookkeeping (context reuse decisions) is noise for workers
+      if (m.kind === 'gate' && /^(?:主控)?上下文：/.test(m.content)) return false
       if (!focusStep) return true
       if (m.stepId && (focusDeps.has(m.stepId) || m.stepId === focusStep.id)) return true
       if (focusHandle && m.toRole.toLowerCase().includes(focusHandle)) return true
@@ -5065,11 +6871,13 @@ export class TeamOrchestratorService {
   private findStepByHandle(run: TeamRunRecord, handleOrKey: string): TeamPlanStep | null {
     const normalized = handleOrKey.replace(/^@+/, '').trim().toLowerCase()
     if (!normalized) return null
+    // `@lead` is reserved for blocker triage in triad runs; never route it to a concrete step.
+    if (run.triadBundle && normalized === 'lead') return null
     return (
       run.steps.find(
         (s) =>
           (s.workerHandle && s.workerHandle.toLowerCase() === normalized) ||
-          s.roleKey.toLowerCase() === normalized
+          (s.owner !== 'lead' && s.roleKey.toLowerCase() === normalized)
       ) ?? null
     )
   }
@@ -5215,5 +7023,89 @@ export class TeamOrchestratorService {
 
   private emitRun(run: TeamRunRecord): void {
     this.onTeamEvent({ type: 'team.run_updated', run })
+    this.notifyAttention(run)
   }
+
+  /** D17: fire `onAttention` once per newly appearing "needs human" item. */
+  private notifyAttention(run: TeamRunRecord): void {
+    if (!this.onAttention) return
+    const items = computeAttentionItems(run, (rid) => this.isLeadBusy(rid))
+    if (items.length === 0) return
+    let seen = this.notifiedAttentionKeys.get(run.id)
+    if (!seen) {
+      seen = new Set<string>()
+      this.notifiedAttentionKeys.set(run.id, seen)
+    }
+    for (const item of items) {
+      if (seen.has(item.key)) continue
+      seen.add(item.key)
+      try {
+        this.onAttention({ run, ...item })
+      } catch {
+        // Notification failures must never break orchestration
+      }
+    }
+  }
+}
+
+/**
+ * D17: "needs human" items for a run, keyed so each distinct situation notifies once.
+ * Exported for unit tests.
+ */
+export function computeAttentionItems(
+  run: TeamRunRecord,
+  isLeadBusy: (runId: string) => boolean = () => false
+): Array<{ key: string; title: string; body: string; stepId: string | null }> {
+  const title = `AiDevLib Studio · ${run.title}`
+  const items: Array<{ key: string; title: string; body: string; stepId: string | null }> = []
+  if (run.status === 'completed' || run.status === 'failed') {
+    items.push({
+      key: `end:${run.id}:${run.status}`,
+      title,
+      body:
+        run.status === 'completed'
+          ? `协同执行已完成${run.verifyOutcome === 'unverified' ? '（未经测试端验收）' : ''}`
+          : `协同执行失败：${(run.error ?? '').slice(0, 80)}`,
+      stepId: null
+    })
+    return items
+  }
+  if (run.status === 'cancelled') return items
+  const approval = run.pendingApproval
+  if (approval) {
+    items.push({
+      key: `approval:${approval.requestId}`,
+      title,
+      body:
+        approval.kind === 'verify_gate'
+          ? '实施已完成，等待确认开测'
+          : approval.kind === 'tier_b_patch'
+            ? `Tier B 方案待审批：${approval.title.replace(/^Tier B 补丁审批：/, '').slice(0, 60)}`
+            : `等待授权：${approval.title.slice(0, 60)}`,
+      stepId: approval.stepId
+    })
+  }
+  const blocker = run.activeBlocker
+  if (blocker && blocker.tier === 'tier_c' && !blocker.leadBriefing && !isLeadBusy(run.id)) {
+    items.push({
+      key: `blocker:${blocker.id}`,
+      title,
+      body: `Tier C 待拍板：${blocker.title.slice(0, 60)}`,
+      stepId: blocker.stepId
+    })
+  }
+  for (const step of run.steps) {
+    if (!step.enabled || step.status !== 'awaiting_manual') continue
+    if (blocker && blocker.stepId === step.id) continue
+    items.push({
+      key: `manual:${step.id}:${step.roundCount ?? 1}`,
+      title,
+      body: `等待你处理：${step.title.slice(0, 60)}`,
+      stepId: step.id
+    })
+  }
+  if (run.budgetPaused) {
+    items.push({ key: `budget:${run.id}`, title, body: '已达到 Token 软预算上限，等待你确认', stepId: null })
+  }
+  return items
 }

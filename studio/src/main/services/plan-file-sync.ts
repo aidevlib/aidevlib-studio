@@ -290,6 +290,12 @@ function buildTaskMetaJson(
     delete base.basis
   }
 
+  if (parsedTask.owner) {
+    base.owner = parsedTask.owner
+  } else if ('owner' in base) {
+    delete base.owner
+  }
+
   const nextSerialized = JSON.stringify(base)
   return {
     metaJson: nextSerialized,

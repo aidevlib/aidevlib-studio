@@ -50,6 +50,8 @@ import type {
   AcceptWorkItemInput,
   AppUpdatePreferencesPatch,
   CompleteTeamManualStepInput,
+  HandbackTeamStepInput,
+  TakeoverTeamStepInput,
   ExportPrototypeHtmlInput,
   LaunchWorkItemExecutionInput,
   PlanSyncResult,
@@ -381,8 +383,12 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
   )
   ipcMain.handle(
     'files:resolveChatPath',
-    (_e, rawTarget: string, projectRoot?: string | null) =>
-      resolveChatFilePath(rawTarget, projectRoot)
+    (
+      _e,
+      rawTarget: string,
+      projectRoot?: string | null,
+      hints?: import('../../shared/chat-path-resolution').ChatPathResolveHints | null
+    ) => resolveChatFilePath(rawTarget, projectRoot, hints)
   )
   ipcMain.handle(
     'files:readLocalPreview',
@@ -1053,6 +1059,12 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
   )
   ipcMain.handle('team:completeManualStep', (_e, input: CompleteTeamManualStepInput) =>
     teamOrchestratorService.completeTeamManualStep(input)
+  )
+  ipcMain.handle('team:takeoverStep', (_e, input: TakeoverTeamStepInput) =>
+    teamOrchestratorService.takeoverTeamStep(input)
+  )
+  ipcMain.handle('team:handbackStep', (_e, input: HandbackTeamStepInput) =>
+    teamOrchestratorService.handbackTeamStep(input)
   )
   ipcMain.handle('team:listChangeLogs', (_e, projectId?: string | null) =>
     teamOrchestratorService.listProjectChangeLogs(projectId)

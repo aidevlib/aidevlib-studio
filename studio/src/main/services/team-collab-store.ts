@@ -28,6 +28,37 @@ const EMPTY_STATE: PersistedTeamCollabState = {
 
 const DEFAULT_MAX_REVIEW_ROUNDS = 3
 
+const DEFAULT_VERIFY_COMMAND_TIMEOUT_SEC = 60
+const MAX_LEAD_POST_EDIT_INSTRUCTION_CHARS = 600
+
+export function normalizeVerifyCommandAllowPrefixes(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    // Keep a trailing space (e.g. `mvn `) meaningful, but drop leading whitespace and newlines.
+    const prefix = item.replace(/[\r\n]/g, '').replace(/^\s+/, '')
+    if (prefix.trim().length < 2 || prefix.length > 60 || seen.has(prefix)) continue
+    seen.add(prefix)
+    result.push(prefix)
+    if (result.length >= 10) break
+  }
+  return result
+}
+
+export function normalizeVerifyCommandTimeoutSec(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_VERIFY_COMMAND_TIMEOUT_SEC
+  return Math.max(30, Math.min(1800, Math.round(raw)))
+}
+
+export function normalizeLeadPostEditInstruction(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  return trimmed.slice(0, MAX_LEAD_POST_EDIT_INSTRUCTION_CHARS)
+}
+
 const MAX_STORED_RUNS = 200
 const MAX_STORED_CHANGELOGS = 400
 
@@ -120,6 +151,11 @@ export class TeamCollabStore {
         enableDeterministicGate: existing.enableDeterministicGate ?? true,
         tokenBudgetSoftLimit: existing.tokenBudgetSoftLimit ?? null,
         maxReviewRounds: existing.maxReviewRounds ?? DEFAULT_MAX_REVIEW_ROUNDS,
+        verifyCommandAllowPrefixes: normalizeVerifyCommandAllowPrefixes(
+          existing.verifyCommandAllowPrefixes
+        ),
+        verifyCommandTimeoutSec: normalizeVerifyCommandTimeoutSec(existing.verifyCommandTimeoutSec),
+        leadPostEditInstruction: normalizeLeadPostEditInstruction(existing.leadPostEditInstruction),
         updatedAt: existing.updatedAt ?? 0
       }
     }
@@ -130,6 +166,9 @@ export class TeamCollabStore {
       enableDeterministicGate: true,
       tokenBudgetSoftLimit: null,
       maxReviewRounds: DEFAULT_MAX_REVIEW_ROUNDS,
+      verifyCommandAllowPrefixes: [],
+      verifyCommandTimeoutSec: DEFAULT_VERIFY_COMMAND_TIMEOUT_SEC,
+      leadPostEditInstruction: null,
       updatedAt: 0
     }
   }
@@ -156,6 +195,18 @@ export class TeamCollabStore {
           : existing.enableDeterministicGate,
       tokenBudgetSoftLimit: nextBudget,
       maxReviewRounds: nextMaxRounds,
+      verifyCommandAllowPrefixes:
+        input.verifyCommandAllowPrefixes !== undefined
+          ? normalizeVerifyCommandAllowPrefixes(input.verifyCommandAllowPrefixes)
+          : existing.verifyCommandAllowPrefixes,
+      verifyCommandTimeoutSec:
+        input.verifyCommandTimeoutSec !== undefined
+          ? normalizeVerifyCommandTimeoutSec(input.verifyCommandTimeoutSec)
+          : existing.verifyCommandTimeoutSec,
+      leadPostEditInstruction:
+        input.leadPostEditInstruction !== undefined
+          ? normalizeLeadPostEditInstruction(input.leadPostEditInstruction)
+          : existing.leadPostEditInstruction,
       updatedAt: Date.now()
     }
     this.state.projectSettings = [

@@ -16,6 +16,14 @@ import type {
   FilePreviewData,
   ResolvedChatPath
 } from '../../shared/ipc-contract'
+import {
+  buildHintCandidatePaths,
+  pathEndsWithSegments,
+  pickBestChatPathMatch,
+  toSearchableSegments,
+  type ChatPathMatchCandidate,
+  type ChatPathResolveHints
+} from '../../shared/chat-path-resolution'
 
 const DEFAULT_HIDDEN_NAMES = new Set([
   '.git',
@@ -34,11 +42,21 @@ const BFS_SKIP_DIRS = new Set([
   'out',
   '.next',
   '.turbo',
-  '__pycache__'
+  '__pycache__',
+  'release',
+  'target',
+  '.venv',
+  'coverage'
 ])
 
-const MAX_BFS_DEPTH = 4
-const MAX_BFS_ENTRIES = 600
+// Bounded fallback search budget for chat file references that are not
+// resolvable relative to the project root (bare names, sub-repo relative paths).
+const MAX_BFS_DEPTH = 8
+const MAX_BFS_ENTRIES = 40_000
+/** Once a match is found, keep scanning only this many more entries to detect duplicates. */
+const MAX_BFS_ENTRIES_AFTER_MATCH = 4_000
+const MAX_BFS_MATCHES = 24
+const MAX_BFS_MS = 1_500
 
 const IMAGE_MIME: Readonly<Record<string, string>> = {
   '.png': 'image/png',
@@ -336,17 +354,33 @@ async function statIfExists(targetPath: string): Promise<{ isDirectory: boolean 
   }
 }
 
-async function findBareFilenameInProject(
+/**
+ * Bounded BFS inside `projectRoot` for a bare filename (`plan.md`) or a relative
+ * path whose root is a nested sub-repo (`.coding/plans/plan.md`). Skips heavy
+ * build/vendor folders and caps depth, entries and wall time.
+ */
+async function findPathInProject(
   projectRoot: string,
-  targetName: string
-): Promise<{ absolutePath: string; isDirectory: boolean } | null> {
+  tailSegments: readonly string[],
+  directoryHints: readonly string[] = []
+): Promise<ChatPathMatchCandidate | null> {
+  const targetName = tailSegments[tailSegments.length - 1]
+  if (!targetName) return null
   const root = resolve(projectRoot)
   const queue: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }]
+  const matches: ChatPathMatchCandidate[] = []
+  const startedAt = Date.now()
   let head = 0
   let visited = 0
-  let dirMatch: string | null = null
+  let firstMatchAt: number | null = null
 
-  while (head < queue.length && visited < MAX_BFS_ENTRIES) {
+  const budgetExhausted = (): boolean =>
+    visited >= MAX_BFS_ENTRIES ||
+    matches.length >= MAX_BFS_MATCHES ||
+    (firstMatchAt !== null && visited - firstMatchAt >= MAX_BFS_ENTRIES_AFTER_MATCH) ||
+    Date.now() - startedAt > MAX_BFS_MS
+
+  while (head < queue.length && !budgetExhausted()) {
     const current = queue[head++]!
     let dirents
     try {
@@ -356,21 +390,26 @@ async function findBareFilenameInProject(
     }
 
     for (const dirent of dirents) {
-      if (visited >= MAX_BFS_ENTRIES) break
+      if (budgetExhausted()) break
       const name = dirent.name
       if (BFS_SKIP_DIRS.has(name)) continue
       visited += 1
 
       const fullPath = join(current.dir, name)
-      if (name === targetName) {
-        const info = await statIfExists(fullPath)
-        if (info) {
-          if (!info.isDirectory) {
-            return { absolutePath: fullPath, isDirectory: false }
-          }
-          if (dirMatch === null) {
-            dirMatch = fullPath
-          }
+      if (
+        name === targetName &&
+        (tailSegments.length === 1 || pathEndsWithSegments(fullPath, tailSegments))
+      ) {
+        try {
+          const info = await stat(fullPath)
+          matches.push({
+            absolutePath: fullPath,
+            isDirectory: info.isDirectory(),
+            mtimeMs: info.mtimeMs
+          })
+          if (firstMatchAt === null) firstMatchAt = visited
+        } catch {
+          // Broken symlink or permission error: ignore
         }
       }
 
@@ -380,10 +419,7 @@ async function findBareFilenameInProject(
     }
   }
 
-  if (dirMatch) {
-    return { absolutePath: dirMatch, isDirectory: true }
-  }
-  return null
+  return pickBestChatPathMatch(matches, directoryHints)
 }
 
 function buildMissingResolvedPath(
@@ -425,7 +461,8 @@ function buildFoundResolvedPath(
 
 export async function resolveChatFilePath(
   rawTarget: string,
-  projectRoot?: string | null
+  projectRoot?: string | null,
+  hints?: ChatPathResolveHints | null
 ): Promise<ResolvedChatPath> {
   try {
     const { cleanPath, startLine, endLine } = parseChatFileReference(rawTarget)
@@ -440,102 +477,70 @@ export async function resolveChatFilePath(
           ? join(homedir(), cleanPath.slice(2))
           : cleanPath
 
+    const found = (absolutePath: string, isDirectory: boolean): ResolvedChatPath =>
+      buildFoundResolvedPath(absolutePath, isDirectory, projectRoot, startLine, endLine)
+
+    // (a) Absolute paths (incl. decoded file:// URLs and `~/`) are taken as-is.
     if (isAbsoluteLikePath(expandedPath)) {
       const directPath = resolve(expandedPath)
       const directStat = await statIfExists(directPath)
-      if (directStat) {
-        return buildFoundResolvedPath(
-          directPath,
-          directStat.isDirectory,
-          projectRoot,
-          startLine,
-          endLine
-        )
-      }
+      if (directStat) return found(directPath, directStat.isDirectory)
       if (/%[0-9A-Fa-f]{2}/.test(expandedPath)) {
         const decodedPath = resolve(safeDecodePath(expandedPath))
         if (decodedPath !== directPath) {
           const decodedStat = await statIfExists(decodedPath)
-          if (decodedStat) {
-            return buildFoundResolvedPath(
-              decodedPath,
-              decodedStat.isDirectory,
-              projectRoot,
-              startLine,
-              endLine
-            )
-          }
+          if (decodedStat) return found(decodedPath, decodedStat.isDirectory)
         }
       }
       return buildMissingResolvedPath(directPath, startLine, endLine)
     }
 
-    if (!projectRoot || !projectRoot.trim()) {
-      return buildMissingResolvedPath('', startLine, endLine)
-    }
-
-    const safeCandidate = resolveSafePath(projectRoot, expandedPath)
-    if (safeCandidate) {
-      const candidateStat = await statIfExists(safeCandidate)
-      if (candidateStat) {
-        return buildFoundResolvedPath(
-          safeCandidate,
-          candidateStat.isDirectory,
-          projectRoot,
-          startLine,
-          endLine
-        )
-      }
-    }
-
+    const hasRoot = Boolean(projectRoot && projectRoot.trim())
+    const root = hasRoot ? projectRoot! : null
+    const variants = [expandedPath]
     if (/%[0-9A-Fa-f]{2}/.test(expandedPath)) {
-      const decodedRel = safeDecodePath(expandedPath)
-      const decodedCandidate = resolveSafePath(projectRoot, decodedRel)
-      if (decodedCandidate && decodedCandidate !== safeCandidate) {
-        const decodedStat = await statIfExists(decodedCandidate)
-        if (decodedStat) {
-          return buildFoundResolvedPath(
-            decodedCandidate,
-            decodedStat.isDirectory,
-            projectRoot,
-            startLine,
-            endLine
-          )
-        }
+      const decoded = safeDecodePath(expandedPath)
+      if (decoded !== expandedPath) variants.push(decoded)
+    }
+
+    // (b) Relative to the thread cwd / project root.
+    if (root) {
+      for (const variant of variants) {
+        const candidate = resolveSafePath(root, variant)
+        if (!candidate) continue
+        const candidateStat = await statIfExists(candidate)
+        if (candidateStat) return found(candidate, candidateStat.isDirectory)
       }
     }
 
-    // Fast bounded BFS fallback for bare filenames (e.g. pelicans-xiangqi.svg)
-    if (
-      !expandedPath.includes('/') &&
-      !expandedPath.includes('\\') &&
-      expandedPath !== '.' &&
-      expandedPath !== '..'
-    ) {
-      const bfsMatch = await findBareFilenameInProject(projectRoot, expandedPath)
-      if (bfsMatch) {
-        return buildFoundResolvedPath(
-          bfsMatch.absolutePath,
-          bfsMatch.isDirectory,
-          projectRoot,
-          startLine,
-          endLine
-        )
+    const searchable = variants
+      .map((variant) => toSearchableSegments(variant))
+      .filter((segments): segments is string[] => segments !== null)
+
+    // (c) Relative to paths / directories mentioned in the message or thread tool calls.
+    const tried = new Set<string>()
+    for (const segments of searchable) {
+      for (const hintPath of buildHintCandidatePaths(segments, hints)) {
+        const candidate = isAbsoluteLikePath(hintPath)
+          ? resolve(hintPath)
+          : hintPath.startsWith('~/')
+            ? join(homedir(), hintPath.slice(2))
+            : root
+              ? resolveSafePath(root, hintPath)
+              : null
+        if (!candidate || tried.has(candidate)) continue
+        tried.add(candidate)
+        const candidateStat = await statIfExists(candidate)
+        if (candidateStat) return found(candidate, candidateStat.isDirectory)
       }
-      if (/%[0-9A-Fa-f]{2}/.test(expandedPath)) {
-        const decodedName = safeDecodePath(expandedPath)
-        if (decodedName !== expandedPath) {
-          const decodedMatch = await findBareFilenameInProject(projectRoot, decodedName)
-          if (decodedMatch) {
-            return buildFoundResolvedPath(
-              decodedMatch.absolutePath,
-              decodedMatch.isDirectory,
-              projectRoot,
-              startLine,
-              endLine
-            )
-          }
-        }
+    }
+
+    // (d) Bounded BFS inside the project root by basename (+ trailing segments for
+    // paths relative to a nested sub-repo), ranked by directory hints then mtime.
+    if (root) {
+      for (const segments of searchable) {
+        const match = await findPathInProject(root, segments, hints?.directoryHints ?? [])
+        if (match) return found(match.absolutePath, match.isDirectory)
       }
     }
 

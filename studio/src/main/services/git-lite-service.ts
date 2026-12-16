@@ -510,6 +510,88 @@ export async function getWorkingDiffStats(
 }
 
 /**
+ * Truncates a multi-line patch to `maxLines`, appending a `…(truncated N lines)` marker.
+ */
+export function truncatePatchLines(patch: string, maxLines: number): string {
+  if (maxLines <= 0) return ''
+  const lines = patch.replace(/\s+$/, '').split('\n')
+  if (lines.length <= maxLines) return lines.join('\n')
+  const kept = lines.slice(0, maxLines)
+  return `${kept.join('\n')}\n…(truncated ${lines.length - maxLines} lines)`
+}
+
+/**
+ * Returns a size-capped unified diff for `files` against `baseCommit` (or HEAD). Untracked files
+ * are rendered as `+++ new file` headers with their first lines. Returns '' outside git repos or
+ * when `files` is empty. Never throws.
+ */
+export async function getWorkingDiffPatch(
+  projectRoot: string,
+  baseCommit: string | null,
+  files: readonly string[],
+  maxLines: number
+): Promise<string> {
+  if (files.length === 0 || maxLines <= 0) return ''
+  if (!(await isInsideGitRepo(projectRoot))) return ''
+  try {
+    const base = baseCommit?.trim() || 'HEAD'
+    const tracked = await runGit(projectRoot, [
+      '-c',
+      'core.quotepath=false',
+      'diff',
+      '--no-renames',
+      '--no-color',
+      base,
+      '--',
+      ...files
+    ]).catch(() => '')
+
+    const porcelain = await runGit(projectRoot, [
+      '-c',
+      'core.quotepath=false',
+      'status',
+      '--porcelain=v1',
+      '-uall',
+      '--',
+      ...files
+    ]).catch(() => '')
+    const topLevel =
+      (await runGit(projectRoot, ['rev-parse', '--show-toplevel']).catch(() => '')).trim() ||
+      projectRoot
+
+    const untrackedSections: string[] = []
+    for (const line of porcelain.split('\n')) {
+      if (!line.startsWith('?? ')) continue
+      const relPath = unquoteGitPath(line.slice(3))
+      if (!relPath || relPath.endsWith('/')) continue
+      try {
+        const info = await stat(join(topLevel, relPath))
+        if (!info.isFile() || info.size > MAX_UNTRACKED_FILE_BYTES) continue
+        const handle = await open(join(topLevel, relPath), 'r')
+        try {
+          const buf = Buffer.alloc(Math.min(info.size, 16 * 1024))
+          await handle.read(buf, 0, buf.length, 0)
+          if (buf.includes(0)) continue
+          const head = buf.toString('utf8').split('\n').slice(0, 40)
+          untrackedSections.push(
+            [`+++ new file: ${relPath}`, ...head.map((l) => `+${l}`)].join('\n')
+          )
+        } finally {
+          await handle.close()
+        }
+      } catch {
+        // Skip unreadable untracked files
+      }
+    }
+
+    const combined = [tracked.trim(), ...untrackedSections].filter(Boolean).join('\n')
+    return truncatePatchLines(combined, maxLines)
+  } catch {
+    return ''
+  }
+}
+
+/**
  * Stages all project changes (`git add -A`), commits with the provided non-empty message,
  * and returns the resulting HEAD commit hash. Never throws.
  */

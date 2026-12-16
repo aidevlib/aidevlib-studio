@@ -1,11 +1,57 @@
-import { useWorkbenchStore } from '@/store/workbench-store'
+import { turnItemStore, useWorkbenchStore } from '@/store/workbench-store'
 import { showToast } from '@/components/ui/toast'
+import {
+  extractChatPathHints,
+  mergeChatPathHints,
+  type ChatPathResolveHints
+} from '@shared/chat-path-resolution'
 
 export type ChatLinkKind = 'web' | 'file' | 'mailto' | 'anchor' | 'unknown'
 
 export interface OpenChatLinkOptions {
   openExternalDirectly?: boolean
   label?: string
+  /** Full text of the message containing the link; directory/path mentions become resolution hints. */
+  contextText?: string
+}
+
+const MAX_TOOL_PATH_HINTS = 200
+
+/**
+ * Collects file paths and cwds from the active thread's tool calls (Read/Write/Edit…),
+ * newest first. Read lazily at click time so streaming renders pay nothing.
+ */
+export function collectActiveThreadToolPathHints(): ChatPathResolveHints {
+  const { activeTurns } = useWorkbenchStore.getState()
+  const knownPaths: string[] = []
+  const directoryHints: string[] = []
+  for (let t = activeTurns.length - 1; t >= 0; t -= 1) {
+    const itemIds = activeTurns[t]?.itemIds ?? []
+    for (let i = itemIds.length - 1; i >= 0; i -= 1) {
+      if (knownPaths.length >= MAX_TOOL_PATH_HINTS) break
+      const item = turnItemStore.get(itemIds[i]!)
+      if (!item || item.kind !== 'tool_call' || !item.meta) continue
+      const filePath = item.meta.filePath
+      if (typeof filePath === 'string' && filePath.trim() && !knownPaths.includes(filePath.trim())) {
+        knownPaths.push(filePath.trim())
+      }
+      const cwd = item.meta.cwd
+      if (typeof cwd === 'string' && cwd.trim() && !directoryHints.includes(cwd.trim())) {
+        directoryHints.push(cwd.trim())
+      }
+    }
+  }
+  return { knownPaths, directoryHints }
+}
+
+function resolveActiveRootPath(): string | null {
+  const { activeProjectId, activeThreadId, threads, projects } = useWorkbenchStore.getState()
+  const threadProjectId = activeThreadId
+    ? (threads.find((t) => t.id === activeThreadId)?.projectId ?? null)
+    : null
+  const projectId = threadProjectId ?? activeProjectId
+  if (!projectId) return null
+  return projects.find((p) => p.id === projectId)?.rootPath ?? null
 }
 
 /**
@@ -288,15 +334,22 @@ export async function openChatLink(
   }
 
   if (kind === 'file') {
-    const { activeProjectId, projects, openFilePreview } = useWorkbenchStore.getState()
-    const activeProject = activeProjectId
-      ? (projects.find((p) => p.id === activeProjectId) ?? null)
-      : null
+    const { openFilePreview } = useWorkbenchStore.getState()
+    let hints: ChatPathResolveHints | null = null
+    try {
+      hints = mergeChatPathHints(
+        extractChatPathHints(opts?.contextText),
+        collectActiveThreadToolPathHints()
+      )
+    } catch {
+      hints = null
+    }
 
     try {
       const resolved = await window.workbenchApi.resolveChatFilePath(
         trimmed,
-        activeProject?.rootPath ?? null
+        resolveActiveRootPath(),
+        hints
       )
       if (resolved.exists && resolved.isDirectory) {
         void window.workbenchApi.openInFinder(resolved.absolutePath)

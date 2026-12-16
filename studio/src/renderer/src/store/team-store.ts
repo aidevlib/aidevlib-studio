@@ -128,6 +128,11 @@ export const useTeamStore = create<TeamState>((set, get) => ({
   },
 
   handleTeamEvent: (event) => {
+    if (event.type === 'team.focus_run') {
+      // Clicked a system notification: open the run detail on the plan tab
+      get().openTeamRunDetail(event.runId, 'plan')
+      return
+    }
     if (event.type === 'team.run_updated') {
       set((state) => mergeRunIntoState(state, event.run))
       return

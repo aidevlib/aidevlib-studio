@@ -51,6 +51,8 @@ const MAX_LOCAL_IMAGE_CACHE = 60
 const InsideLinkContext = createContext(false)
 const InsidePreContext = createContext(false)
 const ImageLightboxContext = createContext<((payload: LightboxPayload) => void) | null>(null)
+/** Stable getter for the whole message text, used as file-path resolution hints on click. */
+const MessageTextContext = createContext<() => string>(() => '')
 
 function extractPlainText(node: React.ReactNode): string {
   if (typeof node === 'string' || typeof node === 'number') {
@@ -105,6 +107,7 @@ function MarkdownAnchor({
   const safeHref = href ?? ''
   const kind = classifyChatHref(safeHref)
   const label = extractPlainText(children).trim() || undefined
+  const getMessageText = useContext(MessageTextContext)
 
   const title =
     kind === 'web'
@@ -121,7 +124,8 @@ function MarkdownAnchor({
     if (!safeHref) return
     void openChatLink(safeHref, {
       openExternalDirectly: e.metaKey || e.ctrlKey,
-      label
+      label,
+      contextText: getMessageText()
     })
   }
 
@@ -163,6 +167,7 @@ function MarkdownCode({
 }: React.HTMLAttributes<HTMLElement>): React.JSX.Element {
   const insidePre = useContext(InsidePreContext)
   const insideLink = useContext(InsideLinkContext)
+  const getMessageText = useContext(MessageTextContext)
   const match = /language-([^\s]+)/.exec(className ?? '')
   const rawText = extractPlainText(children).replace(/\n$/, '')
   const isBlock = insidePre || Boolean(match) || rawText.includes('\n')
@@ -177,7 +182,7 @@ function MarkdownCode({
             if (hasActiveSelection()) return
             e.preventDefault()
             e.stopPropagation()
-            void openChatLink(rawText)
+            void openChatLink(rawText, { contextText: getMessageText() })
           }}
           className="inline cursor-pointer rounded-md bg-[var(--surface-pill)] px-[0.42em] py-[0.14em] font-mono text-[0.86em] text-[var(--text-primary)] underline-offset-3 decoration-dotted select-text transition-[background-color,text-decoration-color] duration-120 hover:bg-[var(--surface-active)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
         >
@@ -469,6 +474,11 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
 }): React.JSX.Element {
   const blocks = useMemo(() => splitTopLevelMarkdownBlocks(content), [content])
   const [lightboxImage, setLightboxImage] = useState<LightboxPayload | null>(null)
+  const contentRef = useRef(content)
+  useEffect(() => {
+    contentRef.current = content
+  }, [content])
+  const getMessageText = useCallback(() => contentRef.current, [])
 
   const handleOpenImage = useCallback((payload: LightboxPayload) => {
     setLightboxImage(payload)
@@ -476,15 +486,17 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
 
   return (
     <ImageLightboxContext.Provider value={handleOpenImage}>
-      <div className={cn('wb-prose', className)}>
-        {blocks.map((block, index) => (
-          <MemoMarkdownBlock
-            key={block.key}
-            content={block.content}
-            streaming={streaming && index === blocks.length - 1}
-          />
-        ))}
-      </div>
+      <MessageTextContext.Provider value={getMessageText}>
+        <div className={cn('wb-prose', className)}>
+          {blocks.map((block, index) => (
+            <MemoMarkdownBlock
+              key={block.key}
+              content={block.content}
+              streaming={streaming && index === blocks.length - 1}
+            />
+          ))}
+        </div>
+      </MessageTextContext.Provider>
       <ImageLightbox
         open={lightboxImage !== null}
         onOpenChange={(nextOpen) => {

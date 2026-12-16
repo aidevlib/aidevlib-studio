@@ -273,6 +273,7 @@ export interface ParsedPlanTask {
   outOfScope?: string
   smokeAcs?: string[]
   basis?: string
+  owner?: 'lead'
 }
 
 export interface ParsedPlanDocument {
@@ -573,6 +574,12 @@ export interface TeamProjectSettings {
   enableDeterministicGate: boolean
   tokenBudgetSoftLimit: number | null
   maxReviewRounds: number
+  /** Extra command prefixes allowed for the 0-token local verify gate (e.g. `mvn `). Blocklist is never relaxed. */
+  verifyCommandAllowPrefixes: string[]
+  /** Timeout for each local verify command, in seconds (30–1800). */
+  verifyCommandTimeoutSec: number
+  /** Extra instruction appended to lead prompts that may write files. Supports {specPath} {implPath} {acceptPath}. */
+  leadPostEditInstruction: string | null
   updatedAt: number
 }
 
@@ -583,6 +590,9 @@ export interface UpdateTeamProjectSettingsInput {
   enableDeterministicGate?: boolean
   tokenBudgetSoftLimit?: number | null
   maxReviewRounds?: number
+  verifyCommandAllowPrefixes?: string[]
+  verifyCommandTimeoutSec?: number
+  leadPostEditInstruction?: string | null
 }
 
 export interface TeamRoleConfig {
@@ -637,11 +647,35 @@ export interface TeamPendingApproval {
   title: string
   command?: string
   detail: string
-  kind?: 'tool_approval' | 'tier_b_patch'
+  kind?: 'tool_approval' | 'tier_b_patch' | 'verify_gate'
   blockerId?: string
   affectedFiles?: string[]
-  options: Array<{ id: string; label: string; kind?: string }>
+  options: Array<{
+    id: string
+    label: string
+    kind?: string
+    description?: string
+    recommended?: boolean
+  }>
+  verifyGate?: TeamVerifyGateSummary
   createdAt: number
+}
+
+export interface TeamVerifyGateSummary {
+  changedFiles: ChangedFileStat[]
+  gateResults: Array<{ stepId: string; stepTitle: string; results: TeamGateCheckResult[] }>
+  scopeViolations: Array<{ stepId: string; stepTitle: string; files: string[] }>
+  uncheckedTasks: Array<{ stepId: string; title: string; status: TeamStepStatus }>
+  totalTokens: number
+  ecoSkippable: boolean
+}
+
+export type TriadVerifyAccess = 'read_only' | 'run_commands'
+
+export interface TriadContextReusePolicy {
+  cacheIdleTtlSec: number
+  maxReuseContextTokens: number
+  reworkDiffMaxLines: number
 }
 
 export interface TriadAutopilotPolicy {
@@ -652,13 +686,21 @@ export interface TriadAutopilotPolicy {
   maxReviewRounds: number
   enforceFileScopeGuard: boolean
   tokenBudgetSoftLimit?: number | null
+  confirmBeforeVerify: boolean
+  strictDirectives: boolean
+  maxDirectiveNudges: number
+  leadBriefTierC: boolean
+  verifyAccess: TriadVerifyAccess
+  contextReuse: TriadContextReusePolicy
 }
 
 export interface StartTriadAutopilotInput {
   projectId: string
   planId: string
   executionMode?: TeamExecutionMode
-  policy?: Partial<TriadAutopilotPolicy>
+  policy?: Partial<Omit<TriadAutopilotPolicy, 'contextReuse'>> & {
+    contextReuse?: Partial<TriadContextReusePolicy>
+  }
   preferredProvider?: ProviderId
   preferredModelId?: string | null
   preferredEffort?: EffortLevel | null
@@ -674,7 +716,18 @@ export interface TriadBlockerEscalation {
   detail: string
   proposalMd?: string
   affectedFiles?: string[]
-  suggestedOptions?: Array<{ id: string; label: string; description?: string }>
+  suggestedOptions?: Array<{
+    id: string
+    label: string
+    description?: string
+    affectedFiles?: string[]
+    risk?: 'low' | 'medium' | 'high'
+    effort?: 'S' | 'M' | 'L'
+  }>
+  rootCause?: string
+  recommendedOptionId?: string
+  /** True while the lead is drafting a read-only Tier C proposal. */
+  leadBriefing?: boolean
   createdAt: number
 }
 
@@ -684,6 +737,16 @@ export interface ResolveTriadBlockerInput {
   action: 'approve_patch' | 'apply_decision' | 'skip_step' | 'manual_takeover'
   decisionText?: string
   selectedOptionId?: string
+  note?: string
+}
+
+export interface TeamQueuedBlocker {
+  stepId: string
+  message: string
+  tier: PlanBlockerTier | null
+  refs?: number[]
+  assistantText: string
+  enqueuedAt: number
 }
 
 export interface TriadAcceptanceOutcome {
@@ -725,6 +788,14 @@ export interface TeamPlanStep {
   autoHealCount?: number
   lastBlockerHash?: string | null
   scopeViolationFiles?: string[]
+  owner?: 'lead' | 'implementer'
+  diffBaseline?: Record<string, { additions: number; deletions: number }> | null
+  directiveNudgeCount?: number
+  verifyGate?: 'pending' | 'approved' | 'deferred' | null
+  forceAiVerify?: boolean
+  takeover?: { active: boolean; startedAt: number; endedAt?: number } | null
+  /** Files approved for this step via a Tier B patch; excluded from its scope guard. */
+  scopeAllowExtra?: string[]
   summary: string
   error: string | null
   startedAt: number | null
@@ -791,6 +862,16 @@ export interface TeamRunRecord {
   autopilotPolicy?: TriadAutopilotPolicy
   activeBlocker?: TriadBlockerEscalation | null
   acceptanceOutcomes?: TriadAcceptanceOutcome[]
+  leadThreadByUnit?: Record<string, string>
+  verifyOutcome?: 'verified' | 'unverified' | 'skipped_eco' | null
+  directiveMissStats?: Array<{
+    provider: ProviderId
+    modelId: string | null
+    misses: number
+    recovered: number
+  }>
+  blockerQueue?: TeamQueuedBlocker[]
+  approvalQueue?: TeamPendingApproval[]
   userPrompt: string
   title: string
   summary: string
@@ -899,6 +980,7 @@ export interface ResolveTeamApprovalInput {
   runId: string
   requestId: string
   optionId: string
+  note?: string
 }
 
 export interface CompleteTeamManualStepInput {
@@ -907,11 +989,24 @@ export interface CompleteTeamManualStepInput {
   note?: string
 }
 
+export interface TakeoverTeamStepInput {
+  runId: string
+  stepId: string
+}
+
+export interface HandbackTeamStepInput {
+  runId: string
+  stepId: string
+  mode: 'mark_done' | 'resume'
+  note?: string
+}
+
 export type TeamStreamEvent =
   | { type: 'team.run_updated'; run: TeamRunRecord }
   | { type: 'team.run_deleted'; projectId: string; runId: string }
   | { type: 'team.roles_updated'; projectId: string; configs: TeamRoleConfig[] }
   | { type: 'team.project_settings_updated'; settings: TeamProjectSettings }
+  | { type: 'team.focus_run'; runId: string; stepId?: string | null }
   | { type: 'team.changelog_added'; entry: ProjectChangeLogRecord }
 
 export interface WorkbenchApi {
@@ -992,7 +1087,11 @@ export interface WorkbenchApi {
     includeHidden?: boolean
   ): Promise<DirectoryEntry[]>
   readFilePreview(projectPath: string, relativePath: string): Promise<FilePreviewData>
-  resolveChatFilePath(rawTarget: string, projectRoot?: string | null): Promise<ResolvedChatPath>
+  resolveChatFilePath(
+    rawTarget: string,
+    projectRoot?: string | null,
+    hints?: import('./chat-path-resolution').ChatPathResolveHints | null
+  ): Promise<ResolvedChatPath>
   readLocalFilePreview(
     absolutePath: string,
     projectRoot?: string | null
@@ -1144,6 +1243,8 @@ export interface WorkbenchApi {
   deleteTeamRun(runId: string): Promise<void>
   resolveTeamApproval(input: ResolveTeamApprovalInput): Promise<boolean>
   completeTeamManualStep(input: CompleteTeamManualStepInput): Promise<TeamRunRecord | null>
+  takeoverTeamStep(input: TakeoverTeamStepInput): Promise<TeamRunRecord | null>
+  handbackTeamStep(input: HandbackTeamStepInput): Promise<TeamRunRecord | null>
   listProjectChangeLogs(projectId?: string | null): Promise<ProjectChangeLogRecord[]>
   recordQuickDelivery(input: RecordQuickDeliveryInput): Promise<RecordQuickDeliveryResult>
   onTeamEvent(listener: (event: TeamStreamEvent) => void): () => void

@@ -77,8 +77,8 @@ const workbenchApi: WorkbenchApi = {
     ipcRenderer.invoke('fs:listDirectory', projectPath, relativeDir, includeHidden),
   readFilePreview: (projectPath, relativePath) =>
     ipcRenderer.invoke('fs:readFilePreview', projectPath, relativePath),
-  resolveChatFilePath: (rawTarget, projectRoot) =>
-    ipcRenderer.invoke('files:resolveChatPath', rawTarget, projectRoot),
+  resolveChatFilePath: (rawTarget, projectRoot, hints) =>
+    ipcRenderer.invoke('files:resolveChatPath', rawTarget, projectRoot, hints),
   readLocalFilePreview: (absolutePath, projectRoot) =>
     ipcRenderer.invoke('files:readLocalPreview', absolutePath, projectRoot),
 
@@ -228,6 +228,8 @@ const workbenchApi: WorkbenchApi = {
   deleteTeamRun: (runId) => ipcRenderer.invoke('team:deleteRun', runId),
   resolveTeamApproval: (input) => ipcRenderer.invoke('team:resolveApproval', input),
   completeTeamManualStep: (input) => ipcRenderer.invoke('team:completeManualStep', input),
+  takeoverTeamStep: (input) => ipcRenderer.invoke('team:takeoverStep', input),
+  handbackTeamStep: (input) => ipcRenderer.invoke('team:handbackStep', input),
   listProjectChangeLogs: (projectId) => ipcRenderer.invoke('team:listChangeLogs', projectId),
   recordQuickDelivery: (input) => ipcRenderer.invoke('team:recordQuickDelivery', input),
   onTeamEvent: (listener) => {

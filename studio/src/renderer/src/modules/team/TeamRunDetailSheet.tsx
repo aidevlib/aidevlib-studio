@@ -8,6 +8,8 @@ import {
   ChevronDown,
   ChevronRight,
   Circle,
+  ExternalLink,
+  MessageSquare,
   Coins,
   FileDiff,
   FolderKanban,
@@ -131,6 +133,20 @@ function TeamRunDetailContent({
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({})
   const [boardDraft, setBoardDraft] = useState('')
   const [boardTargetHandle, setBoardTargetHandle] = useState<string | null>(null)
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
+  // Selections are keyed by the request / blocker they belong to, so they reset without effects
+  const [approvalNoteState, setApprovalNoteState] = useState<{ key: string | null; value: string }>({
+    key: null,
+    value: ''
+  })
+  const [approvalOptionState, setApprovalOptionState] = useState<{ key: string | null; value: string | null }>({
+    key: null,
+    value: null
+  })
+  const [blockerOptionState, setBlockerOptionState] = useState<{ key: string | null; value: string | null }>({
+    key: null,
+    value: null
+  })
 
   const toggleStepExpanded = (stepId: string): void => {
     setExpandedSteps((prev) => ({ ...prev, [stepId]: !prev[stepId] }))
@@ -187,6 +203,105 @@ function TeamRunDetailContent({
 
   const canEditPlan =
     run.status === 'awaiting_run' || run.status === 'failed' || run.status === 'cancelled'
+
+  // T10.5: role swimlanes for triad runs (display only, D1)
+  const stepGroups = useMemo((): Array<{ key: string; label: string | null; steps: TeamPlanStep[] }> => {
+    if (!run.triadBundle) return [{ key: 'all', label: null, steps: run.steps }]
+    const lead = run.steps.filter((s) => s.teamSlot === 'coordinator')
+    const tester = run.steps.filter((s) => s.teamSlot === 'tester' || s.teamSlot === 'reviewer')
+    const impl = run.steps.filter((s) => !lead.includes(s) && !tester.includes(s))
+    return [
+      { key: 'lead', label: '主控', steps: lead },
+      { key: 'impl', label: '实施', steps: impl },
+      { key: 'tester', label: '测试', steps: tester }
+    ].filter((g) => g.steps.length > 0)
+  }, [run.triadBundle, run.steps])
+
+  const queuedCount = (run.blockerQueue?.length ?? 0) + (run.approvalQueue?.length ?? 0)
+  const leadThreadIds = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          [run.coordinatorThreadId, ...Object.values(run.leadThreadByUnit ?? {})].filter(
+            (id): id is string => Boolean(id)
+          )
+        )
+      ),
+    [run.coordinatorThreadId, run.leadThreadByUnit]
+  )
+
+  // Structured approval options (Tier B lead-decision) default to the recommended one
+  const approvalHasStructuredOptions = Boolean(
+    run.pendingApproval?.options.some((o) => o.id.startsWith('approve_patch:'))
+  )
+  const pendingRequestId = run.pendingApproval?.requestId ?? null
+  const approvalNoteDraft = approvalNoteState.key === pendingRequestId ? approvalNoteState.value : ''
+  const setApprovalNoteDraft = (value: string): void =>
+    setApprovalNoteState({ key: pendingRequestId, value })
+  const selectedApprovalOption =
+    approvalOptionState.key === pendingRequestId
+      ? approvalOptionState.value
+      : (run.pendingApproval?.options.find((o) => o.recommended)?.id ?? null)
+  const setSelectedApprovalOption = (value: string | null): void =>
+    setApprovalOptionState({ key: pendingRequestId, value })
+  const activeBlockerId = run.activeBlocker?.id ?? null
+  const selectedBlockerOption =
+    blockerOptionState.key === activeBlockerId
+      ? blockerOptionState.value
+      : (run.activeBlocker?.recommendedOptionId ?? null)
+  const setSelectedBlockerOption = (value: string | null): void =>
+    setBlockerOptionState({ key: activeBlockerId, value })
+
+  const handleOpenThread = async (threadId: string): Promise<void> => {
+    try {
+      const ws = useWorkbenchStore.getState()
+      if (!ws.threads.some((t) => t.id === threadId)) {
+        const list = await window.workbenchApi.listThreads(run.projectId)
+        const found = list.find((t) => t.id === threadId)
+        if (!found) {
+          showToast('未找到该会话（可能已被删除）', 'error')
+          return
+        }
+        ws.upsertThreadRecord(found)
+      }
+      onClose()
+      await useWorkbenchStore.getState().selectThread(threadId)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '打开会话失败', 'error')
+    }
+  }
+
+  const handleTakeover = async (stepId: string): Promise<void> => {
+    if (busyAction) return
+    setBusyAction(`takeover:${stepId}`)
+    try {
+      await window.workbenchApi.takeoverTeamStep({ runId: run.id, stepId })
+      showToast('已接管该步骤，编排器暂停其自动流转', 'success')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '接管失败', 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleHandback = async (stepId: string, mode: 'mark_done' | 'resume'): Promise<void> => {
+    if (busyAction) return
+    setBusyAction(`handback:${mode}:${stepId}`)
+    try {
+      await window.workbenchApi.handbackTeamStep({
+        runId: run.id,
+        stepId,
+        mode,
+        note: manualNoteDraft.trim() || undefined
+      })
+      setManualNoteDraft('')
+      showToast(mode === 'mark_done' ? '已交回并标记完成' : '已交回 AI 继续执行', 'success')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '交回失败', 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }
 
   const handleStepPatch = async (
     stepId: string,
@@ -301,7 +416,8 @@ function TeamRunDetailContent({
       await resolveTeamApproval({
         runId: run.id,
         requestId: run.pendingApproval.requestId,
-        optionId
+        optionId,
+        ...(approvalNoteDraft.trim() ? { note: approvalNoteDraft.trim() } : {})
       })
       showToast('已提交授权决定', 'success')
     } catch (err) {
@@ -330,23 +446,37 @@ function TeamRunDetailContent({
   }
 
   const handleResolveTierCBlocker = async (
-    action: 'apply_decision' | 'skip_step'
+    action: 'apply_decision' | 'skip_step' | 'manual_takeover'
   ): Promise<void> => {
     if (!run.activeBlocker || busyAction) return
-    if (action === 'apply_decision' && !blockerDecisionDraft.trim()) return
+    const hasOptions = (run.activeBlocker.suggestedOptions?.length ?? 0) > 0
+    if (
+      action === 'apply_decision' &&
+      !blockerDecisionDraft.trim() &&
+      !(hasOptions && selectedBlockerOption)
+    ) {
+      return
+    }
     setBusyAction(`blocker:${action}`)
     try {
       await resolveTriadBlocker({
         runId: run.id,
         blockerId: run.activeBlocker.id,
         action,
-        ...(action === 'apply_decision' ? { decisionText: blockerDecisionDraft.trim() } : {})
+        ...(action === 'apply_decision'
+          ? {
+              ...(blockerDecisionDraft.trim() ? { decisionText: blockerDecisionDraft.trim() } : {}),
+              ...(hasOptions && selectedBlockerOption ? { selectedOptionId: selectedBlockerOption } : {})
+            }
+          : {})
       })
       setBlockerDecisionDraft('')
       showToast(
         action === 'apply_decision'
           ? '已提交拍板结论，主控正在修订文档并恢复下游'
-          : '已跳过该阻塞步骤',
+          : action === 'manual_takeover'
+            ? '已转为你手动处理，完成后点击「我已改完，继续」'
+            : '已跳过该阻塞步骤',
         'success'
       )
     } catch (err) {
@@ -356,293 +486,7 @@ function TeamRunDetailContent({
     }
   }
 
-  return (
-    <>
-      <SheetHeader showClose>
-        <div className="flex flex-wrap items-center gap-1.5">
-          <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)]">
-            <Users className="size-3 text-[var(--text-secondary)]" />
-            /team
-          </span>
-          <span className={cn('rounded-md px-1.5 py-0.5 text-[11px] font-medium', kindMeta.pillClass)}>
-            {kindMeta.label}
-          </span>
-          <span
-            className={cn(
-              'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium',
-              statusMeta.pillClass
-            )}
-          >
-            {(run.status === 'planning' || run.status === 'running') && (
-              <Loader2 className="size-3 animate-spin" />
-            )}
-            {statusMeta.label}
-          </span>
-          <span
-            className={cn(
-              'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium',
-              TEAM_EXECUTION_MODE_META[run.executionMode ?? 'confirm'].pillClass
-            )}
-          >
-            {run.executionMode === 'auto' && <Zap className="size-3" />}
-            {TEAM_EXECUTION_MODE_META[run.executionMode ?? 'confirm'].shortLabel}
-          </span>
-          <span
-            className={cn(
-              'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium',
-              TEAM_COST_PROFILE_META[run.costProfile ?? 'balanced'].pillClass
-            )}
-          >
-            {run.costProfile === 'eco' && <Leaf className="size-3" />}
-            {TEAM_COST_PROFILE_META[run.costProfile ?? 'balanced'].shortLabel}
-          </span>
-          {(run.totalUsage?.totalTokens ?? 0) > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
-              <Coins className="size-3 text-[var(--text-tertiary)]" />
-              <span>{formatTokenCount(run.totalUsage?.totalTokens)} tok</span>
-              {formatCacheHitRate(run.totalUsage) && (
-                <span className="text-emerald-600 dark:text-emerald-400">
-                  · {formatCacheHitRate(run.totalUsage)}
-                </span>
-              )}
-            </span>
-          )}
-          {(run.gateChecksSavedAiTurns ?? 0) > 0 && (
-            <span className="inline-flex items-center gap-1 rounded-md bg-teal-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-teal-700 dark:bg-teal-500/20 dark:text-teal-300">
-              <ShieldCheck className="size-3" />
-              0-Token 门禁省 {run.gateChecksSavedAiTurns} 轮 AI
-            </span>
-          )}
-          {(run.reviewRoundCount ?? 0) > 0 && (
-            <span className="rounded-md bg-rose-500/10 px-1.5 py-0.5 text-[11px] font-medium text-rose-700 dark:bg-rose-500/18 dark:text-rose-300">
-              打回修复 {run.reviewRoundCount}/{run.maxReviewRounds ?? 3} 轮
-            </span>
-          )}
-          <span className="text-[11px] text-[var(--text-tertiary)]">
-            创建于 {formatShortDateTime(run.createdAt)}
-          </span>
-        </div>
-        <SheetTitle className="mt-1">{run.title}</SheetTitle>
-      </SheetHeader>
-
-      <Tabs
-        value={activeTab}
-        onValueChange={(val) => onTabChange(val as TeamDetailTab)}
-        className="flex min-h-0 flex-1 flex-col"
-      >
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-whisper)] px-4 py-2">
-          <TabsList size="sm" variant="pill">
-            <TabsTab value="plan">
-              实施计划 ({completedCount}/{enabledSteps.length})
-            </TabsTab>
-            <TabsTab value="board">
-              协同板 ({run.boardMessages.length})
-            </TabsTab>
-            <TabsTab value="delivery">
-              改动与交付 ({run.changedFiles.length})
-            </TabsTab>
-          </TabsList>
-        </div>
-
-        {/* Tab 1: Plan & Per-Step Role/CLI/Model Controls */}
-        <TabsPanel value="plan" className="min-h-0 flex-1 overflow-hidden">
-          <SheetBody className="h-full space-y-0">
-            {/* Active Runtime CLI Approval Gate */}
-            {run.pendingApproval && (
-              <div className="-mx-4 -mt-4 mb-4 border-b border-[var(--border-whisper)] bg-amber-500/[0.08] px-4 py-3.5 dark:bg-amber-500/[0.14]">
-                <div className="flex items-start gap-2.5">
-                  <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-semibold text-amber-800 dark:text-amber-200">
-                      待授权操作 · {run.pendingApproval.roleName}（
-                      {PROVIDER_DISPLAY_NAMES[run.pendingApproval.provider]}）
-                    </div>
-                    <p className="mt-0.5 text-xs font-medium text-[var(--text-primary)]">
-                      {run.pendingApproval.title}
-                    </p>
-                    {run.pendingApproval.detail && (
-                      <pre className="mt-1.5 max-h-40 overflow-auto rounded-lg bg-[var(--surface-canvas)]/85 px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)]">
-                        {run.pendingApproval.detail}
-                      </pre>
-                    )}
-                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                      {run.pendingApproval.options.map((opt) => (
-                        <Button
-                          key={opt.id}
-                          variant={(opt.kind ?? '').startsWith('allow') ? 'primary' : 'ghost'}
-                          size="sm"
-                          disabled={busyAction !== null}
-                          onClick={() => void handleResolveApproval(opt.id)}
-                        >
-                          {opt.label}
-                        </Button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Active Tier C Triad Blocker Decision Gate */}
-            {!run.pendingApproval && run.activeBlocker && run.activeBlocker.tier === 'tier_c' && (
-              <div className="-mx-4 -mt-4 mb-4 border-b border-[var(--border-whisper)] bg-amber-500/[0.08] px-4 py-3.5 dark:bg-amber-500/[0.14]">
-                <div className="flex items-start gap-2.5">
-                  <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <div className="min-w-0 flex-1 space-y-2">
-                    <div className="text-xs font-semibold text-amber-800 dark:text-amber-200">
-                      Tier C 阻断待拍板 · {run.activeBlocker.stepTitle}
-                    </div>
-                    <p className="text-xs font-medium text-[var(--text-primary)]">
-                      {run.activeBlocker.title}
-                    </p>
-                    {run.activeBlocker.detail && (
-                      <p className="whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-secondary)]">
-                        {run.activeBlocker.detail}
-                      </p>
-                    )}
-                    <div className="-m-1 p-1">
-                      <input
-                        type="text"
-                        value={blockerDecisionDraft}
-                        onChange={(e) => setBlockerDecisionDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                          if (e.key === 'Enter' && blockerDecisionDraft.trim()) {
-                            e.preventDefault()
-                            void handleResolveTierCBlocker('apply_decision')
-                          }
-                        }}
-                        placeholder="输入你的拍板决定，主控将按此更新三件套契约与实施计划…"
-                        className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
-                      />
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        disabled={!blockerDecisionDraft.trim() || busyAction !== null}
-                        onClick={() => void handleResolveTierCBlocker('apply_decision')}
-                      >
-                        {busyAction === 'blocker:apply_decision' ? (
-                          <Loader2 className="size-3.5 animate-spin" />
-                        ) : (
-                          <Check className="size-3.5" />
-                        )}
-                        确认拍板并修订
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleResolveTierCBlocker('skip_step')}
-                      >
-                        跳过此步
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Active Manual Action Gate */}
-            {!run.pendingApproval && !run.activeBlocker && manualWaitingStep && (
-              <div className="-mx-4 -mt-4 mb-4 border-b border-[var(--border-whisper)] bg-amber-500/[0.08] px-4 py-3.5 dark:bg-amber-500/[0.14]">
-                <div className="flex items-start gap-2.5">
-                  <Hand className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <div className="min-w-0 flex-1 space-y-2">
-                    <div className="text-xs font-semibold text-amber-800 dark:text-amber-200">
-                      待手动确认 · 步骤 #{manualWaitingStep.order}：{manualWaitingStep.title}
-                    </div>
-                    <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-                      {manualWaitingStep.manualInstruction || manualWaitingStep.description}
-                    </p>
-                    <div className="-m-1 p-1">
-                      <input
-                        type="text"
-                        value={manualNoteDraft}
-                        onChange={(e) => setManualNoteDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                          if (e.key === 'Enter') {
-                            e.preventDefault()
-                            void handleCompleteManual(manualWaitingStep.id)
-                          }
-                        }}
-                        placeholder="可选：填写手动操作备注或回执信息…"
-                        className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
-                      />
-                    </div>
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      disabled={busyAction !== null}
-                      onClick={() => void handleCompleteManual(manualWaitingStep.id)}
-                    >
-                      {busyAction === `manual:${manualWaitingStep.id}` ? (
-                        <Loader2 className="size-3.5 animate-spin" />
-                      ) : (
-                        <Check className="size-3.5" />
-                      )}
-                      我已完成，继续执行
-                    </Button>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Prompt & Overview */}
-            <SheetSection heading="原始需求与协同策略">
-              <p className="text-xs leading-relaxed text-[var(--text-primary)]">{run.userPrompt}</p>
-              {run.summary && (
-                <p className="text-xs leading-relaxed text-[var(--text-secondary)]">{run.summary}</p>
-              )}
-              {run.sharedContextPack && (
-                <div className="rounded-lg bg-sky-500/[0.06] px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)] dark:bg-sky-500/[0.11]">
-                  <div className="mb-0.5 font-medium text-sky-700 dark:text-sky-300">
-                    强脑共享蓝图上下文（下游直接复用，省重复搜仓 Token）
-                  </div>
-                  <div className="whitespace-pre-wrap">{run.sharedContextPack}</div>
-                </div>
-              )}
-              <div className="flex flex-wrap items-center gap-3 pt-1 text-[11px] text-[var(--text-tertiary)]">
-                <span>
-                  规划总控：{PROVIDER_DISPLAY_NAMES[run.coordinatorProvider]} ·{' '}
-                  {formatShortModel(run.coordinatorModelId)}
-                </span>
-                {run.complexity && <span>复杂度：{run.complexity} 级</span>}
-                <span>
-                  {run.enableDeterministicGate !== false
-                    ? '0-Token 本地门禁已启用'
-                    : '本地门禁已关闭'}
-                </span>
-              </div>
-            </SheetSection>
-
-            {/* Step List */}
-            <SheetSection
-              heading={`实施步骤 (${enabledSteps.length} 项生效)`}
-              action={
-                canEditPlan ? (
-                  <span className="text-[11px] text-[var(--text-tertiary)]">
-                    启动前可逐项改配角色、Agent CLI 与模型
-                  </span>
-                ) : undefined
-              }
-            >
-              {run.steps.length === 0 ? (
-                <div className="flex items-center gap-2 py-4 text-xs text-[var(--text-tertiary)]">
-                  {run.status === 'planning' ? (
-                    <>
-                      <Loader2 className="size-3.5 animate-spin text-blue-500" />
-                      <span>规划总控正在分析代码仓库并生成实施步骤…</span>
-                    </>
-                  ) : (
-                    <span>暂无实施步骤</span>
-                  )}
-                </div>
-              ) : (
-                <div className="divide-y divide-[var(--border-whisper)]">
-                  {run.steps.map((step) => {
+  const renderStep = (step: TeamPlanStep): React.JSX.Element => {
                     const stepEditable =
                       (canEditPlan && step.status !== 'completed') || step.status === 'pending'
                     const canHotSwitchModel =
@@ -728,8 +572,30 @@ function TeamRunDetailContent({
                                   </span>
                                 )}
                                 <span className={cn('text-[11px] font-medium', stepStatusMeta.textClass)}>
-                                  {stepStatusMeta.label}
+                                  {step.takeover?.active ? '已接管' : stepStatusMeta.label}
                                 </span>
+                                {step.status === 'running' && !step.takeover?.active && (
+                                  <button
+                                    type="button"
+                                    disabled={busyAction !== null}
+                                    onClick={() => void handleTakeover(step.id)}
+                                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:opacity-50"
+                                  >
+                                    <Hand className="size-3" />
+                                    接管
+                                  </button>
+                                )}
+                                {step.threadId && (
+                                  <button
+                                    type="button"
+                                    title="打开该步骤的完整会话"
+                                    onClick={() => void handleOpenThread(step.threadId!)}
+                                    className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                                  >
+                                    <ExternalLink className="size-3" />
+                                    打开会话
+                                  </button>
+                                )}
                               </div>
                             </div>
 
@@ -955,6 +821,639 @@ function TeamRunDetailContent({
                             )}
                           </div>
                         </div>
+                      </div>
+    )
+  }
+
+  return (
+    <>
+      <SheetHeader showClose>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)]">
+            <Users className="size-3 text-[var(--text-secondary)]" />
+            /team
+          </span>
+          <span className={cn('rounded-md px-1.5 py-0.5 text-[11px] font-medium', kindMeta.pillClass)}>
+            {kindMeta.label}
+          </span>
+          <span
+            className={cn(
+              'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium',
+              statusMeta.pillClass
+            )}
+          >
+            {(run.status === 'planning' || run.status === 'running') && (
+              <Loader2 className="size-3 animate-spin" />
+            )}
+            {statusMeta.label}
+          </span>
+          <span
+            className={cn(
+              'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium',
+              TEAM_EXECUTION_MODE_META[run.executionMode ?? 'confirm'].pillClass
+            )}
+          >
+            {run.executionMode === 'auto' && <Zap className="size-3" />}
+            {TEAM_EXECUTION_MODE_META[run.executionMode ?? 'confirm'].shortLabel}
+          </span>
+          <span
+            className={cn(
+              'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium',
+              TEAM_COST_PROFILE_META[run.costProfile ?? 'balanced'].pillClass
+            )}
+          >
+            {run.costProfile === 'eco' && <Leaf className="size-3" />}
+            {TEAM_COST_PROFILE_META[run.costProfile ?? 'balanced'].shortLabel}
+          </span>
+          {(run.totalUsage?.totalTokens ?? 0) > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+              <Coins className="size-3 text-[var(--text-tertiary)]" />
+              <span>{formatTokenCount(run.totalUsage?.totalTokens)} tok</span>
+              {formatCacheHitRate(run.totalUsage) && (
+                <span className="text-emerald-600 dark:text-emerald-400">
+                  · {formatCacheHitRate(run.totalUsage)}
+                </span>
+              )}
+            </span>
+          )}
+          {(run.gateChecksSavedAiTurns ?? 0) > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-md bg-teal-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-teal-700 dark:bg-teal-500/20 dark:text-teal-300">
+              <ShieldCheck className="size-3" />
+              0-Token 门禁省 {run.gateChecksSavedAiTurns} 轮 AI
+            </span>
+          )}
+          {(run.reviewRoundCount ?? 0) > 0 && (
+            <span className="rounded-md bg-rose-500/10 px-1.5 py-0.5 text-[11px] font-medium text-rose-700 dark:bg-rose-500/18 dark:text-rose-300">
+              打回修复 {run.reviewRoundCount}/{run.maxReviewRounds ?? 3} 轮
+            </span>
+          )}
+          {run.verifyOutcome && (
+            <span
+              className={cn(
+                'rounded-md px-1.5 py-0.5 text-[11px] font-medium',
+                run.verifyOutcome === 'verified'
+                  ? 'bg-teal-500/12 text-teal-700 dark:bg-teal-500/20 dark:text-teal-300'
+                  : run.verifyOutcome === 'skipped_eco'
+                    ? 'bg-[var(--surface-pill)] text-[var(--text-secondary)]'
+                    : 'bg-rose-500/10 text-rose-700 dark:bg-rose-500/18 dark:text-rose-300'
+              )}
+            >
+              {run.verifyOutcome === 'verified'
+                ? '已验收'
+                : run.verifyOutcome === 'skipped_eco'
+                  ? '省流跳过验收'
+                  : '未验收'}
+            </span>
+          )}
+          {leadThreadIds.length > 0 && (
+            <DropdownMenu>
+              <DropdownMenuTrigger
+                render={
+                  <button
+                    type="button"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                  >
+                    <MessageSquare className="size-3" />
+                    主控会话{leadThreadIds.length > 1 ? ` ${leadThreadIds.length}` : ''}
+                    <ChevronDown className="size-3 opacity-70" />
+                  </button>
+                }
+              />
+              <DropdownMenuContent side="bottom" align="start">
+                <DropdownMenuLabel>打开主控会话</DropdownMenuLabel>
+                {leadThreadIds.map((threadId, idx) => {
+                  const unit = Object.entries(run.leadThreadByUnit ?? {}).find(([, tid]) => tid === threadId)?.[0]
+                  return (
+                    <DropdownMenuItem key={threadId} onClick={() => void handleOpenThread(threadId)}>
+                      <span className="flex-1 truncate">
+                        {threadId === run.coordinatorThreadId && idx === 0 ? '主控（最近）' : `主控会话 ${idx + 1}`}
+                      </span>
+                      {unit && (
+                        <span className="font-mono text-[10.5px] text-[var(--text-tertiary)]">{unit}</span>
+                      )}
+                    </DropdownMenuItem>
+                  )
+                })}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+          <span className="text-[11px] text-[var(--text-tertiary)]">
+            创建于 {formatShortDateTime(run.createdAt)}
+          </span>
+        </div>
+        <SheetTitle className="mt-1">{run.title}</SheetTitle>
+      </SheetHeader>
+
+      <Tabs
+        value={activeTab}
+        onValueChange={(val) => onTabChange(val as TeamDetailTab)}
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-whisper)] px-4 py-2">
+          <TabsList size="sm" variant="pill">
+            <TabsTab value="plan">
+              实施计划 ({completedCount}/{enabledSteps.length})
+            </TabsTab>
+            <TabsTab value="board">
+              协同板 ({run.boardMessages.length})
+            </TabsTab>
+            <TabsTab value="delivery">
+              改动与交付 ({run.changedFiles.length})
+            </TabsTab>
+          </TabsList>
+        </div>
+
+        {/* Tab 1: Plan & Per-Step Role/CLI/Model Controls */}
+        <TabsPanel value="plan" className="min-h-0 flex-1 overflow-hidden">
+          <SheetBody className="h-full space-y-0">
+            {/* Active Runtime CLI Approval Gate (tool approval / Tier B plan / verify gate) */}
+            {run.pendingApproval && (
+              <div className="-mx-4 -mt-4 mb-4 border-b border-[var(--border-whisper)] bg-amber-500/[0.08] px-4 py-3.5 dark:bg-amber-500/[0.14]">
+                <div className="flex items-start gap-2.5">
+                  <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
+                      <span>
+                        {run.pendingApproval.kind === 'verify_gate'
+                          ? '开测确认'
+                          : run.pendingApproval.kind === 'tier_b_patch'
+                            ? 'Tier B 方案审批'
+                            : '待授权操作'}{' '}
+                        · {run.pendingApproval.roleName}（
+                        {PROVIDER_DISPLAY_NAMES[run.pendingApproval.provider]}）
+                      </span>
+                      {queuedCount > 0 && (
+                        <span className="rounded bg-amber-500/14 px-1.5 py-0.5 text-[10.5px] font-medium">
+                          另有 {queuedCount} 项排队
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs font-medium text-[var(--text-primary)]">
+                      {run.pendingApproval.title}
+                    </p>
+
+                    {run.pendingApproval.kind === 'verify_gate' && run.pendingApproval.verifyGate ? (
+                      <div className="space-y-1.5 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+                        <div>
+                          <span className="font-medium text-[var(--text-primary)]">
+                            变更文件 {run.pendingApproval.verifyGate.changedFiles.length} 个：
+                          </span>
+                          <span className="font-mono">
+                            {run.pendingApproval.verifyGate.changedFiles
+                              .slice(0, 12)
+                              .map((f) => `${f.path} (+${f.additions}/-${f.deletions})`)
+                              .join('，')}
+                            {run.pendingApproval.verifyGate.changedFiles.length > 12
+                              ? ` +${run.pendingApproval.verifyGate.changedFiles.length - 12}`
+                              : ''}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="font-medium text-[var(--text-primary)]">本地门禁：</span>
+                          {run.pendingApproval.verifyGate.gateResults.length === 0
+                            ? '未配置'
+                            : run.pendingApproval.verifyGate.gateResults
+                                .map(
+                                  (g) =>
+                                    `${g.stepTitle} ${g.results.every((r) => r.passed) ? '通过' : '未通过'}`
+                                )
+                                .join('；')}
+                        </div>
+                        {run.pendingApproval.verifyGate.scopeViolations.length > 0 && (
+                          <div className="text-rose-700 dark:text-rose-300">
+                            <span className="font-medium">越界文件：</span>
+                            {run.pendingApproval.verifyGate.scopeViolations
+                              .map((v) => `${v.stepTitle} → ${v.files.join(', ')}`)
+                              .join('；')}
+                          </div>
+                        )}
+                        {run.pendingApproval.verifyGate.uncheckedTasks.length > 0 && (
+                          <div>
+                            <span className="font-medium text-[var(--text-primary)]">未完成实施项：</span>
+                            {run.pendingApproval.verifyGate.uncheckedTasks.map((t) => t.title).join('，')}
+                          </div>
+                        )}
+                        <div>
+                          <span className="font-medium text-[var(--text-primary)]">累计 Token：</span>
+                          {formatTokenCount(run.pendingApproval.verifyGate.totalTokens)}
+                        </div>
+                      </div>
+                    ) : (
+                      run.pendingApproval.detail && (
+                        <pre className="max-h-40 overflow-auto rounded-lg bg-[var(--surface-canvas)]/85 px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)]">
+                          {run.pendingApproval.detail}
+                        </pre>
+                      )
+                    )}
+
+                    {approvalHasStructuredOptions && (
+                      <div className="divide-y divide-[var(--border-whisper)]">
+                        {run.pendingApproval.options
+                          .filter((o) => o.id.startsWith('approve_patch:'))
+                          .map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => setSelectedApprovalOption(opt.id)}
+                              className={cn(
+                                'flex w-full cursor-pointer flex-col items-start gap-0.5 rounded-lg px-2 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
+                                selectedApprovalOption === opt.id
+                                  ? 'bg-[var(--surface-active)]'
+                                  : 'hover:bg-[var(--surface-hover)]'
+                              )}
+                            >
+                              <span className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
+                                {selectedApprovalOption === opt.id ? (
+                                  <CheckCircle2 className="size-3.5 shrink-0" />
+                                ) : (
+                                  <Circle className="size-3.5 shrink-0 text-[var(--text-tertiary)]" />
+                                )}
+                                {opt.label}
+                                {opt.recommended && (
+                                  <span className="rounded bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 dark:bg-teal-500/20 dark:text-teal-300">
+                                    推荐
+                                  </span>
+                                )}
+                              </span>
+                              {opt.description && (
+                                <span className="pl-5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                                  {opt.description}
+                                </span>
+                              )}
+                            </button>
+                          ))}
+                      </div>
+                    )}
+
+                    {(approvalHasStructuredOptions || run.pendingApproval.kind === 'verify_gate') && (
+                      <div className="-m-1 p-1">
+                        <input
+                          type="text"
+                          value={approvalNoteDraft}
+                          onChange={(e) => setApprovalNoteDraft(e.target.value)}
+                          placeholder="可选：补充意见（会一并交给主控 / 记录到协同板）…"
+                          className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+                        />
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {approvalHasStructuredOptions && (
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          disabled={busyAction !== null || !selectedApprovalOption}
+                          onClick={() =>
+                            selectedApprovalOption && void handleResolveApproval(selectedApprovalOption)
+                          }
+                        >
+                          {busyAction === `approval:${selectedApprovalOption}` ? (
+                            <Loader2 className="size-3.5 animate-spin" />
+                          ) : (
+                            <Check className="size-3.5" />
+                          )}
+                          批准所选方案并打补丁
+                        </Button>
+                      )}
+                      {run.pendingApproval.options
+                        .filter((o) => !(approvalHasStructuredOptions && o.id.startsWith('approve_patch:')))
+                        .map((opt) => (
+                          <Button
+                            key={opt.id}
+                            variant={
+                              !approvalHasStructuredOptions &&
+                              ((opt.kind ?? '').startsWith('allow') || opt.recommended)
+                                ? 'primary'
+                                : 'ghost'
+                            }
+                            size="sm"
+                            disabled={busyAction !== null}
+                            onClick={() => void handleResolveApproval(opt.id)}
+                          >
+                            {opt.label}
+                          </Button>
+                        ))}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Active Tier C Triad Blocker Decision Gate */}
+            {!run.pendingApproval && run.activeBlocker && run.activeBlocker.tier === 'tier_c' && (
+              <div className="-mx-4 -mt-4 mb-4 border-b border-[var(--border-whisper)] bg-amber-500/[0.08] px-4 py-3.5 dark:bg-amber-500/[0.14]">
+                <div className="flex items-start gap-2.5">
+                  <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
+                      <span>Tier C 阻断待拍板 · {run.activeBlocker.stepTitle}</span>
+                      {queuedCount > 0 && (
+                        <span className="rounded bg-amber-500/14 px-1.5 py-0.5 text-[10.5px] font-medium">
+                          另有 {queuedCount} 项排队
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs font-medium text-[var(--text-primary)]">
+                      {run.activeBlocker.title}
+                    </p>
+                    {run.activeBlocker.rootCause && (
+                      <p className="text-xs text-[var(--text-secondary)]">
+                        <span className="font-medium text-[var(--text-primary)]">根因：</span>
+                        {run.activeBlocker.rootCause}
+                      </p>
+                    )}
+                    {run.activeBlocker.detail && !run.activeBlocker.suggestedOptions?.length && (
+                      <p className="max-h-32 overflow-auto whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-secondary)]">
+                        {run.activeBlocker.detail}
+                      </p>
+                    )}
+
+                    {run.activeBlocker.leadBriefing ? (
+                      <div className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+                        <Loader2 className="size-3.5 animate-spin" />
+                        <span>主控正在整理推荐方案…</span>
+                        {leadThreadIds[0] && (
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenThread(run.coordinatorThreadId ?? leadThreadIds[0]!)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                          >
+                            <ExternalLink className="size-3" />
+                            查看主控会话
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      run.activeBlocker.suggestedOptions &&
+                      run.activeBlocker.suggestedOptions.length > 0 && (
+                        <div className="divide-y divide-[var(--border-whisper)]">
+                          {run.activeBlocker.suggestedOptions.map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => setSelectedBlockerOption(opt.id)}
+                              className={cn(
+                                'flex w-full cursor-pointer flex-col items-start gap-0.5 rounded-lg px-2 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
+                                selectedBlockerOption === opt.id
+                                  ? 'bg-[var(--surface-active)]'
+                                  : 'hover:bg-[var(--surface-hover)]'
+                              )}
+                            >
+                              <span className="flex items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
+                                {selectedBlockerOption === opt.id ? (
+                                  <CheckCircle2 className="size-3.5 shrink-0" />
+                                ) : (
+                                  <Circle className="size-3.5 shrink-0 text-[var(--text-tertiary)]" />
+                                )}
+                                方案 {opt.id}：{opt.label}
+                                {run.activeBlocker?.recommendedOptionId === opt.id && (
+                                  <span className="rounded bg-teal-500/12 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 dark:bg-teal-500/20 dark:text-teal-300">
+                                    推荐
+                                  </span>
+                                )}
+                                {opt.risk && (
+                                  <span className="text-[10.5px] font-normal text-[var(--text-tertiary)]">
+                                    风险 {opt.risk}
+                                  </span>
+                                )}
+                              </span>
+                              {opt.description && (
+                                <span className="pl-5 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                                  {opt.description}
+                                </span>
+                              )}
+                              {opt.affectedFiles && opt.affectedFiles.length > 0 && (
+                                <span className="pl-5 font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                                  {opt.affectedFiles.join(', ')}
+                                </span>
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      )
+                    )}
+
+                    <div className="-m-1 p-1">
+                      <input
+                        type="text"
+                        value={blockerDecisionDraft}
+                        disabled={Boolean(run.activeBlocker.leadBriefing)}
+                        onChange={(e) => setBlockerDecisionDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                          if (e.key === 'Enter' && (blockerDecisionDraft.trim() || selectedBlockerOption)) {
+                            e.preventDefault()
+                            void handleResolveTierCBlocker('apply_decision')
+                          }
+                        }}
+                        placeholder={
+                          run.activeBlocker.suggestedOptions?.length
+                            ? '可选：补充说明（与所选方案一起交给主控修订三件套）…'
+                            : '输入你的拍板决定，主控将按此更新三件套契约与实施计划…'
+                        }
+                        className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)] disabled:opacity-60"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={
+                          Boolean(run.activeBlocker.leadBriefing) ||
+                          busyAction !== null ||
+                          !(
+                            blockerDecisionDraft.trim() ||
+                            (run.activeBlocker.suggestedOptions?.length && selectedBlockerOption)
+                          )
+                        }
+                        onClick={() => void handleResolveTierCBlocker('apply_decision')}
+                      >
+                        {busyAction === 'blocker:apply_decision' ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <Check className="size-3.5" />
+                        )}
+                        确认拍板并修订
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleResolveTierCBlocker('manual_takeover')}
+                      >
+                        改为我手动处理
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleResolveTierCBlocker('skip_step')}
+                      >
+                        跳过此步
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Active Manual Action Gate (manual steps, takeover, missing-tag decisions) */}
+            {!run.pendingApproval &&
+              manualWaitingStep &&
+              (!run.activeBlocker || run.activeBlocker.stepId !== manualWaitingStep.id) && (
+              <div className="-mx-4 -mt-4 mb-4 border-b border-[var(--border-whisper)] bg-amber-500/[0.08] px-4 py-3.5 dark:bg-amber-500/[0.14]">
+                <div className="flex items-start gap-2.5">
+                  <Hand className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div className="text-xs font-semibold text-amber-800 dark:text-amber-200">
+                      {manualWaitingStep.takeover?.active ? '已接管' : '待手动确认'} · 步骤 #
+                      {manualWaitingStep.order}：{manualWaitingStep.title}
+                    </div>
+                    <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                      {manualWaitingStep.manualInstruction || manualWaitingStep.description}
+                    </p>
+                    <div className="-m-1 p-1">
+                      <input
+                        type="text"
+                        value={manualNoteDraft}
+                        onChange={(e) => setManualNoteDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            void handleCompleteManual(manualWaitingStep.id)
+                          }
+                        }}
+                        placeholder="可选：填写手动操作备注或回执信息…"
+                        className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={busyAction !== null}
+                        onClick={() =>
+                          void (manualWaitingStep.takeover?.active
+                            ? handleHandback(manualWaitingStep.id, 'mark_done')
+                            : handleCompleteManual(manualWaitingStep.id))
+                        }
+                      >
+                        {busyAction === `manual:${manualWaitingStep.id}` ||
+                        busyAction === `handback:mark_done:${manualWaitingStep.id}` ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <Check className="size-3.5" />
+                        )}
+                        {manualWaitingStep.takeover?.active ? '交回·标记完成' : '我已改完，继续'}
+                      </Button>
+                      {!manualWaitingStep.manualAction && manualWaitingStep.threadId && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleHandback(manualWaitingStep.id, 'resume')}
+                        >
+                          <RefreshCw className="size-3.5" />
+                          {manualWaitingStep.takeover?.active ? '交回·AI 继续' : '让 AI 再跑一轮'}
+                        </Button>
+                      )}
+                      {manualWaitingStep.threadId && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => void handleOpenThread(manualWaitingStep.threadId!)}
+                        >
+                          <ExternalLink className="size-3.5" />
+                          打开会话
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Prompt & Overview */}
+            <SheetSection heading="原始需求与协同策略">
+              <p className="text-xs leading-relaxed text-[var(--text-primary)]">{run.userPrompt}</p>
+              {run.summary && (
+                <p className="text-xs leading-relaxed text-[var(--text-secondary)]">{run.summary}</p>
+              )}
+              {run.sharedContextPack && (
+                <div className="rounded-lg bg-sky-500/[0.06] px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)] dark:bg-sky-500/[0.11]">
+                  <div className="mb-0.5 font-medium text-sky-700 dark:text-sky-300">
+                    强脑共享蓝图上下文（下游直接复用，省重复搜仓 Token）
+                  </div>
+                  <div className="whitespace-pre-wrap">{run.sharedContextPack}</div>
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-3 pt-1 text-[11px] text-[var(--text-tertiary)]">
+                <span>
+                  规划总控：{PROVIDER_DISPLAY_NAMES[run.coordinatorProvider]} ·{' '}
+                  {formatShortModel(run.coordinatorModelId)}
+                </span>
+                {run.complexity && <span>复杂度：{run.complexity} 级</span>}
+                <span>
+                  {run.enableDeterministicGate !== false
+                    ? '0-Token 本地门禁已启用'
+                    : '本地门禁已关闭'}
+                </span>
+              </div>
+            </SheetSection>
+
+            {/* Step List */}
+            <SheetSection
+              heading={`实施步骤 (${enabledSteps.length} 项生效)`}
+              action={
+                canEditPlan ? (
+                  <span className="text-[11px] text-[var(--text-tertiary)]">
+                    启动前可逐项改配角色、Agent CLI 与模型
+                  </span>
+                ) : undefined
+              }
+            >
+              {run.steps.length === 0 ? (
+                <div className="flex items-center gap-2 py-4 text-xs text-[var(--text-tertiary)]">
+                  {run.status === 'planning' ? (
+                    <>
+                      <Loader2 className="size-3.5 animate-spin text-blue-500" />
+                      <span>规划总控正在分析代码仓库并生成实施步骤…</span>
+                    </>
+                  ) : (
+                    <span>暂无实施步骤</span>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {stepGroups.map((group) => {
+                    const collapsed = Boolean(collapsedGroups[group.key])
+                    return (
+                      <div key={group.key}>
+                        {group.label && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCollapsedGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))
+                            }
+                            className="mb-1.5 flex w-full cursor-pointer items-center gap-1.5 rounded-md py-1 text-left text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                          >
+                            {collapsed ? (
+                              <ChevronRight className="size-3" />
+                            ) : (
+                              <ChevronDown className="size-3" />
+                            )}
+                            <span>{group.label}</span>
+                            <span className="tabular-nums text-[var(--text-tertiary)]">
+                              {group.steps.filter((st) => st.status === 'completed').length}/{group.steps.length}
+                            </span>
+                          </button>
+                        )}
+                        {!collapsed && (
+                          <div className="divide-y divide-[var(--border-whisper)]">
+                            {group.steps.map((step) => renderStep(step))}
+                          </div>
+                        )}
                       </div>
                     )
                   })}

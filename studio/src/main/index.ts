@@ -1,4 +1,4 @@
-import { app, BrowserWindow, nativeImage, nativeTheme, shell } from 'electron'
+import { app, BrowserWindow, nativeImage, nativeTheme, Notification, shell } from 'electron'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -18,6 +18,7 @@ import { BotManagerService } from './services/bot-manager-service'
 import {
   commitProjectChanges,
   getHeadCommit,
+  getWorkingDiffPatch,
   getWorkingDiffStats
 } from './services/git-lite-service'
 import { PlanFileSyncService, type PlanSyncRepository } from './services/plan-file-sync'
@@ -356,12 +357,29 @@ void app.whenReady().then(() => {
     store: teamStore,
     gitService: {
       getHeadCommit,
-      getWorkingDiffStats
+      getWorkingDiffStats,
+      getWorkingDiffPatch
     },
     planSyncService,
     onTeamEvent: emitTeamEvent,
     onWorkEvent: emitWorkEvent,
-    onPmEvent: emitPmEvent
+    onPmEvent: emitPmEvent,
+    onAttention: (notice) => {
+      // D17: only nudge the user when Studio is not in front
+      const win = mainWindow
+      if (!win || win.isDestroyed() || win.isFocused()) return
+      if (!Notification.isSupported()) return
+      const notification = new Notification({ title: notice.title, body: notice.body })
+      notification.on('click', () => {
+        const target = mainWindow
+        if (!target || target.isDestroyed()) return
+        if (target.isMinimized()) target.restore()
+        target.show()
+        target.focus()
+        emitTeamEvent({ type: 'team.focus_run', runId: notice.run.id, stepId: notice.stepId })
+      })
+      notification.show()
+    }
   })
 
   // Watch all existing projects' bound Markdown plan files

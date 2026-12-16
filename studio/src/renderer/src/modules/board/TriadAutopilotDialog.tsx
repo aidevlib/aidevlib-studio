@@ -5,7 +5,9 @@ import type { PlanRecord, ProjectRecord } from '@aidevlib/agent-chat-engine'
 import type {
   PlanBundleInspection,
   TeamExecutionMode,
-  TriadAutopilotPolicy
+  TriadAutopilotPolicy,
+  TriadContextReusePolicy,
+  TriadVerifyAccess
 } from '@shared/ipc-contract'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
@@ -68,6 +70,54 @@ function PolicySwitchRow({
   )
 }
 
+interface NumberFieldProps {
+  id: string
+  label: string
+  hint: string
+  value: number
+  min: number
+  max: number
+  step?: number
+  onChange: (value: number) => void
+}
+
+function NumberField({
+  id,
+  label,
+  hint,
+  value,
+  min,
+  max,
+  step = 1,
+  onChange
+}: NumberFieldProps): React.JSX.Element {
+  const [draft, setDraft] = useState(String(value))
+  const commit = (): void => {
+    const parsed = Number(draft)
+    const next = Number.isFinite(parsed) ? Math.max(min, Math.min(max, Math.round(parsed))) : value
+    setDraft(String(next))
+    onChange(next)
+  }
+  return (
+    <label htmlFor={id} className="block space-y-1.5 text-xs">
+      <span className="block text-[11px] text-[var(--text-tertiary)]">{label}</span>
+      <input
+        id={id}
+        type="number"
+        inputMode="numeric"
+        min={min}
+        max={max}
+        step={step}
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        className="h-7 w-full rounded-md bg-[var(--surface-hover)] px-2 text-xs text-[var(--text-primary)] tabular-nums outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+      />
+      <span className="block text-[10px] text-[var(--text-tertiary)]">{hint}</span>
+    </label>
+  )
+}
+
 function TriadAutopilotDialogBody({
   project,
   plan,
@@ -92,9 +142,22 @@ function TriadAutopilotDialogBody({
     maxAutoHealPerStep: 2,
     maxReviewRounds: 2,
     enforceFileScopeGuard: true,
-    tokenBudgetSoftLimit: null
+    tokenBudgetSoftLimit: null,
+    confirmBeforeVerify: true,
+    strictDirectives: true,
+    maxDirectiveNudges: 1,
+    leadBriefTierC: true,
+    verifyAccess: 'read_only',
+    contextReuse: {
+      cacheIdleTtlSec: 300,
+      maxReuseContextTokens: 40_000,
+      reworkDiffMaxLines: 200
+    }
   })
+  const [showContextReuse, setShowContextReuse] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const setContextReuse = (patch: Partial<TriadContextReusePolicy>): void =>
+    setPolicy((p) => ({ ...p, contextReuse: { ...p.contextReuse, ...patch } }))
 
   const taskCount = inspection?.tasks.filter((t) => t.status !== 'done').length ?? 0
   const acCount = inspection?.acceptanceCases?.length ?? 0
@@ -131,7 +194,7 @@ function TriadAutopilotDialogBody({
   return (
     <DialogContent
       title="启动三角色自动闭环"
-      className="h-[min(82vh,580px)] w-[min(540px,92vw)]"
+      className="h-[min(86vh,680px)] w-[min(560px,92vw)]"
     >
       <div className="thin-scroll flex min-h-0 flex-1 flex-col divide-y divide-[var(--border-whisper)] overflow-y-auto px-5 py-3">
         {/* Target Plan & Compile Summary */}
@@ -198,12 +261,56 @@ function TriadAutopilotDialogBody({
             hint="涉及共享底座包修改时，先由 Lead 只读给出方案，待你一键批准后再落盘。"
           />
           <PolicySwitchRow
+            id="triad-tier-c-brief"
+            checked={policy.leadBriefTierC}
+            onCheckedChange={(v) => setPolicy((p) => ({ ...p, leadBriefTierC: v }))}
+            label="Tier C 由主控先出推荐方案"
+            hint="需要你拍板时，先由主控只读整理 1–3 个方案并给出推荐，再交你选择。"
+          />
+          <PolicySwitchRow
+            id="triad-strict"
+            checked={policy.strictDirectives}
+            onCheckedChange={(v) => setPolicy((p) => ({ ...p, strictDirectives: v }))}
+            label="缺结论标签时补问，不自动推进"
+            hint="模型回复末尾没有 [done] / @lead [blocked] 时，先在同一会话补问一次，仍缺则转你处理。"
+          />
+          <PolicySwitchRow
+            id="triad-verify-gate"
+            checked={policy.confirmBeforeVerify}
+            onCheckedChange={(v) => setPolicy((p) => ({ ...p, confirmBeforeVerify: v }))}
+            label="实施完成后先确认再开测"
+            hint="全部实施步骤完成后暂停，展示改动摘要，由你确认后再唤醒测试端。"
+          />
+          <PolicySwitchRow
             id="triad-scope"
             checked={policy.enforceFileScopeGuard}
             onCheckedChange={(v) => setPolicy((p) => ({ ...p, enforceFileScopeGuard: v }))}
-            label="文件边界审计与 Verifier 只读验收"
-            hint="实施步结束自动核对 Diff 范围；验收步强制运行在只读 Plan 模式并回写 -accept.md。"
+            label="文件边界审计"
+            hint="每个步骤结束自动核对相对本步骤基线的 Diff 范围，上游改动不计入。"
           />
+        </div>
+
+        {/* Verifier Access */}
+        <div className="space-y-2 py-3 text-xs">
+          <div className="font-medium text-[var(--text-primary)]">测试端权限</div>
+          <div className="-m-1 p-1">
+            <Tabs
+              value={policy.verifyAccess}
+              onValueChange={(v) =>
+                setPolicy((p) => ({ ...p, verifyAccess: v as TriadVerifyAccess }))
+              }
+            >
+              <TabsList size="sm" variant="pill">
+                <TabsTab value="read_only">只读核验</TabsTab>
+                <TabsTab value="run_commands">可执行命令并写验收清单</TabsTab>
+              </TabsList>
+            </Tabs>
+          </div>
+          <div className="text-[11px] leading-relaxed text-[var(--text-tertiary)]">
+            {policy.verifyAccess === 'read_only'
+              ? '测试端在只读 Plan 模式下对照 Diff 核验，AC 结论由系统回写 -accept.md。'
+              : '测试端可启动服务、调接口、跑测试，只允许写 -accept.md；改动其他文件会转你确认。'}
+          </div>
         </div>
 
         {/* Guardrail Circuit Breaker Thresholds */}
@@ -250,6 +357,52 @@ function TriadAutopilotDialogBody({
               </Tabs>
             </div>
           </div>
+        </div>
+
+        {/* Context Reuse */}
+        <div className="py-3 text-xs">
+          <button
+            type="button"
+            onClick={() => setShowContextReuse((v) => !v)}
+            className="flex w-full items-center justify-between rounded-md py-1 text-left font-medium text-[var(--text-primary)] hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+          >
+            <span>上下文复用（省 Token）</span>
+            <span className="text-[11px] font-normal text-[var(--text-tertiary)]">
+              {showContextReuse ? '收起' : '展开'}
+            </span>
+          </button>
+          {showContextReuse && (
+            <div className="grid grid-cols-3 gap-3 pt-2">
+              <NumberField
+                id="triad-ctx-ttl"
+                label="空闲复用时长（秒）"
+                hint="30–3600"
+                value={policy.contextReuse.cacheIdleTtlSec}
+                min={30}
+                max={3600}
+                onChange={(v) => setContextReuse({ cacheIdleTtlSec: v })}
+              />
+              <NumberField
+                id="triad-ctx-size"
+                label="复用上下文上限（Token）"
+                hint="5000–400000"
+                value={policy.contextReuse.maxReuseContextTokens}
+                min={5_000}
+                max={400_000}
+                step={1000}
+                onChange={(v) => setContextReuse({ maxReuseContextTokens: v })}
+              />
+              <NumberField
+                id="triad-ctx-diff"
+                label="返工补丁行数上限"
+                hint="0–1000"
+                value={policy.contextReuse.reworkDiffMaxLines}
+                min={0}
+                max={1000}
+                onChange={(v) => setContextReuse({ reworkDiffMaxLines: v })}
+              />
+            </div>
+          )}
         </div>
       </div>
 

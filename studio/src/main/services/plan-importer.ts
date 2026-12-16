@@ -77,6 +77,8 @@ export interface ParsedPlanTask {
   outOfScope?: string
   smokeAcs?: string[]
   basis?: string
+  /** `lead` when the task is owned by the coordinator (主控端). */
+  owner?: 'lead'
 }
 
 export interface ParsedPlanDocument {
@@ -630,6 +632,32 @@ interface ParsedHeaderMeta {
   priority?: PlanTaskPriority
   moduleTag?: string
   explicitStatus?: PlanTaskStatus
+  owner?: 'lead'
+}
+
+const LEAD_OWNER_TOKEN_RE = /^(?:主控端|主控|lead|coordinator)$/i
+const LEAD_OWNER_MARKER_RE = /[[【（(]\s*(主控端|主控|lead|coordinator)\s*[\]】）)]/gi
+
+/**
+ * Strips coordinator ownership markers such as `（主控端）`, `[主控端]`, `【lead】` from a task title.
+ * Exported for unit tests.
+ */
+export function extractLeadOwnerMarker(text: string): { text: string; owner?: 'lead' } {
+  let found = false
+  const stripped = text.replace(LEAD_OWNER_MARKER_RE, () => {
+    found = true
+    return ' '
+  })
+  return found ? { text: stripped.replaceAll(/\s+/g, ' ').trim(), owner: 'lead' } : { text }
+}
+
+/** Parses a `负责：主控端` / `owner: lead` sub-item value. */
+export function parseTaskOwnerValue(raw: string): 'lead' | 'implementer' | null {
+  const value = cleanInlineMd(raw).trim()
+  if (!value) return null
+  if (LEAD_OWNER_TOKEN_RE.test(value)) return 'lead'
+  if (/^(?:实施端|实施|implementer|worker|全栈)$/i.test(value)) return 'implementer'
+  return null
 }
 
 function parseTaskHeader(rawHeading: string): ParsedHeaderMeta {
@@ -638,6 +666,14 @@ function parseTaskHeader(rawHeading: string): ParsedHeaderMeta {
   let priority: PlanTaskPriority | undefined
   let moduleTag: string | undefined
   let explicitStatus: PlanTaskStatus | undefined
+  let owner: 'lead' | undefined
+
+  // 0. Coordinator ownership markers must be stripped before bracket tags (else `[主控端]` becomes moduleTag)
+  const leadMarker = extractLeadOwnerMarker(working)
+  if (leadMarker.owner) {
+    owner = leadMarker.owner
+    working = leadMarker.text
+  }
 
   // 1. Extract leading explicit task code: T-01, T01, WP-02, F-01, B-01, TASK-1
   const codeMatch = working.match(
@@ -698,7 +734,7 @@ function parseTaskHeader(rawHeading: string): ParsedHeaderMeta {
   }
 
   const finalTitle = working.replaceAll(/\s+/g, ' ').trim() || cleanInlineMd(rawHeading)
-  return { code, title: finalTitle, priority, moduleTag, explicitStatus }
+  return { code, title: finalTitle, priority, moduleTag, explicitStatus, ...(owner ? { owner } : {}) }
 }
 
 function inferTaskStatus(
@@ -1016,6 +1052,8 @@ function extractNestedCheckboxTasks(
     outOfScope?: string
     smokeAcs: string[]
     basis?: string
+    owner?: 'lead'
+    ownerFromField?: boolean
   }
 
   let current: PendingTask | null = null
@@ -1052,7 +1090,8 @@ function extractNestedCheckboxTasks(
       ...(current.refFiles.length > 0 ? { refFiles: current.refFiles } : {}),
       ...(current.outOfScope ? { outOfScope: current.outOfScope } : {}),
       ...(current.smokeAcs.length > 0 ? { smokeAcs: current.smokeAcs } : {}),
-      ...(current.basis ? { basis: current.basis } : {})
+      ...(current.basis ? { basis: current.basis } : {}),
+      ...(current.owner ? { owner: current.owner } : {})
     })
     current = null
   }
@@ -1080,7 +1119,8 @@ function extractNestedCheckboxTasks(
         modifyFiles: [],
         createFiles: [],
         refFiles: [],
-        smokeAcs: []
+        smokeAcs: [],
+        ...(header.owner ? { owner: header.owner } : {})
       }
       continue
     }
@@ -1131,6 +1171,18 @@ function extractNestedCheckboxTasks(
       if (depMatch) {
         for (const dep of extractTaskDependencies(depMatch[1], current.code)) {
           if (!current.dependsOn.includes(dep)) current.dependsOn.push(dep)
+        }
+        current.metaLines.push(content)
+        continue
+      }
+
+      const ownerMatch = content.match(/^(?:负责|owner)\s*[:：]\s*(.+)$/i)
+      if (ownerMatch) {
+        // Structured owner field wins over title markers
+        const parsedOwner = parseTaskOwnerValue(ownerMatch[1])
+        if (parsedOwner) {
+          current.owner = parsedOwner === 'lead' ? 'lead' : undefined
+          current.ownerFromField = true
         }
         current.metaLines.push(content)
         continue
@@ -1289,7 +1341,8 @@ function buildTaskFromSection(
     priority,
     moduleTag,
     sourceLine: section.sourceLine,
-    steps
+    steps,
+    ...(header.owner ? { owner: header.owner } : {})
   }
 }
 

@@ -142,6 +142,127 @@ const ROLE_RESPONSIBILITIES_PLACEHOLDER = `## 核心职责
 - [ ] 核对接口契约、类型安全与边界错误处理
 - [ ] 确保改动符合当前仓库设计规范与测试要求`
 
+interface TriadProjectAdaptRowProps {
+  projectId: string
+  allowPrefixes: string[]
+  timeoutSec: number
+  leadPostEditInstruction: string | null
+  onSaved: (message: string) => void
+  onError: (message: string) => void
+}
+
+/** D15/D16: project-level adaptation for triad autoloop (verify command allowlist & lead post-edit step). */
+function TriadProjectAdaptRow({
+  projectId,
+  allowPrefixes,
+  timeoutSec,
+  leadPostEditInstruction,
+  onSaved,
+  onError
+}: TriadProjectAdaptRowProps): React.JSX.Element {
+  const updateTeamProjectSettings = useTeamStore((s) => s.updateTeamProjectSettings)
+  const [expanded, setExpanded] = useState(false)
+  const [prefixDraft, setPrefixDraft] = useState(allowPrefixes.join('\n'))
+  const [timeoutDraft, setTimeoutDraft] = useState(String(timeoutSec))
+  const [instructionDraft, setInstructionDraft] = useState(leadPostEditInstruction ?? '')
+  const [saving, setSaving] = useState(false)
+
+  const summary = [
+    allowPrefixes.length > 0 ? `放行前缀 ${allowPrefixes.length} 项` : '未放行额外命令',
+    `超时 ${timeoutSec}s`,
+    leadPostEditInstruction ? '已配置主控附加指令' : '无主控附加指令'
+  ].join(' · ')
+
+  const handleSave = async (): Promise<void> => {
+    if (saving) return
+    setSaving(true)
+    try {
+      const parsedTimeout = Number(timeoutDraft)
+      await updateTeamProjectSettings({
+        projectId,
+        verifyCommandAllowPrefixes: prefixDraft
+          .split('\n')
+          .map((line) => line.replace(/^\s+/, ''))
+          .filter((line) => line.trim().length > 0),
+        verifyCommandTimeoutSec: Number.isFinite(parsedTimeout) ? parsedTimeout : timeoutSec,
+        leadPostEditInstruction: instructionDraft.trim() || null
+      })
+      onSaved('已保存三件套闭环项目适配设置')
+    } catch (err) {
+      onError(err instanceof Error ? err.message : '保存项目适配设置失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="py-3">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+      >
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-medium text-[var(--text-primary)]">三件套闭环 · 项目适配</div>
+          <p className="mt-0.5 text-[11.5px] text-[var(--text-tertiary)]">{summary}</p>
+        </div>
+        {expanded ? (
+          <ChevronDown className="size-3.5 shrink-0 text-[var(--text-tertiary)]" />
+        ) : (
+          <ChevronRight className="size-3.5 shrink-0 text-[var(--text-tertiary)]" />
+        )}
+      </button>
+      {expanded && (
+        <div className="-m-1 mt-2 grid grid-cols-1 gap-3 p-1 md:grid-cols-[1fr_140px]">
+          <label className="block space-y-1 text-xs">
+            <span className="block text-[11px] text-[var(--text-tertiary)]">
+              验证命令放行前缀（一行一个，如 <code className="font-mono">mvn </code>）：从任务「完成标志」里提取的命令匹配这些前缀即由本地 0-Token 门禁执行；危险字符与命令始终拦截。
+            </span>
+            <textarea
+              value={prefixDraft}
+              onChange={(e) => setPrefixDraft(e.target.value)}
+              rows={3}
+              placeholder={'mvn \npython3 tools/quality/'}
+              className="w-full resize-none rounded-lg bg-[var(--surface-hover)] px-2.5 py-2 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+            />
+          </label>
+          <label className="block space-y-1 text-xs">
+            <span className="block text-[11px] text-[var(--text-tertiary)]">单条命令超时（秒，30–1800）</span>
+            <input
+              type="number"
+              min={30}
+              max={1800}
+              value={timeoutDraft}
+              onChange={(e) => setTimeoutDraft(e.target.value)}
+              className="h-8 w-full rounded-lg bg-[var(--surface-hover)] px-2.5 text-xs text-[var(--text-primary)] tabular-nums focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+            />
+          </label>
+          <label className="block space-y-1 text-xs md:col-span-2">
+            <span className="block text-[11px] text-[var(--text-tertiary)]">
+              主控修订附加指令（追加到主控自愈 / 补丁 / 修订与主控静态任务的提示词中，可用 {'{specPath}'} {'{implPath}'} {'{acceptPath}'}）
+            </span>
+            <textarea
+              value={instructionDraft}
+              onChange={(e) => setInstructionDraft(e.target.value.slice(0, 600))}
+              rows={3}
+              placeholder="修订三件套后执行 python3 .agents/skills/plan-writing/scripts/check_plan.py --freeze {specPath}，ERROR 清零后再输出 [done]"
+              className="w-full resize-none rounded-lg bg-[var(--surface-hover)] px-2.5 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+            />
+          </label>
+          <div className="flex items-center justify-end md:col-span-2">
+            <Button variant="soft" size="sm" disabled={saving} onClick={() => void handleSave()}>
+              {saving ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
+              <span>保存</span>
+            </Button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+const EMPTY_PREFIXES: string[] = []
+
 function slugifyRoleKey(name: string): string {
   const ascii = name
     .trim()
@@ -1433,6 +1554,19 @@ export function ProjectRolesTab({
                 </DropdownMenu>
               </div>
             </div>
+
+            {/* Row 3: Triad autoloop project adaptation (verify allowlist, timeout, lead post-edit step) */}
+            {scopeProjectId && (
+              <TriadProjectAdaptRow
+                key={`${scopeProjectId}:${teamProjectSettings?.updatedAt ?? 0}`}
+                projectId={scopeProjectId}
+                allowPrefixes={teamProjectSettings?.verifyCommandAllowPrefixes ?? EMPTY_PREFIXES}
+                timeoutSec={teamProjectSettings?.verifyCommandTimeoutSec ?? 60}
+                leadPostEditInstruction={teamProjectSettings?.leadPostEditInstruction ?? null}
+                onSaved={(msg) => feedback.triggerSuccess(msg)}
+                onError={(msg) => feedback.triggerError(msg)}
+              />
+            )}
           </div>
 
           {/* Empty State or 3-Column Single-Layer Role Card Grid */}
