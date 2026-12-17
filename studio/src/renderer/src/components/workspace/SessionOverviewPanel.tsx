@@ -17,6 +17,7 @@ import {
   Settings,
   Terminal,
   TerminalSquare,
+  Users,
   X
 } from 'lucide-react'
 import type { ChatAttachment, ToolCallMeta } from '@aidevlib/agent-chat-engine'
@@ -26,6 +27,18 @@ import {
   type ProjectPluginId
 } from '@/modules/module-registry'
 import { turnItemStore, useWorkbenchStore } from '@/store/workbench-store'
+import { useTeamStore } from '@/store/team-store'
+import {
+  buildRoleSessionSummaries,
+  formatDurationShort,
+  formatTokenCount,
+  TEAM_RUN_STATUS_META
+} from '@/modules/team/team-constants'
+import {
+  computeActiveContextUsage,
+  computeSessionTelemetry,
+  formatCompactTokens
+} from '@/components/composer/context-usage'
 import { hasPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { useWorkStore } from '@/store/work-store'
 import { StatusGlyph } from '@/components/work/StatusGlyph'
@@ -33,6 +46,7 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger
 } from '@/components/ui/menu'
@@ -40,6 +54,16 @@ import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { showToast } from '@/components/ui/toast'
 import { classifyChatHref, openChatLink } from '@/lib/chat-link-router'
 import { cn } from '@/lib/cn'
+
+const CARD_CLASS =
+  'rounded-xl border border-[var(--border-whisper)] bg-[var(--surface-elevated)] shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:shadow-[0_1px_2px_rgba(0,0,0,0.22)]'
+
+const ROLE_STATUS_LABELS: Record<'running' | 'completed' | 'failed' | 'idle', string> = {
+  running: '执行中',
+  completed: '已完成',
+  failed: '失败',
+  idle: '空闲'
+}
 
 function CountPill({ count }: { count: number }): React.JSX.Element {
   return (
@@ -88,10 +112,13 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
   const overviewNarrowOpen = useWorkbenchStore((s) => s.overviewNarrowOpen)
   const platform = useWorkbenchStore((s) => s.platform)
   const activeProjectId = useWorkbenchStore((s) => s.activeProjectId)
+  const activeThreadId = useWorkbenchStore((s) => s.activeThreadId)
   const projects = useWorkbenchStore((s) => s.projects)
   const threads = useWorkbenchStore((s) => s.threads)
   const activeTurns = useWorkbenchStore((s) => s.activeTurns)
   const runningThreads = useWorkbenchStore((s) => s.runningThreads)
+  const modelsByProvider = useWorkbenchStore((s) => s.modelsByProvider)
+  const settings = useWorkbenchStore((s) => s.settings)
   const gitStatusByProject = useWorkbenchStore((s) => s.gitStatusByProject)
   const pendingEscalationCount = useWorkbenchStore((s) => s.pendingEscalationCount)
 
@@ -104,10 +131,15 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
   const openPrototypeByThreadId = useWorkbenchStore((s) => s.openPrototypeByThreadId)
   const openFilePreview = useWorkbenchStore((s) => s.openFilePreview)
   const selectThread = useWorkbenchStore((s) => s.selectThread)
+  const sendTurn = useWorkbenchStore((s) => s.sendTurn)
+  const clearActiveThreadContext = useWorkbenchStore((s) => s.clearActiveThreadContext)
   const setSettingsOpen = useWorkbenchStore((s) => s.setSettingsOpen)
   const setSearchDialogOpen = useWorkbenchStore((s) => s.setSearchDialogOpen)
   const addProjectByDialog = useWorkbenchStore((s) => s.addProjectByDialog)
   const refreshGitStatus = useWorkbenchStore((s) => s.refreshGitStatus)
+
+  const teamRunsById = useTeamStore((s) => s.runsById)
+  const openRunDetail = useTeamStore((s) => s.openTeamRunDetail)
 
   const plans = useWorkStore((s) => s.plans)
   const workItems = useWorkStore((s) => s.workItems)
@@ -378,25 +410,439 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
   const visibleGitChanges = gitChanges.slice(0, 4)
   const visibleUploads = showAllUploads ? sessionAttachments : sessionAttachments.slice(0, 4)
 
+  const activeThread = useMemo(
+    () => (activeThreadId ? (threads.find((t) => t.id === activeThreadId) ?? null) : null),
+    [activeThreadId, threads]
+  )
+  const isThreadRunning = Boolean(activeThreadId && runningThreads[activeThreadId])
+  const activeProvider = activeThread?.provider ?? settings.defaultProvider
+  const activeModelId = activeThread?.modelId ?? settings.defaultModelId
+  const activeModels = useMemo(
+    () => modelsByProvider[activeProvider] ?? [],
+    [activeProvider, modelsByProvider]
+  )
+  const supportsCompact = activeProvider === 'claude'
+
+  const contextUsage = useMemo(
+    () =>
+      computeActiveContextUsage(
+        activeThreadId ? activeTurns : [],
+        activeProvider,
+        activeModelId,
+        activeModels
+      ),
+    [activeModelId, activeModels, activeProvider, activeThreadId, activeTurns]
+  )
+
+  const telemetry = useMemo(
+    () =>
+      computeSessionTelemetry({
+        turns: activeThreadId ? activeTurns : [],
+        getItem: (id) => turnItemStore.get(id),
+        contextUsage
+      }),
+    [activeThreadId, activeTurns, contextUsage]
+  )
+
+  const relevantTeamRun = useMemo(() => {
+    const runs = Object.values(teamRunsById)
+    if (runs.length === 0) return null
+    if (activeThreadId) {
+      const linked = runs
+        .filter(
+          (r) =>
+            r.sourceThreadId === activeThreadId ||
+            r.coordinatorThreadId === activeThreadId ||
+            r.steps.some((st) => st.threadId === activeThreadId) ||
+            Object.values(r.roleThreadHistory ?? {}).some((ids) => ids.includes(activeThreadId)) ||
+            Object.values(r.leadThreadByUnit ?? {}).includes(activeThreadId)
+        )
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+      if (linked[0]) return linked[0]
+    }
+    const projectRuns = runs
+      .filter((r) => (!activeProjectId || r.projectId === activeProjectId) && r.status !== 'cancelled')
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+    const liveRun = projectRuns.find(
+      (r) =>
+        r.status === 'running' ||
+        r.status === 'planning' ||
+        r.status === 'awaiting_approval' ||
+        r.status === 'awaiting_manual'
+    )
+    return liveRun ?? null
+  }, [activeProjectId, activeThreadId, teamRunsById])
+
+  const roleSessions = useMemo(
+    () => (relevantTeamRun ? buildRoleSessionSummaries(relevantTeamRun) : []),
+    [relevantTeamRun]
+  )
+
+  const [compacting, setCompacting] = useState(false)
+  const handleCompactOrClear = useCallback(async () => {
+    if (!activeThreadId || isThreadRunning || compacting) return
+    setCompacting(true)
+    try {
+      if (supportsCompact) {
+        await sendTurn('/compact')
+      } else {
+        const res = await clearActiveThreadContext()
+        if (res.cleared) showToast('已清空当前上下文', 'info')
+      }
+    } finally {
+      setCompacting(false)
+    }
+  }, [activeThreadId, clearActiveThreadContext, compacting, isThreadRunning, sendTurn, supportsCompact])
+
   return (
     <>
       <aside
         ref={panelRef}
-        data-overview-mode={isStickyMode ? 'sticky-overlay' : 'narrow-overlay'}
+        data-overview-mode={isStickyMode ? 'sticky-docked' : 'narrow-overlay'}
         data-overview-visible={isVisible ? 'true' : 'false'}
         aria-label="会话与工程概览"
         aria-hidden={!isVisible}
         inert={!isVisible ? true : undefined}
         className={cn(
-          'absolute top-1.5 right-3 z-40 flex max-h-[calc(100%-24px)] w-[300px] origin-top-right flex-col select-none will-change-transform transition-[opacity,transform] ease-[var(--motion-ease)] motion-reduce:transition-none',
-          isVisible
-            ? 'pointer-events-auto translate-x-0 translate-y-0 scale-100 opacity-100 duration-220'
-            : 'pointer-events-none translate-x-1.5 -translate-y-1.5 scale-[0.97] opacity-0 duration-160'
+          'select-none motion-reduce:transition-none',
+          isStickyMode
+            ? cn(
+                'shrink-0 overflow-hidden transition-[width,opacity] duration-200 ease-[var(--motion-ease)]',
+                isVisible ? 'w-[304px] py-1.5 pr-3 pl-1 opacity-100' : 'pointer-events-none w-0 p-0 opacity-0'
+              )
+            : cn(
+                'absolute top-1.5 right-3 z-40 flex max-h-[calc(100%-24px)] w-[308px] origin-top-right flex-col will-change-transform transition-[opacity,transform] ease-[var(--motion-ease)]',
+                isVisible
+                  ? 'pointer-events-auto translate-x-0 translate-y-0 scale-100 opacity-100 duration-220'
+                  : 'pointer-events-none translate-x-1.5 -translate-y-1.5 scale-[0.97] opacity-0 duration-160'
+              )
         )}
       >
-        {/* Single content-fitted floating card — never alters chat width, ZERO nested cards inside */}
-        <div className="flex max-h-full flex-col overflow-hidden rounded-2xl border border-[var(--border-whisper)] bg-[var(--surface-elevated)]/96 shadow-[var(--shadow-popover)] backdrop-blur-xl">
-          <div className="thin-scroll overflow-y-auto">
+        <div
+          className={cn(
+            'thin-scroll flex flex-col gap-2.5 overflow-y-auto',
+            isStickyMode
+              ? 'h-full w-[292px] pb-2'
+              : 'max-h-full rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-canvas)]/95 p-2 shadow-[0_12px_32px_rgba(0,0,0,0.10)] backdrop-blur-md dark:shadow-[0_16px_40px_rgba(0,0,0,0.45)]'
+          )}
+        >
+          {/* Card 1: Team Role Status & Context */}
+          {relevantTeamRun && roleSessions.length > 0 && (
+            <section className={cn(CARD_CLASS, 'px-3 py-2.5')}>
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Users className="size-3.5 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.7} />
+                  <span className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+                    Team 角色
+                  </span>
+                  <span
+                    className={cn(
+                      'shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium',
+                      TEAM_RUN_STATUS_META[relevantTeamRun.status].pillClass
+                    )}
+                  >
+                    {TEAM_RUN_STATUS_META[relevantTeamRun.status].label}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openRunDetail(relevantTeamRun.id)}
+                  className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                >
+                  详情
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                {roleSessions.map((role) => {
+                  const isCurrentThread = Boolean(
+                    activeThreadId &&
+                      (role.primaryThreadId === activeThreadId ||
+                        role.extraThreadIds.includes(activeThreadId))
+                  )
+                  const dotClass =
+                    role.status === 'running'
+                      ? 'bg-blue-500 animate-pulse'
+                      : role.status === 'completed'
+                        ? 'bg-emerald-500'
+                        : role.status === 'failed'
+                          ? 'bg-rose-500'
+                          : 'bg-[var(--text-tertiary)]/50'
+                  const pct =
+                    role.latestContextTokens !== null && role.contextWindow && role.contextWindow > 0
+                      ? Math.min(100, Math.round((role.latestContextTokens / role.contextWindow) * 100))
+                      : null
+                  const ctxText =
+                    role.latestContextTokens === null
+                      ? '—'
+                      : role.latestContextTokens === 0
+                        ? '已清空'
+                        : role.contextWindow
+                          ? `${formatTokenCount(role.latestContextTokens)} / ${formatTokenCount(role.contextWindow)}`
+                          : formatTokenCount(role.latestContextTokens)
+
+                  return (
+                    <div
+                      key={role.roleKey}
+                      className={cn(
+                        'rounded-lg px-2 py-1.5 transition-colors',
+                        isCurrentThread
+                          ? 'bg-[var(--surface-hover)]'
+                          : 'hover:bg-[var(--surface-hover)]/70'
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <button
+                          type="button"
+                          disabled={!role.primaryThreadId}
+                          onClick={() => {
+                            if (role.primaryThreadId) void selectThread(role.primaryThreadId)
+                          }}
+                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left disabled:cursor-default"
+                        >
+                          <span className={cn('size-1.5 shrink-0 rounded-full', dotClass)} />
+                          <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                            {role.roleName}
+                          </span>
+                          <span className="shrink-0 text-[10.5px] text-[var(--text-tertiary)]">
+                            {ROLE_STATUS_LABELS[role.status]}
+                          </span>
+                        </button>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {role.totalStepCount > 0 && (
+                            <span className="font-mono text-[10.5px] tabular-nums text-[var(--text-tertiary)]">
+                              {role.completedStepCount}/{role.totalStepCount}
+                            </span>
+                          )}
+                          {role.extraThreadIds.length > 0 && (
+                            <DropdownMenu>
+                              <DropdownMenuTrigger
+                                render={
+                                  <button
+                                    type="button"
+                                    className="cursor-pointer rounded bg-[var(--surface-pill)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                                  >
+                                    +{role.extraThreadIds.length}
+                                  </button>
+                                }
+                              />
+                              <DropdownMenuContent side="left" align="start">
+                                <DropdownMenuLabel>{role.roleName} 子对话</DropdownMenuLabel>
+                                {role.extraThreadIds.map((tid, idx) => (
+                                  <DropdownMenuItem
+                                    key={tid}
+                                    onClick={() => void selectThread(tid)}
+                                  >
+                                    子对话 #{idx + 1}
+                                  </DropdownMenuItem>
+                                ))}
+                              </DropdownMenuContent>
+                            </DropdownMenu>
+                          )}
+                        </div>
+                      </div>
+                      {pct !== null && (
+                        <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-[var(--surface-pill)]">
+                          <div
+                            className={cn(
+                              'h-full rounded-full transition-[width] duration-200',
+                              pct >= 80
+                                ? 'bg-rose-500'
+                                : pct >= 60
+                                  ? 'bg-amber-500'
+                                  : 'bg-blue-500'
+                            )}
+                            style={{ width: `${Math.max(2, pct)}%` }}
+                          />
+                        </div>
+                      )}
+                      <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10.5px] tabular-nums text-[var(--text-tertiary)]">
+                        <span>{ctxText}</span>
+                        <span>
+                          {role.usage.totalTokens > 0
+                            ? `${formatTokenCount(role.usage.totalTokens)} tok`
+                            : '待触发'}
+                        </span>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Card 2: Active Context Breakdown */}
+          {activeThread && contextUsage.hasActiveContext && (
+            <section className={cn(CARD_CLASS, 'px-3 py-2.5')}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12.5px] font-medium text-[var(--text-primary)]">上下文</span>
+                <span className="text-[10.5px] text-[var(--text-tertiary)]">分段按内容估算</span>
+              </div>
+
+              <div className="mt-1.5 flex items-baseline justify-between gap-2 text-[12px] tabular-nums">
+                <span className="font-medium text-[var(--text-primary)]">
+                  {contextUsage.percent !== null ? `已用 ${contextUsage.percent}%` : '已用上下文'}
+                </span>
+                <span className="font-mono text-[11.5px] text-[var(--text-secondary)]">
+                  {formatCompactTokens(contextUsage.usedTokens)}
+                  {contextUsage.windowTokens
+                    ? ` / ${formatCompactTokens(contextUsage.windowTokens)}`
+                    : ''}
+                </span>
+              </div>
+
+              {/* Multi-color stacked context bar */}
+              <div className="mt-1.5 flex h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-pill)]">
+                {telemetry.segments.map((seg) => (
+                  <div
+                    key={seg.key}
+                    className={cn('h-full first:rounded-l-full last:rounded-r-full', seg.colorClass)}
+                    style={{ width: `${Math.max(1.5, seg.percent)}%` }}
+                    title={`${seg.label}: ${formatCompactTokens(seg.tokens)} (${seg.percent}%)`}
+                  />
+                ))}
+              </div>
+
+              {telemetry.segments.length > 0 && (
+                <div className="mt-2.5 space-y-1 text-[11.5px] tabular-nums">
+                  {telemetry.segments.map((seg) => (
+                    <div key={seg.key} className="flex items-center justify-between gap-2">
+                      <span className="flex min-w-0 items-center gap-1.5 text-[var(--text-secondary)]">
+                        <span className={cn('size-2 shrink-0 rounded-[2px]', seg.colorClass)} />
+                        <span className="truncate">{seg.label}</span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-2 font-mono text-[11px]">
+                        <span className="text-[var(--text-secondary)]">
+                          {formatCompactTokens(seg.tokens)}
+                        </span>
+                        <span className="w-10 text-right text-[var(--text-tertiary)]">
+                          {seg.percent}%
+                        </span>
+                      </span>
+                    </div>
+                  ))}
+                  {telemetry.remainingTokens !== null && telemetry.remainingPercent !== null && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="flex min-w-0 items-center gap-1.5 text-[var(--text-tertiary)]">
+                        <span className="size-2 shrink-0 rounded-[2px] bg-[var(--surface-pill)]" />
+                        <span className="truncate">剩余空间</span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-2 font-mono text-[11px]">
+                        <span className="text-[var(--text-tertiary)]">
+                          {formatCompactTokens(telemetry.remainingTokens)}
+                        </span>
+                        <span className="w-10 text-right text-[var(--text-tertiary)]">
+                          {telemetry.remainingPercent}%
+                        </span>
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-[var(--border-whisper)] pt-2">
+                <span className="text-[11px] tabular-nums text-[var(--text-tertiary)]">
+                  {telemetry.remainingTokens !== null
+                    ? `剩余 ${formatCompactTokens(telemetry.remainingTokens)}`
+                    : `已用 ${formatCompactTokens(contextUsage.usedTokens)}`}
+                </span>
+                <button
+                  type="button"
+                  disabled={isThreadRunning || compacting}
+                  onClick={() => void handleCompactOrClear()}
+                  className="cursor-pointer rounded-md border border-[var(--border-whisper)] bg-[var(--surface-canvas)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  {supportsCompact ? '压缩会话' : '清空上下文'}
+                </button>
+              </div>
+            </section>
+          )}
+
+          {/* Card 3: Session Stats & Token Usage */}
+          {activeThread && telemetry.rounds > 0 && (
+            <>
+              <section className={cn(CARD_CLASS, 'px-3 py-2.5')}>
+                <div className="mb-1.5 text-[12.5px] font-medium text-[var(--text-primary)]">
+                  会话统计
+                </div>
+                <div className="space-y-1 text-[11.5px] tabular-nums">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--text-tertiary)]">回合</span>
+                    <span className="font-mono text-[var(--text-primary)]">{telemetry.rounds}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--text-tertiary)]">步骤</span>
+                    <span className="font-mono text-[var(--text-primary)]">
+                      {telemetry.toolSteps}
+                    </span>
+                  </div>
+                  {telemetry.avgOutputTokensPerSec !== null && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[var(--text-tertiary)]">输出速度</span>
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {telemetry.avgOutputTokensPerSec} tok/s
+                      </span>
+                    </div>
+                  )}
+                  {telemetry.totalDurationMs > 0 && (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[var(--text-tertiary)]">模型用时</span>
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {formatDurationShort(telemetry.totalDurationMs)}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {(telemetry.totalInputTokens > 0 ||
+                telemetry.totalCachedReadTokens > 0 ||
+                telemetry.totalOutputTokens > 0) && (
+                <section className={cn(CARD_CLASS, 'px-3 py-2.5')}>
+                  <div className="mb-1.5 text-[12.5px] font-medium text-[var(--text-primary)]">
+                    Token 用量
+                  </div>
+                  <div className="space-y-1 text-[11.5px] tabular-nums">
+                    {telemetry.cacheHitPercent !== null && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[var(--text-tertiary)]">缓存命中</span>
+                        <span className="font-mono text-emerald-600 dark:text-emerald-400">
+                          {telemetry.cacheHitPercent}%
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[var(--text-tertiary)]">未缓存输入</span>
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {formatCompactTokens(telemetry.totalInputTokens)} tok
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[var(--text-tertiary)]">缓存读取</span>
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {formatCompactTokens(telemetry.totalCachedReadTokens)} tok
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[var(--text-tertiary)]">缓存写入</span>
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {formatCompactTokens(telemetry.totalCacheCreationTokens)} tok
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[var(--text-tertiary)]">输出</span>
+                      <span className="font-mono text-[var(--text-primary)]">
+                        {formatCompactTokens(telemetry.totalOutputTokens)} tok
+                      </span>
+                    </div>
+                  </div>
+                </section>
+              )}
+            </>
+          )}
+
+          {/* Card 4: Project Overview & Workspace Navigation */}
+          <div className={cn(CARD_CLASS, 'overflow-hidden')}>
             {/* Section 1: Overview Navigation */}
             <section className="px-2.5 pt-2.5 pb-2">
               <div className="mb-1 flex items-center justify-between px-2">

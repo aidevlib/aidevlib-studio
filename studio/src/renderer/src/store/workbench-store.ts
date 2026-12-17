@@ -295,6 +295,12 @@ export function applyDocumentChatWidth(chatWidth: AppSettings['chatWidth']): voi
   }
 }
 
+export function getOverviewAutoShowMinWidth(chatWidth: AppSettings['chatWidth']): number {
+  if (chatWidth === 'standard') return 1040
+  if (chatWidth === 'full') return 1180
+  return 1120
+}
+
 const ONBOARDING_STORAGE_KEY = 'aidevlib:workbench:onboarding-completed:v1'
 
 export function isOnboardingCompleted(): boolean {

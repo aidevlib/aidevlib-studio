@@ -1,4 +1,4 @@
-import type { ModelOption, ProviderId, TurnRecord } from '@aidevlib/agent-chat-engine'
+import type { ModelOption, ProviderId, TurnItemRecord, TurnRecord } from '@aidevlib/agent-chat-engine'
 
 export type ContextUsageTier = 'normal' | 'warn' | 'danger'
 
@@ -167,5 +167,229 @@ export function computeActiveContextUsage(
     inputTokens,
     cachedInputTokens,
     cumulativeOutputTokens
+  }
+}
+
+export type ContextSegmentKey = 'reasoning' | 'tool_results' | 'prose' | 'attachments' | 'system'
+
+export interface ContextBreakdownSegment {
+  key: ContextSegmentKey
+  label: string
+  tokens: number
+  percent: number
+  colorClass: string
+}
+
+export interface SessionTelemetrySummary {
+  rounds: number
+  toolSteps: number
+  totalDurationMs: number
+  avgOutputTokensPerSec: number | null
+  totalInputTokens: number
+  totalCachedReadTokens: number
+  totalCacheCreationTokens: number
+  totalOutputTokens: number
+  cacheHitPercent: number | null
+  segments: ContextBreakdownSegment[]
+  remainingTokens: number | null
+  remainingPercent: number | null
+}
+
+export type TelemetryTurn = TurnRecord & {
+  itemIds?: readonly string[]
+}
+
+function estimateTextTokens(text: string | null | undefined): number {
+  if (!text) return 0
+  return Math.ceil(text.length / 3)
+}
+
+function estimateToolItemTokens(item: TurnItemRecord): number {
+  let chars = item.text ? item.text.length : 0
+  if (item.meta && typeof item.meta === 'object') {
+    const meta = item.meta as Record<string, unknown>
+    for (const key of ['output', 'inputSummary', 'command', 'title']) {
+      const val = meta[key]
+      if (typeof val === 'string') chars += val.length
+    }
+  }
+  return Math.max(24, Math.ceil(chars / 3))
+}
+
+const SEGMENT_META: Readonly<
+  Record<ContextSegmentKey, { label: string; colorClass: string }>
+> = {
+  reasoning: { label: '推理过程', colorClass: 'bg-violet-500' },
+  tool_results: { label: '工具结果', colorClass: 'bg-cyan-600 dark:bg-cyan-400' },
+  prose: { label: '对话正文', colorClass: 'bg-blue-500' },
+  attachments: { label: '文件与图片', colorClass: 'bg-emerald-500' },
+  system: { label: '系统与协议', colorClass: 'bg-amber-600/85 dark:bg-amber-400/85' }
+}
+
+/**
+ * Computes cumulative session/token telemetry across the thread and normalizes an estimated
+ * per-category breakdown of active context tokens against the CLI-reported `contextUsage.usedTokens`.
+ */
+export function computeSessionTelemetry(args: {
+  turns: readonly TelemetryTurn[]
+  getItem: (itemId: string) => TurnItemRecord | undefined
+  contextUsage: ContextUsageSummary
+}): SessionTelemetrySummary {
+  const { turns, getItem, contextUsage } = args
+
+  let rounds = 0
+  let toolSteps = 0
+  let totalDurationMs = 0
+  let totalInputTokens = 0
+  let totalCachedReadTokens = 0
+  let totalCacheCreationTokens = 0
+  let totalOutputTokens = 0
+
+  let dividerIndex = -1
+  for (let i = 0; i < turns.length; i++) {
+    const turn = turns[i]!
+    if (turn.role === 'system' && turn.userText === 'context_cleared') {
+      dividerIndex = i
+      continue
+    }
+    if (turn.role === 'user') {
+      rounds += 1
+      continue
+    }
+    if (turn.role !== 'assistant') continue
+
+    if (typeof turn.durationMs === 'number' && turn.durationMs > 0) {
+      totalDurationMs += turn.durationMs
+    }
+    if (turn.usage) {
+      totalInputTokens += Math.max(0, turn.usage.inputTokens ?? 0)
+      totalCachedReadTokens += Math.max(0, turn.usage.cachedInputTokens ?? 0)
+      totalCacheCreationTokens += Math.max(0, turn.usage.cacheCreationInputTokens ?? 0)
+      totalOutputTokens += Math.max(0, turn.usage.outputTokens ?? 0)
+    }
+    for (const itemId of turn.itemIds ?? []) {
+      const item = getItem(itemId)
+      if (item?.kind === 'tool_call') toolSteps += 1
+    }
+  }
+
+  // Active slice (after latest context_cleared divider) for live context breakdown
+  const activeSlice = turns.slice(dividerIndex + 1)
+  let rawReasoning = 0
+  let rawToolResults = 0
+  let rawProse = 0
+  let rawAttachments = 0
+
+  for (const turn of activeSlice) {
+    if (turn.role === 'user') {
+      rawProse += estimateTextTokens(turn.userText)
+      for (const att of turn.attachments ?? []) {
+        if (att.kind === 'image') {
+          rawAttachments += 1000
+        } else {
+          rawAttachments += Math.max(200, Math.ceil((att.path?.length ?? att.name?.length ?? 24) * 10))
+        }
+      }
+      continue
+    }
+    if (turn.role !== 'assistant') continue
+    for (const itemId of turn.itemIds ?? []) {
+      const item = getItem(itemId)
+      if (!item) continue
+      if (item.kind === 'thinking') {
+        rawReasoning += estimateTextTokens(item.text)
+      } else if (item.kind === 'tool_call') {
+        rawToolResults += estimateToolItemTokens(item)
+      } else if (item.kind === 'text') {
+        rawProse += estimateTextTokens(item.text)
+      }
+    }
+  }
+
+  const used = Math.max(0, Math.round(contextUsage.usedTokens))
+  const windowTokens = contextUsage.windowTokens
+  const rawContentSum = rawReasoning + rawToolResults + rawProse + rawAttachments
+
+  let tokReasoning = 0
+  let tokTools = 0
+  let tokProse = 0
+  let tokAttachments = 0
+  let tokSystem = 0
+
+  if (used > 0) {
+    if (rawContentSum === 0) {
+      tokSystem = used
+    } else if (rawContentSum <= used) {
+      tokReasoning = rawReasoning
+      tokTools = rawToolResults
+      tokProse = rawProse
+      tokAttachments = rawAttachments
+      tokSystem = used - rawContentSum
+    } else {
+      tokSystem = Math.min(Math.round(used * 0.05), 2_000)
+      const budget = Math.max(0, used - tokSystem)
+      const scale = budget / rawContentSum
+      tokReasoning = Math.round(rawReasoning * scale)
+      tokTools = Math.round(rawToolResults * scale)
+      tokProse = Math.round(rawProse * scale)
+      tokAttachments = Math.max(0, budget - tokReasoning - tokTools - tokProse)
+    }
+  }
+
+  const denom = windowTokens && windowTokens > 0 ? windowTokens : Math.max(1, used)
+  const rawTokensByKey: Record<ContextSegmentKey, number> = {
+    reasoning: tokReasoning,
+    tool_results: tokTools,
+    prose: tokProse,
+    attachments: tokAttachments,
+    system: tokSystem
+  }
+  const segments: ContextBreakdownSegment[] = (
+    ['reasoning', 'tool_results', 'prose', 'attachments', 'system'] as const
+  )
+    .map((key) => {
+      const tokens = rawTokensByKey[key]
+      const percent = used > 0 ? Number(((tokens / denom) * 100).toFixed(1)) : 0
+      return {
+        key,
+        label: SEGMENT_META[key].label,
+        tokens,
+        percent,
+        colorClass: SEGMENT_META[key].colorClass
+      }
+    })
+    .filter((s) => s.tokens > 0)
+
+  const remainingTokens =
+    windowTokens && windowTokens > 0 ? Math.max(0, windowTokens - used) : null
+  const remainingPercent =
+    windowTokens && windowTokens > 0 && remainingTokens !== null
+      ? Number(((remainingTokens / windowTokens) * 100).toFixed(1))
+      : null
+
+  const totalCacheDenom = totalInputTokens + totalCachedReadTokens
+  const cacheHitPercent =
+    totalCacheDenom > 0 && totalCachedReadTokens > 0
+      ? Math.min(99, Math.round((totalCachedReadTokens / totalCacheDenom) * 100))
+      : null
+
+  const avgOutputTokensPerSec =
+    totalDurationMs >= 1000 && totalOutputTokens > 0
+      ? Math.round(totalOutputTokens / (totalDurationMs / 1000))
+      : null
+
+  return {
+    rounds,
+    toolSteps,
+    totalDurationMs,
+    avgOutputTokensPerSec,
+    totalInputTokens,
+    totalCachedReadTokens,
+    totalCacheCreationTokens,
+    totalOutputTokens,
+    cacheHitPercent,
+    segments,
+    remainingTokens,
+    remainingPercent
   }
 }

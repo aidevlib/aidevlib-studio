@@ -1,6 +1,10 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, Loader2 } from 'lucide-react'
-import { applyDocumentTheme, useWorkbenchStore } from '@/store/workbench-store'
+import {
+  applyDocumentTheme,
+  getOverviewAutoShowMinWidth,
+  useWorkbenchStore
+} from '@/store/workbench-store'
 import { useWorkStore } from '@/store/work-store'
 import { useTeamStore } from '@/store/team-store'
 import { useUpdateStore } from '@/store/update-store'
@@ -93,8 +97,6 @@ function ConcurrentExecutionDialog(): React.JSX.Element {
   )
 }
 
-const OVERVIEW_AUTO_SHOW_MIN_WIDTH = 920
-
 const LazyProjectCommandCenter = lazy(() => import('@/modules/pm/ProjectCommandCenter'))
 
 export function App(): React.JSX.Element {
@@ -102,6 +104,7 @@ export function App(): React.JSX.Element {
   const platform = useWorkbenchStore((s) => s.platform)
   const sidebarOpen = useWorkbenchStore((s) => s.sidebarOpen)
   const settingsTheme = useWorkbenchStore((s) => s.settings.theme)
+  const chatWidth = useWorkbenchStore((s) => s.settings.chatWidth)
   const activeProjectId = useWorkbenchStore((s) => s.activeProjectId)
   const projects = useWorkbenchStore((s) => s.projects)
   const prototypeStudioOpen = useWorkbenchStore((s) => s.prototypeStudioOpen)
@@ -133,14 +136,15 @@ export function App(): React.JSX.Element {
     return subscribeWindowChromeInsets(platform)
   }, [platform])
 
-  // Track <main> chat stage width so Overview auto-hides when narrowed (< 920px)
-  // and auto-restores whenever width reaches standard (>= 920px) if user pinned it open.
+  // Track <main> chat stage width relative to chatWidth so Overview auto-hides when narrowed
+  // and auto-restores whenever width has room for docked side-by-side display without overlapping prose.
   useEffect(() => {
     if (!bootstrapped) return
     const el = mainStageRef.current
     if (!el) return
+    const minWidth = getOverviewAutoShowMinWidth(chatWidth)
     const syncWidth = (width: number): void => {
-      setOverviewAutoEligible(width >= OVERVIEW_AUTO_SHOW_MIN_WIDTH)
+      setOverviewAutoEligible(width >= minWidth)
     }
     syncWidth(el.getBoundingClientRect().width)
     const observer = new ResizeObserver((entries) => {
@@ -151,7 +155,7 @@ export function App(): React.JSX.Element {
     })
     observer.observe(el)
     return () => observer.disconnect()
-  }, [bootstrapped, setOverviewAutoEligible])
+  }, [bootstrapped, chatWidth, setOverviewAutoEligible])
 
   useEffect(() => {
     void bootstrap()

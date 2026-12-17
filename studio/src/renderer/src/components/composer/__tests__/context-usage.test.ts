@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import type { ModelOption, TurnRecord } from '@aidevlib/agent-chat-engine'
+import type { ModelOption, TurnItemRecord, TurnRecord } from '@aidevlib/agent-chat-engine'
 import {
   computeActiveContextUsage,
+  computeSessionTelemetry,
   formatCompactTokens,
-  resolveFallbackContextWindow
+  resolveFallbackContextWindow,
+  type TelemetryTurn
 } from '../context-usage'
 
 function makeTurn(overrides: Partial<TurnRecord>): TurnRecord {
@@ -17,8 +19,8 @@ function makeTurn(overrides: Partial<TurnRecord>): TurnRecord {
     effort: 'high',
     status: 'completed',
     userText: overrides.userText ?? null,
-    attachments: [],
-    durationMs: 1000,
+    attachments: overrides.attachments ?? [],
+    durationMs: overrides.durationMs ?? 1000,
     usage: overrides.usage ?? null,
     createdAt: 1000,
     completedAt: 2000
@@ -150,5 +152,133 @@ describe('context-usage', () => {
     expect(upgraded.windowTokens).toBe(1_000_000)
     expect(upgraded.percent).toBe(10)
     expect(upgraded.tier).toBe('normal')
+  })
+
+  it('computes cumulative session telemetry and normalizes active context breakdown segments', () => {
+    const items = new Map<string, TurnItemRecord>([
+      [
+        'i-think',
+        {
+          id: 'i-think',
+          turnId: 'a2',
+          seq: 1,
+          kind: 'thinking',
+          status: 'completed',
+          text: 't'.repeat(3_000),
+          meta: null,
+          updatedAt: 100
+        }
+      ],
+      [
+        'i-tool',
+        {
+          id: 'i-tool',
+          turnId: 'a2',
+          seq: 2,
+          kind: 'tool_call',
+          status: 'completed',
+          text: 'read_file',
+          meta: { output: 'x'.repeat(6_000) },
+          updatedAt: 101
+        }
+      ],
+      [
+        'i-text',
+        {
+          id: 'i-text',
+          turnId: 'a2',
+          seq: 3,
+          kind: 'text',
+          status: 'completed',
+          text: 'p'.repeat(1_500),
+          meta: null,
+          updatedAt: 102
+        }
+      ]
+    ])
+
+    const turns: TelemetryTurn[] = [
+      makeTurn({
+        id: 'u1',
+        seq: 1,
+        role: 'user',
+        userText: 'old round'
+      }),
+      makeTurn({
+        id: 'a1',
+        seq: 2,
+        role: 'assistant',
+        durationMs: 2000,
+        usage: { inputTokens: 1_000, cachedInputTokens: 9_000, outputTokens: 500 }
+      }),
+      makeTurn({ id: 'sys1', seq: 3, role: 'system', userText: 'context_cleared' }),
+      {
+        ...makeTurn({
+          id: 'u2',
+          seq: 4,
+          role: 'user',
+          userText: 'q'.repeat(600)
+        }),
+        attachments: [
+          { id: 'img1', kind: 'image', name: 'shot.png', mimeType: 'image/png', base64: 'abc' }
+        ]
+      },
+      {
+        ...makeTurn({
+          id: 'a2',
+          seq: 5,
+          role: 'assistant',
+          durationMs: 4000,
+          usage: {
+            inputTokens: 4_000,
+            cachedInputTokens: 16_000,
+            cacheCreationInputTokens: 500,
+            outputTokens: 700,
+            contextTokens: 20_000,
+            contextWindow: 200_000
+          }
+        }),
+        itemIds: ['i-think', 'i-tool', 'i-text']
+      }
+    ]
+
+    const contextUsage = computeActiveContextUsage(turns, 'claude', 'sonnet', MODELS)
+    const tel = computeSessionTelemetry({
+      turns,
+      getItem: (id) => items.get(id),
+      contextUsage
+    })
+
+    // Cumulative across all turns (even before context_cleared)
+    expect(tel.rounds).toBe(2)
+    expect(tel.toolSteps).toBe(1)
+    expect(tel.totalDurationMs).toBe(6000)
+    expect(tel.totalInputTokens).toBe(5_000)
+    expect(tel.totalCachedReadTokens).toBe(25_000)
+    expect(tel.totalCacheCreationTokens).toBe(500)
+    expect(tel.totalOutputTokens).toBe(1_200)
+    expect(tel.avgOutputTokensPerSec).toBe(200)
+    expect(tel.cacheHitPercent).toBe(83)
+    expect(tel.remainingTokens).toBe(180_000)
+
+    // Active breakdown sums strictly to contextUsage.usedTokens (20_000)
+    const sumSegTokens = tel.segments.reduce((acc, s) => acc + s.tokens, 0)
+    expect(sumSegTokens).toBe(20_000)
+    expect(tel.segments.map((s) => s.key)).toEqual([
+      'reasoning',
+      'tool_results',
+      'prose',
+      'attachments',
+      'system'
+    ])
+
+    // Also scales proportionally when raw text exceeds usedTokens
+    const tightUsage = { ...contextUsage, usedTokens: 1_000 }
+    const scaled = computeSessionTelemetry({
+      turns,
+      getItem: (id) => items.get(id),
+      contextUsage: tightUsage
+    })
+    expect(scaled.segments.reduce((acc, s) => acc + s.tokens, 0)).toBe(1_000)
   })
 })

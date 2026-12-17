@@ -7,7 +7,11 @@ import type {
 } from '@aidevlib/agent-chat-engine'
 import { KeyedEntityStore } from '../store/keyed-entity-store'
 import { splitTopLevelMarkdownBlocks } from '../components/markdown/markdown-blocks'
-import { getComposerDraftKey, useWorkbenchStore } from '../store/workbench-store'
+import {
+  getComposerDraftKey,
+  getOverviewAutoShowMinWidth,
+  useWorkbenchStore
+} from '../store/workbench-store'
 
 describe('KeyedEntityStore', () => {
   it('only notifies subscribers for the mutated key and cleans up empty buckets', () => {
@@ -681,5 +685,11 @@ describe('main-stage project plugins & command center routing', () => {
     expect(state.commandCenterOpen).toBe(false)
     expect(state.prototypeStudioOpen).toBe(false)
     expect(state.activeThreadId).toBe('thr_1')
+  })
+
+  it('scales overview auto-show threshold with chatWidth setting', () => {
+    expect(getOverviewAutoShowMinWidth('standard')).toBe(1040)
+    expect(getOverviewAutoShowMinWidth('wide')).toBe(1120)
+    expect(getOverviewAutoShowMinWidth('full')).toBe(1180)
   })
 })

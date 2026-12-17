@@ -14,6 +14,7 @@ import { Tooltip } from '@/components/ui/tooltip'
 import { showToast } from '@/components/ui/toast'
 import { cn } from '@/lib/cn'
 import { ConversationRuler } from './ConversationRuler'
+import { ProgressiveBlurEdges } from './ProgressiveBlurEdges'
 
 const PROJECT_QUICK_PROMPTS = [
   '/team ',
@@ -420,8 +421,8 @@ export function ChatStage({
         ref={scrollRef}
         className={cn(
           'thin-scroll min-h-0 flex-1 overflow-y-auto transition-opacity duration-150',
-          // Non-compact keeps a 40px right gutter so the conversation ruler never covers user bubbles.
-          compact ? 'px-3.5 pt-3 pb-6' : 'px-10 pt-4 pb-10',
+          // Non-compact keeps a 40px left gutter so the conversation ruler never covers assistant prose.
+          compact ? 'px-3.5 pt-4 pb-8' : 'px-10 pt-5 pb-12',
           transcriptLoading && 'opacity-55'
         )}
       >
@@ -446,6 +447,10 @@ export function ChatStage({
           )}
         </div>
       </div>
+      <ProgressiveBlurEdges
+        scrollRef={scrollRef}
+        contentKey={`${activeThreadId ?? ''}:${timelineEntries.length}:${Boolean(activeThreadId && runningThreads[activeThreadId])}`}
+      />
       {!compact && <ConversationRuler turns={activeTurns} scrollRef={scrollRef} />}
       </div>
 
@@ -470,12 +475,6 @@ export function ChatStage({
           <ArrowDown className="size-4" />
         </button>
       </div>
-
-      {/* Subtle bottom gradient curtain behind floating pill */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none -mt-6 h-6 shrink-0 bg-gradient-to-t from-[var(--surface-canvas)] to-transparent"
-      />
 
       <BackgroundTasksBar threadId={activeThreadId} />
       <FloatingPillComposer compact={compact} onAfterSend={handleAfterSend} />
