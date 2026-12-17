@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import type {
   ApprovalMeta,
+  ChatAttachment,
   EffortLevel,
   EffortOption,
   ModelOption,
@@ -199,19 +200,36 @@ export function buildCodexThreadStartParams(input: {
 export function buildCodexTurnStartParams(input: {
   threadId: string
   text: string
+  attachments?: readonly ChatAttachment[]
   modelId?: string | null
   effort?: string | null
   executionMode?: TurnExecutionMode
   permissionMode?: PermissionMode
 }): Record<string, unknown> {
   const perm = resolveCodexPermissionConfig(input)
+  const fileHints = (input.attachments ?? [])
+    .filter((a) => a.kind === 'file' && a.path)
+    .map((a) => a.path as string)
+  const textWithFiles =
+    fileHints.length > 0
+      ? `${input.text}\n\n[Referenced files: ${fileHints.join(', ')}]`
+      : input.text
   const effectiveText =
     perm.effectiveMode === 'read_only'
-      ? `${CODEX_PLAN_PROMPT_PREFIX}\n\n${input.text}`
-      : input.text
+      ? `${CODEX_PLAN_PROMPT_PREFIX}\n\n${textWithFiles}`
+      : textWithFiles
+  const inputItems: Array<Record<string, unknown>> = [{ type: 'text', text: effectiveText }]
+  for (const attachment of input.attachments ?? []) {
+    if (attachment.kind === 'image' && attachment.base64) {
+      inputItems.push({
+        type: 'image',
+        url: `data:${attachment.mimeType || 'image/png'};base64,${attachment.base64}`
+      })
+    }
+  }
   return {
     threadId: input.threadId,
-    input: [{ type: 'text', text: effectiveText }],
+    input: inputItems,
     ...(input.modelId ? { model: input.modelId } : {}),
     ...(input.effort ? { effort: input.effort } : {}),
     sandbox: perm.sandbox,
@@ -640,6 +658,7 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
           buildCodexTurnStartParams({
             threadId: resolvedThreadId,
             text: request.text,
+            attachments: request.attachments,
             modelId: request.modelId,
             effort: request.effort,
             executionMode: request.executionMode,

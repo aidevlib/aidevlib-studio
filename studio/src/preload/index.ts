@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron'
+import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { EngineStreamEvent } from '@aidevlib/agent-chat-engine'
 import type {
   AppUpdateState,
@@ -82,6 +82,16 @@ const workbenchApi: WorkbenchApi = {
     ipcRenderer.invoke('files:resolveChatPath', rawTarget, projectRoot, hints),
   readLocalFilePreview: (absolutePath, projectRoot) =>
     ipcRenderer.invoke('files:readLocalPreview', absolutePath, projectRoot),
+  getPathForFile: (file) => {
+    try {
+      return webUtils.getPathForFile(file as File)
+    } catch {
+      return ''
+    }
+  },
+  readClipboardCopiedFiles: () => ipcRenderer.invoke('clipboard:readCopiedFiles'),
+  resolveLocalFileAttachments: (paths, projectRoot) =>
+    ipcRenderer.invoke('files:resolveLocalAttachments', paths, projectRoot),
 
   // Plans & Bidirectional Markdown Sync
   listPlans: (projectId) => ipcRenderer.invoke('plans:list', projectId),

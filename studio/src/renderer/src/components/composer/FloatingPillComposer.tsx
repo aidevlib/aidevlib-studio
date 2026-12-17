@@ -9,9 +9,9 @@ import {
   ClipboardCheck,
   Command,
   Eraser,
-  ImagePlus,
   Layers,
   Palette,
+  Paperclip,
   Plus,
   SlidersHorizontal,
   Sparkles,
@@ -52,7 +52,13 @@ import {
   resolveSlashCommandCategory,
   type SlashCommandCategory
 } from './composer-token-nodes'
-import { FileTypeIcon } from '@/components/file-tree'
+import { FileTypeIcon, FolderIcon } from '@/components/file-tree'
+import {
+  isRasterImagePath,
+  looksLikePossibleCopiedFileLabels,
+  mergeUniqueAttachments,
+  shouldTreatPasteAsCopiedFiles
+} from '@shared/clipboard-files'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import {
   DropdownMenu,
@@ -244,6 +250,21 @@ function readFileAsBase64(file: File): Promise<string> {
     reader.onerror = () => reject(reader.error)
     reader.readAsDataURL(file)
   })
+}
+
+function extractEventFilePaths(files: readonly File[]): string[] {
+  const getPathForFile = window.workbenchApi?.getPathForFile
+  if (typeof getPathForFile !== 'function') return []
+  const paths: string[] = []
+  for (const file of files) {
+    try {
+      const p = getPathForFile(file)
+      if (p) paths.push(p)
+    } catch {
+      // Ignore in-memory blobs without a backing file path
+    }
+  }
+  return paths
 }
 
 export function FloatingPillComposer({
@@ -842,31 +863,102 @@ export function FloatingPillComposer({
     ]
   )
 
-  const handleFilesSelected = useCallback(async (files: FileList | File[]) => {
-    const incoming = Array.from(files)
-    if (incoming.length === 0) return
-    const next: ChatAttachment[] = []
-    for (const file of incoming) {
-      if (file.type.startsWith('image/')) {
-        const base64 = await readFileAsBase64(file)
-        next.push({
-          id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          kind: 'image',
-          name: file.name || 'image.png',
-          mimeType: file.type || 'image/png',
-          base64,
-          sizeBytes: file.size
-        })
+  const handleLocalFilePaths = useCallback(
+    async (paths: readonly string[], targetDraftKey?: string): Promise<number> => {
+      const cleanPaths = paths.map((p) => p.trim()).filter(Boolean)
+      if (cleanPaths.length === 0) return 0
+      const resolved = await window.workbenchApi.resolveLocalFileAttachments(
+        cleanPaths,
+        activeProject?.rootPath ?? null
+      )
+      if (resolved.length > 0) {
+        const key = targetDraftKey ?? draftKeyRef.current
+        const prev = useWorkbenchStore.getState().composerDraftsByKey[key]?.attachments ?? []
+        setComposerDraftAttachments(key, mergeUniqueAttachments(prev, resolved))
       }
-    }
-    if (next.length > 0) {
-      const key = draftKeyRef.current
-      const prev = useWorkbenchStore.getState().composerDraftsByKey[key]?.attachments ?? []
-      setComposerDraftAttachments(key, [...prev, ...next])
-    } else {
-      showToast('当前仅支持图片附件；工程文件请使用 @ 引用', 'info')
-    }
-  }, [setComposerDraftAttachments])
+      return resolved.length
+    },
+    [activeProject?.rootPath, setComposerDraftAttachments]
+  )
+
+  const insertPastedPlainText = useCallback(
+    (pastedText: string) => {
+      if (!editor || !pastedText) return
+      if (
+        /^\/(?:do|fix|team|spec|log|clear|proto)(?:\s|$)/i.test(pastedText.trim()) ||
+        /(?:^|\s)@[^\s@]+\//.test(pastedText)
+      ) {
+        const currentText = editor.getText({ blockSeparator: '\n' }).trim()
+        if (!currentText) {
+          editor.commands.setContent(
+            parsePlainTextToComposerContent(
+              pastedText,
+              keyStateRef.current.knownCommandCategories
+            ),
+            { emitUpdate: true }
+          )
+          editor.commands.focus('end')
+          return
+        }
+      }
+      editor.view.pasteText(pastedText)
+    },
+    [editor]
+  )
+
+  const handleFilesSelected = useCallback(
+    async (files: FileList | File[]) => {
+      const incoming = Array.from(files)
+      if (incoming.length === 0) return
+
+      const getPathForFile = window.workbenchApi?.getPathForFile
+      const localPaths: string[] = []
+      const inMemoryFiles: File[] = []
+      for (const file of incoming) {
+        let localPath = ''
+        if (typeof getPathForFile === 'function') {
+          try {
+            localPath = getPathForFile(file)
+          } catch {
+            localPath = ''
+          }
+        }
+        if (localPath) {
+          localPaths.push(localPath)
+        } else {
+          inMemoryFiles.push(file)
+        }
+      }
+
+      let addedCount = await handleLocalFilePaths(localPaths)
+
+      const nextImages: ChatAttachment[] = []
+      for (const file of inMemoryFiles) {
+        if (file.type.startsWith('image/')) {
+          const base64 = await readFileAsBase64(file)
+          nextImages.push({
+            id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            kind: 'image',
+            name: file.name || 'image.png',
+            mimeType: file.type || 'image/png',
+            base64,
+            sizeBytes: file.size
+          })
+        }
+      }
+      if (nextImages.length > 0) {
+        const key = draftKeyRef.current
+        const prev = useWorkbenchStore.getState().composerDraftsByKey[key]?.attachments ?? []
+        setComposerDraftAttachments(key, mergeUniqueAttachments(prev, nextImages))
+        addedCount += nextImages.length
+      }
+
+      if (addedCount === 0) {
+        showToast('无法读取所选文件或暂不支持该类型', 'info')
+      }
+    },
+    [handleLocalFilePaths, setComposerDraftAttachments]
+  )
 
   const handleSubmit = useCallback(async () => {
     if (!editor || isRunning) return
@@ -1453,17 +1545,76 @@ export function FloatingPillComposer({
 
       {/* Authentic ChatGPT Elevated Floating Composer */}
       <div
-        onPaste={(e) => {
-          const files = e.clipboardData?.files
-          if (files && files.length > 0) {
-            const hasImage = Array.from(files).some((f) => f.type.startsWith('image/'))
-            if (hasImage) {
-              e.preventDefault()
-            }
-            void handleFilesSelected(files)
+        onPasteCapture={(e) => {
+          if (e.defaultPrevented) return
+          if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
             return
           }
           const pastedText = e.clipboardData?.getData('text/plain') ?? ''
+          const files = Array.from(e.clipboardData?.files ?? [])
+          const eventPaths = extractEventFilePaths(files)
+          const hasImageFile = files.some((f) => f.type.startsWith('image/'))
+          const key = draftKeyRef.current
+
+          if (eventPaths.length > 0 && shouldTreatPasteAsCopiedFiles(pastedText, eventPaths)) {
+            e.preventDefault()
+            void (async () => {
+              const nativePaths =
+                (await window.workbenchApi?.readClipboardCopiedFiles?.().catch(() => [])) ?? []
+              const finalPaths =
+                nativePaths.length > 0 &&
+                (nativePaths.length >= eventPaths.length ||
+                  shouldTreatPasteAsCopiedFiles(pastedText, nativePaths))
+                  ? nativePaths
+                  : eventPaths
+              await handleLocalFilePaths(finalPaths, key)
+            })()
+            return
+          }
+
+          if (files.length === 0 && pastedText === '') {
+            void (async () => {
+              const nativePaths =
+                (await window.workbenchApi?.readClipboardCopiedFiles?.().catch(() => [])) ?? []
+              if (nativePaths.length > 0) {
+                await handleLocalFilePaths(nativePaths, key)
+              }
+            })()
+            return
+          }
+
+          if (hasImageFile && eventPaths.length === 0) {
+            e.preventDefault()
+            void (async () => {
+              const nativePaths =
+                (await window.workbenchApi?.readClipboardCopiedFiles?.().catch(() => [])) ?? []
+              if (
+                nativePaths.length > 0 &&
+                shouldTreatPasteAsCopiedFiles(pastedText, nativePaths) &&
+                (pastedText.trim() !== '' || nativePaths.some((p) => !isRasterImagePath(p)))
+              ) {
+                await handleLocalFilePaths(nativePaths, key)
+              } else {
+                await handleFilesSelected(files)
+              }
+            })()
+            return
+          }
+
+          if (pastedText !== '' && looksLikePossibleCopiedFileLabels(pastedText)) {
+            e.preventDefault()
+            void (async () => {
+              const nativePaths =
+                (await window.workbenchApi?.readClipboardCopiedFiles?.().catch(() => [])) ?? []
+              if (nativePaths.length > 0 && shouldTreatPasteAsCopiedFiles(pastedText, nativePaths)) {
+                await handleLocalFilePaths(nativePaths, key)
+              } else {
+                insertPastedPlainText(pastedText)
+              }
+            })()
+            return
+          }
+
           if (
             pastedText &&
             editor &&
@@ -1519,7 +1670,7 @@ export function FloatingPillComposer({
       >
         {isDraggingFiles && (
           <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-[25px] bg-[var(--surface-composer)]/90 text-xs font-medium text-[var(--text-primary)] backdrop-blur-xs">
-            松开以添加图片附件
+            松开以添加文件或图片附件
           </div>
         )}
 
@@ -1570,27 +1721,34 @@ export function FloatingPillComposer({
                 )
               }
 
+              const sizeText = formatAttachmentBytes(att.sizeBytes)
+              const tooltipText = sizeText
+                ? `${att.path ?? att.name} · ${sizeText}`
+                : (att.path ?? att.name)
               return (
-                <div
-                  key={att.id}
-                  className="group relative flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--surface-pill)] py-1 pr-1.5 pl-2 text-xs text-[var(--text-primary)]"
-                >
-                  <FileTypeIcon name={att.name} className="size-3.5 shrink-0" />
-                  <span className="max-w-[140px] truncate">{att.name}</span>
-                  <button
-                    type="button"
-                    aria-label="移除附件"
-                    onClick={() =>
-                      setComposerDraftAttachments(
-                        draftKey,
-                        attachments.filter((item) => item.id !== att.id)
-                      )
-                    }
-                    className="inline-flex size-4 cursor-pointer items-center justify-center rounded-full text-[var(--text-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
-                  >
-                    <X className="size-3" />
-                  </button>
-                </div>
+                <Tooltip key={att.id} content={tooltipText}>
+                  <div className="group relative flex shrink-0 items-center gap-1.5 rounded-xl bg-[var(--surface-pill)] py-1 pr-1.5 pl-2 text-xs text-[var(--text-primary)]">
+                    {att.mimeType === 'inode/directory' ? (
+                      <FolderIcon name={att.name} className="size-3.5 shrink-0" />
+                    ) : (
+                      <FileTypeIcon name={att.name} className="size-3.5 shrink-0" />
+                    )}
+                    <span className="max-w-[140px] truncate">{att.name}</span>
+                    <button
+                      type="button"
+                      aria-label="移除附件"
+                      onClick={() =>
+                        setComposerDraftAttachments(
+                          draftKey,
+                          attachments.filter((item) => item.id !== att.id)
+                        )
+                      }
+                      className="inline-flex size-4 cursor-pointer items-center justify-center rounded-full text-[var(--text-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  </div>
+                </Tooltip>
               )
             })}
           </div>
@@ -1668,7 +1826,6 @@ export function FloatingPillComposer({
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/*"
               multiple
               className="hidden"
               onChange={(e) => {
@@ -1703,8 +1860,8 @@ export function FloatingPillComposer({
                     fileInputRef.current?.click()
                   }}
                 >
-                  <ImagePlus className="size-4 text-[var(--text-secondary)]" />
-                  <span>添加图片附件</span>
+                  <Paperclip className="size-4 text-[var(--text-secondary)]" />
+                  <span>添加文件或图片</span>
                 </DropdownMenuItem>
                 {activeProject && (
                   <DropdownMenuItem

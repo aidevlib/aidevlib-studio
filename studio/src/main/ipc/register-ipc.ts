@@ -95,6 +95,10 @@ import {
 } from '../services/file-browser-service'
 import { searchProjectFiles } from '../services/project-files-service'
 import {
+  readClipboardCopiedFilePaths,
+  resolveLocalFileAttachments
+} from '../services/clipboard-files-service'
+import {
   discoverCandidatePlanFiles,
   parsePlanBundle,
   resolveInRepo
@@ -398,6 +402,12 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
     'files:readLocalPreview',
     (_e, absolutePath: string, projectRoot?: string | null) =>
       readLocalFilePreview(absolutePath, projectRoot)
+  )
+  ipcMain.handle('clipboard:readCopiedFiles', () => readClipboardCopiedFilePaths())
+  ipcMain.handle(
+    'files:resolveLocalAttachments',
+    (_e, paths: string[], projectRoot?: string | null) =>
+      resolveLocalFileAttachments(paths, projectRoot)
   )
 
   // Plans & Bidirectional Markdown Sync

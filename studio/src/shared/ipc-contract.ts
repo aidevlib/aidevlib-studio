@@ -9,6 +9,7 @@ import type {
   BotRecord,
   BotStatus,
   ChangedFileStat,
+  ChatAttachment,
   ClearThreadContextResult,
   CreateBotInput,
   CreateEntityLinkInput,
@@ -1119,6 +1120,12 @@ export interface WorkbenchApi {
     absolutePath: string,
     projectRoot?: string | null
   ): Promise<FilePreviewData>
+  getPathForFile(file: Blob): string
+  readClipboardCopiedFiles(): Promise<string[]>
+  resolveLocalFileAttachments(
+    paths: string[],
+    projectRoot?: string | null
+  ): Promise<ChatAttachment[]>
 
   // Plans & Bidirectional Markdown Sync
   listPlans(projectId: string): Promise<PlanRecord[]>

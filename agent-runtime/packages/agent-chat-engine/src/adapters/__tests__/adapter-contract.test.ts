@@ -434,4 +434,38 @@ describe('Adapter read-only Plan mode & 3-tier PermissionMode helpers', () => {
     })
     expect((turnParams.input as Array<{ text: string }>)[0]?.text).toContain('Verify blockers')
   })
+
+  it('includes file hints and image blocks in buildCodexTurnStartParams attachments', () => {
+    const turnParams = buildCodexTurnStartParams({
+      threadId: 'th-2',
+      text: 'Inspect attached files',
+      attachments: [
+        {
+          id: 'file-1',
+          kind: 'file',
+          name: 'app.ts',
+          mimeType: 'text/typescript',
+          path: 'src/app.ts'
+        },
+        {
+          id: 'img-1',
+          kind: 'image',
+          name: 'shot.png',
+          mimeType: 'image/png',
+          base64: 'AQID'
+        }
+      ]
+    })
+
+    expect(turnParams.input).toEqual([
+      {
+        type: 'text',
+        text: 'Inspect attached files\n\n[Referenced files: src/app.ts]'
+      },
+      {
+        type: 'image',
+        url: 'data:image/png;base64,AQID'
+      }
+    ])
+  })
 })
