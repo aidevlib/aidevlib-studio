@@ -70,6 +70,7 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
   const openProjectPlugin = useWorkbenchStore((s) => s.openProjectPlugin)
 
   const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [manualReplyDraft, setManualReplyDraft] = useState('')
 
   const statusMeta = TEAM_RUN_STATUS_META[run.status]
   const kindMeta = WORK_ITEM_KIND_TEAM_META[run.kind]
@@ -133,6 +134,44 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
       showToast(err instanceof Error ? err.message : '确认失败', 'error')
     } finally {
       setBusyAction(null)
+    }
+  }
+
+  const handleReplyToManualStep = async (stepId: string): Promise<void> => {
+    const note = manualReplyDraft.trim()
+    if (!note || busyAction) return
+    setBusyAction(`reply:${stepId}`)
+    try {
+      await window.workbenchApi.handbackTeamStep({
+        runId: run.id,
+        stepId,
+        mode: 'resume',
+        note
+      })
+      setManualReplyDraft('')
+      showToast('已发送回复，角色继续执行', 'success')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '发送回复失败', 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleOpenStepThread = async (threadId: string): Promise<void> => {
+    try {
+      const ws = useWorkbenchStore.getState()
+      if (!ws.threads.some((t) => t.id === threadId)) {
+        const list = await window.workbenchApi.listThreads(run.projectId)
+        const found = list.find((t) => t.id === threadId)
+        if (!found) {
+          showToast('未找到该会话（可能已被删除）', 'error')
+          return
+        }
+        ws.upsertThreadRecord(found)
+      }
+      await useWorkbenchStore.getState().enterRoleThread(threadId)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '打开会话失败', 'error')
     }
   }
 
@@ -271,33 +310,113 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
             <Hand className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
             <div className="min-w-0 flex-1">
               <div className="text-xs font-medium text-amber-800 dark:text-amber-200">
-                步骤 #{manualWaitingStep.order} 需要你手动操作或确认：{manualWaitingStep.title}
+                {manualWaitingStep.manualKind === 'question'
+                  ? `步骤 #${manualWaitingStep.order} 正在等待你回答提问：${manualWaitingStep.title}`
+                  : manualWaitingStep.manualKind === 'user_input'
+                    ? `步骤 #${manualWaitingStep.order} 需要你回复信息后继续：${manualWaitingStep.title}`
+                    : `步骤 #${manualWaitingStep.order} 需要你手动操作或确认：${manualWaitingStep.title}`}
               </div>
               <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
                 {manualWaitingStep.manualInstruction || manualWaitingStep.description}
               </p>
-              <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                <Button
-                  variant="primary"
-                  size="sm"
-                  disabled={busyAction !== null}
-                  onClick={() => void handleCompleteManual(manualWaitingStep.id)}
-                >
-                  {busyAction === `manual:${manualWaitingStep.id}` ? (
-                    <Loader2 className="size-3.5 animate-spin" />
-                  ) : (
-                    <Check className="size-3.5" />
-                  )}
-                  我已完成，继续执行
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => openTeamRunDetail(run.id, 'plan')}
-                >
-                  查看操作详情
-                </Button>
-              </div>
+              {manualWaitingStep.manualKind === 'question' ? (
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => {
+                      if (manualWaitingStep.threadId) {
+                        void handleOpenStepThread(manualWaitingStep.threadId)
+                      } else {
+                        openTeamRunDetail(run.id, 'plan')
+                      }
+                    }}
+                  >
+                    进入对话作答
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => openTeamRunDetail(run.id, 'plan')}
+                  >
+                    查看操作详情
+                  </Button>
+                </div>
+              ) : manualWaitingStep.manualKind === 'user_input' ? (
+                <div className="mt-2.5 space-y-2">
+                  <div className="-m-1 p-1">
+                    <input
+                      type="text"
+                      value={manualReplyDraft}
+                      onChange={(e) => setManualReplyDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          void handleReplyToManualStep(manualWaitingStep.id)
+                        }
+                      }}
+                      placeholder="输入回复或口令，按 Enter 发送并继续…"
+                      className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={!manualReplyDraft.trim() || busyAction !== null}
+                      onClick={() => void handleReplyToManualStep(manualWaitingStep.id)}
+                    >
+                      {busyAction === `reply:${manualWaitingStep.id}` ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Check className="size-3.5" />
+                      )}
+                      发送回复并继续
+                    </Button>
+                    {manualWaitingStep.threadId && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => void handleOpenStepThread(manualWaitingStep.threadId!)}
+                      >
+                        进入对话
+                      </Button>
+                    )}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleCompleteManual(manualWaitingStep.id)}
+                    >
+                      标记已完成
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleCompleteManual(manualWaitingStep.id)}
+                  >
+                    {busyAction === `manual:${manualWaitingStep.id}` ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Check className="size-3.5" />
+                    )}
+                    我已完成，继续执行
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => openTeamRunDetail(run.id, 'plan')}
+                  >
+                    查看操作详情
+                  </Button>
+                </div>
+              )}
             </div>
           </div>
         </div>

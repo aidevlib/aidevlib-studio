@@ -791,6 +791,7 @@ export interface TeamPlanStep {
   acceptanceCriteria: string
   manualAction?: boolean
   manualInstruction?: string
+  manualKind?: 'action' | 'user_input' | 'question'
   enabled: boolean
   status: TeamStepStatus
   roundCount?: number
@@ -980,6 +981,7 @@ export interface UpdateTeamStepPatch {
   targetFiles?: string[]
   manualAction?: boolean
   manualInstruction?: string
+  manualKind?: 'action' | 'user_input' | 'question'
   enabled?: boolean
 }
 

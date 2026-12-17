@@ -230,7 +230,7 @@ interface ParsedTeamPlanPayload {
 }
 
 export interface ParsedBoardDirective {
-  kind: 'ask' | 'handoff' | 'reject' | 'done' | 'blocked'
+  kind: 'ask' | 'handoff' | 'reject' | 'done' | 'blocked' | 'need_input'
   targetHandle: string | null
   message: string
   refs: number[]
@@ -746,6 +746,16 @@ function parseDirectiveLine(
         ? (normalizedValid.get(rawTarget) ?? null)
         : rawTarget
 
+  const needInputMatch =
+    trimmed.match(/^(?:@(?:user|human|用户)\s*)?\[(?:need_input|input_required|wait_user)\]\s*[:：]?\s*(.+)$/i) ??
+    trimmed.match(/^@(?:user|human|用户)\s*\[ask\]\s*[:：]?\s*(.+)$/i)
+  if (needInputMatch?.[1]) {
+    const message = needInputMatch[1].trim()
+    return message
+      ? { kind: 'need_input', targetHandle: null, message, refs: extractSeqRefs(message) }
+      : null
+  }
+
   const targetFirst = trimmed.match(
     /^@([a-z0-9][a-z0-9_-]{0,23})\s*\[(ask|handoff|reject)\]\s*[:：]?\s*(.+)$/i
   )
@@ -795,7 +805,12 @@ function parseDirectiveLine(
   return null
 }
 
-const CONCLUSION_DIRECTIVE_KINDS = new Set<ParsedBoardDirective['kind']>(['done', 'blocked', 'reject'])
+const CONCLUSION_DIRECTIVE_KINDS = new Set<ParsedBoardDirective['kind']>([
+  'done',
+  'blocked',
+  'reject',
+  'need_input'
+])
 
 /** Returns the effective conclusion directive (the LAST done / blocked / reject), if any. */
 export function pickConclusionDirective(
@@ -892,6 +907,47 @@ export function parseAcceptanceOutcomeDirectives(text: string): TriadAcceptanceO
   }
 
   return Array.from(outcomes.values())
+}
+
+const IMPLICIT_USER_INPUT_PATTERNS: readonly RegExp[] = [
+  /(?:请|麻烦|需要(?:你|您)?)(?:先)?(?:提供|输入|告知|给出|补充|填写|回复|确认)[^\n]{0,100}(?:口令|密码|密钥|凭据|账号|验证码|token|cookie|api\s*key|登录|配置|环境变量|参数|后再继续|后我(?:将|会|再)|以便继续|才能继续|立即开始)/i,
+  /(?:请|麻烦)(?:先)?(?:提供|输入|告知|给出|回复)[^\n]{2,120}(?:我将|我会|我再|即可|以便|再继续|才能继续|立即开始)/,
+  /(?:等待|需要)(?:你|您)(?:提供|输入|回复|确认|授权|操作)[^\n]{0,100}/,
+  /(?:please|could you|need you to)\s+(?:provide|enter|supply|share|give me|confirm)[^\n]{0,120}(?:password|passcode|credential|token|api\s*key|secret|login|account|otp|input|to continue|to proceed|so i can)/i,
+  /waiting for (?:your|user) (?:input|reply|response|password|credentials|confirmation)/i
+]
+
+/**
+ * Fallback detector when a worker asks the user for credentials, passwords, or external input
+ * in plain prose without a `[need_input]` tag. Inspects the last 3 non-empty lines outside fences.
+ */
+export function detectImplicitUserInputRequest(text: string): string | null {
+  const lines = text.split(/\r?\n/)
+  const outsideLines: string[] = []
+  let inFence = false
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence || !trimmed) continue
+    outsideLines.push(trimmed)
+  }
+
+  const tail = outsideLines.slice(-3)
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const cleaned = tail[i]!
+      .replace(/^[-*+>\s]+/, '')
+      .replace(/^\d+[.)]\s+/, '')
+      .trim()
+    if (!cleaned) continue
+    if (IMPLICIT_USER_INPUT_PATTERNS.some((re) => re.test(cleaned))) {
+      return cleaned.length > 260 ? `${cleaned.slice(0, 257).trimEnd()}…` : cleaned
+    }
+  }
+  return null
 }
 
 export interface LeadDecision {
@@ -1066,6 +1122,7 @@ export const DIRECTIVE_NUDGE_PROMPT = [
   '[结论标签缺失 · 无需重复工作] 你上一轮回复末尾没有可识别的结论行。请只输出一行：',
   '- 已完成：[done] <一句话摘要>',
   '- 遇阻：@lead [blocked:tier_a|tier_b|tier_c] <详情>',
+  '- 需要用户提供口令/凭据/外部信息：[need_input] <具体需要用户提供的信息>',
   '- （仅测试端）发现缺陷：@<作者handle> [reject] <详情>'
 ].join('\n')
 
@@ -2976,6 +3033,8 @@ export class TeamOrchestratorService {
                     ...s,
                     status: 'pending' as const,
                     error: null,
+                    manualKind: undefined,
+                    manualInstruction: undefined,
                     roundCount: (s.roundCount ?? 1) + 1
                   }
                 : s
@@ -3516,6 +3575,8 @@ export class TeamOrchestratorService {
             ...s,
             status: 'completed' as const,
             summary: note,
+            manualKind: undefined,
+            manualInstruction: undefined,
             gateResults,
             ...(scopeViolationFiles.length > 0 ? { scopeViolationFiles } : {}),
             changedFiles: snapshotFiles.length > 0 ? snapshotFiles : s.changedFiles,
@@ -3561,7 +3622,13 @@ export class TeamOrchestratorService {
         status: 'running',
         steps: run.steps.map((s) =>
           s.id === targetStep.id
-            ? { ...s, status: 'pending' as const, verifyGate: null, manualInstruction: undefined }
+            ? {
+                ...s,
+                status: 'pending' as const,
+                verifyGate: null,
+                manualKind: undefined,
+                manualInstruction: undefined
+              }
             : s
         ),
         boardMessages: [
@@ -3692,6 +3759,39 @@ export class TeamOrchestratorService {
       return this.finalizeManualCompletion(run, step, `人工接管完成${note ? `：${note}` : ''}`)
     }
 
+    if (step.manualKind === 'user_input' && !step.takeover?.active) {
+      const saved = this.store.saveRun({
+        ...run,
+        steps: run.steps.map((s) =>
+          s.id === step.id
+            ? {
+                ...s,
+                manualKind: undefined,
+                manualInstruction: undefined
+              }
+            : s
+        ),
+        boardMessages: [
+          ...run.boardMessages,
+          this.makeBoardMessage(run, {
+            stepId: step.id,
+            fromRole: '用户',
+            toRole: this.formatStepActor(step),
+            kind: 'manual',
+            content: `已向「${step.title}」提供回复并继续执行${note ? `：${note}` : ''}`
+          })
+        ]
+      })
+      this.emitRun(saved)
+      const handbackPrompt = [
+        '[用户已回复你请求的信息 · 请继续执行]',
+        note ? `用户回复：\n${note}` : '用户已确认可以继续执行。',
+        '请基于上述信息继续完成本步骤，完成后在末尾输出结论标签（[done] / @<作者handle> [reject] / @lead [blocked:tier_x] / [need_input]）。'
+      ].join('\n\n')
+      await this.launchWorkerStep(saved.id, step.id, handbackPrompt, { preserveContext: true })
+      return this.store.getRun(saved.id)
+    }
+
     const now = this.now()
     const saved = this.store.saveRun({
       ...run,
@@ -3700,6 +3800,7 @@ export class TeamOrchestratorService {
           ? {
               ...s,
               takeover: s.takeover ? { ...s.takeover, active: false, endedAt: now } : null,
+              manualKind: undefined,
               manualInstruction: undefined
             }
           : s
@@ -4025,7 +4126,68 @@ export class TeamOrchestratorService {
   private async handleEngineEvent(event: EngineStreamEvent): Promise<void> {
     if (!('threadId' in event)) return
     const track = this.activeThreads.get(event.threadId)
-    if (!track) return
+    if (!track) {
+      if (event.type === 'turn.started') {
+        const waitingRun = this.store.listRuns().find(
+          (r) =>
+            (r.status === 'awaiting_manual' || r.status === 'running') &&
+            r.steps.some(
+              (s) =>
+                s.threadId === event.threadId &&
+                s.status === 'awaiting_manual' &&
+                !s.takeover?.active &&
+                !s.manualAction
+            )
+        )
+        const waitingStep = waitingRun?.steps.find(
+          (s) =>
+            s.threadId === event.threadId &&
+            s.status === 'awaiting_manual' &&
+            !s.takeover?.active &&
+            !s.manualAction
+        )
+        if (waitingRun && waitingStep) {
+          this.activeThreads.set(event.threadId, {
+            runId: waitingRun.id,
+            stepId: waitingStep.id,
+            phase: 'step',
+            mode: 'work',
+            turnId: event.assistantTurn.id,
+            accumulatedText: ''
+          })
+          const nextSteps = waitingRun.steps.map((s) =>
+            s.id === waitingStep.id
+              ? {
+                  ...s,
+                  status: 'running' as const,
+                  manualKind: undefined,
+                  manualInstruction: undefined,
+                  roundCount: (s.roundCount ?? 1) + 1,
+                  summary: '收到用户回复，继续执行中…'
+                }
+              : s
+          )
+          const updated = this.store.saveRun({
+            ...waitingRun,
+            status: 'running',
+            steps: nextSteps,
+            boardMessages: [
+              ...waitingRun.boardMessages,
+              this.makeBoardMessage(waitingRun, {
+                stepId: waitingStep.id,
+                fromRole: '用户',
+                toRole: this.formatStepActor(waitingStep),
+                kind: 'manual',
+                content: `用户在角色会话中直接回复，已唤醒「${waitingStep.title}」继续执行。`
+              })
+            ]
+          })
+          this.syncLinkedWorkItem(updated)
+          this.emitRun(updated)
+        }
+      }
+      return
+    }
 
     if (event.type === 'item.updated') {
       if (event.item.kind === 'text' && event.item.text) {
@@ -4118,6 +4280,52 @@ export class TeamOrchestratorService {
     }
 
     if (event.type === 'question.requested') {
+      if (track.phase === 'step' && track.stepId) {
+        const run = this.store.getRun(track.runId)
+        const step = run?.steps.find((s) => s.id === track.stepId)
+        if (run && step) {
+          const promptSummary =
+            event.question.questions
+              .map((q) => q.prompt.trim())
+              .filter(Boolean)
+              .join('；') ||
+            event.question.title?.trim() ||
+            event.item.text?.trim() ||
+            '该角色发起了交互提问，请进入会话作答。'
+          const nextSteps = run.steps.map((s) =>
+            s.id === step.id
+              ? {
+                  ...s,
+                  status: 'awaiting_manual' as const,
+                  manualKind: 'question' as const,
+                  manualInstruction: promptSummary,
+                  summary: `等待你回答提问：${promptSummary.slice(0, 100)}`
+                }
+              : s
+          )
+          const updated = this.store.saveRun({
+            ...run,
+            status: computeRunStatusFromSteps(nextSteps, run.pendingApproval),
+            steps: nextSteps,
+            boardMessages: [
+              ...run.boardMessages,
+              this.makeBoardMessage(run, {
+                stepId: step.id,
+                fromRole: this.formatStepActor(step),
+                toRole: '用户',
+                provider: step.provider,
+                modelId: step.modelId,
+                kind: 'manual',
+                content: `等待你回答提问：${promptSummary}`
+              })
+            ]
+          })
+          this.syncLinkedWorkItem(updated)
+          this.emitRun(updated)
+          return
+        }
+      }
+
       if (this.engine.resolveQuestion) {
         void Promise.resolve(
           this.engine.resolveQuestion({
@@ -4144,6 +4352,34 @@ export class TeamOrchestratorService {
           ]
         })
         this.emitRun(updated)
+      }
+      return
+    }
+
+    if (event.type === 'question.resolved') {
+      if (track.phase === 'step' && track.stepId) {
+        const run = this.store.getRun(track.runId)
+        const step = run?.steps.find((s) => s.id === track.stepId)
+        if (run && step && step.status === 'awaiting_manual' && step.manualKind === 'question') {
+          const nextSteps = run.steps.map((s) =>
+            s.id === step.id
+              ? {
+                  ...s,
+                  status: 'running' as const,
+                  manualKind: undefined,
+                  manualInstruction: undefined,
+                  summary: '已收到提问作答，继续执行中…'
+                }
+              : s
+          )
+          const updated = this.store.saveRun({
+            ...run,
+            status: computeRunStatusFromSteps(nextSteps, run.pendingApproval),
+            steps: nextSteps
+          })
+          this.syncLinkedWorkItem(updated)
+          this.emitRun(updated)
+        }
       }
       return
     }
@@ -4854,6 +5090,8 @@ export class TeamOrchestratorService {
               ...s,
               status: 'running',
               threadId: workerThreadId,
+              manualKind: undefined,
+              manualInstruction: undefined,
               startedAt: s.startedAt ?? now,
               ...(diffBaseline != null ? { diffBaseline } : {}),
               error: null
@@ -5143,6 +5381,17 @@ export class TeamOrchestratorService {
       return
     }
 
+    // 0b. Explicit user-input request ([need_input] / @user [ask]) -> park ONLY this step for human reply
+    const needInputDirective = conclusion?.kind === 'need_input' ? conclusion : undefined
+    if (needInputDirective) {
+      await this.pauseStepForUserInput(
+        this.recordDirectiveRecovery(run, step),
+        step,
+        needInputDirective.message
+      )
+      return
+    }
+
     // 1. Verifier / Reviewer [reject] -> bounce back to author's persistent thread + auto re-verify!
     const rejectDirective =
       isVerifier && conclusion?.kind === 'reject' ? conclusion : undefined
@@ -5318,6 +5567,15 @@ export class TeamOrchestratorService {
       }
     }
 
+    // 2a. Heuristic fallback: catch plain-text requests for passwords/credentials/user input
+    if (!conclusion) {
+      const implicitPrompt = detectImplicitUserInputRequest(assistantText)
+      if (implicitPrompt) {
+        await this.pauseStepForUserInput(run, step, implicitPrompt)
+        return
+      }
+    }
+
     // 2b. Strict directive mode (triad runs only): never treat a tag-less reply as completion
     const strictOutcome = await this.applyStrictDirectiveMode(run, step, assistantText, conclusion)
     if (strictOutcome.handled) return
@@ -5329,6 +5587,45 @@ export class TeamOrchestratorService {
       directives,
       doneDirective
     )
+  }
+
+  private async pauseStepForUserInput(
+    run: TeamRunRecord,
+    step: TeamPlanStep,
+    promptText: string
+  ): Promise<void> {
+    const actorLabel = this.formatStepActor(step)
+    const nextSteps = run.steps.map((s) =>
+      s.id === step.id
+        ? {
+            ...s,
+            status: 'awaiting_manual' as const,
+            manualKind: 'user_input' as const,
+            manualInstruction: promptText,
+            summary: `等待你提供信息：${promptText.slice(0, 100)}`
+          }
+        : s
+    )
+    const saved = this.store.saveRun({
+      ...run,
+      status: computeRunStatusFromSteps(nextSteps, run.pendingApproval),
+      steps: nextSteps,
+      boardMessages: [
+        ...run.boardMessages,
+        this.makeBoardMessage(run, {
+          stepId: step.id,
+          fromRole: actorLabel,
+          toRole: '用户',
+          provider: step.provider,
+          modelId: step.modelId,
+          kind: 'manual',
+          content: `需要你提供信息后继续（${step.title}）：${promptText}`
+        })
+      ]
+    })
+    this.syncLinkedWorkItem(saved)
+    this.emitRun(saved)
+    await this.scheduleReadySteps(saved.id)
   }
 
   /** Increments `recovered` when a step that was nudged finally produced a conclusion tag. */
@@ -7149,6 +7446,7 @@ export class TeamOrchestratorService {
               `- 每条用例输出一行：\`[ac:AC-xx:passed|failed|limited] <证据>\`。`,
               `- 实现不符合用例：末尾单独一行 \`@<作者handle> [reject] <缺陷>\`。`,
               `- 用例或契约本身疑似有误：末尾单独一行 \`@lead [blocked:tier_c] <详情>\`。`,
+              `- 需要用户提供登录口令、测试凭据或外部环境才能继续：末尾单独一行 \`[need_input] <所需信息>\`。`,
               `- 全部通过：末尾单独一行 \`[done] <验收结论>\`。`
             ]
           : step.owner === 'lead'
@@ -7156,6 +7454,7 @@ export class TeamOrchestratorService {
               `主控端协议（主控静态任务）：`,
               `- 你是主控端，允许修改共享层 / 契约层文件（以「文件边界」为准），改完必须同步更新三件套文档（契约、-impl.md 勾选）。`,
               `- 若遇到需要用户拍板的决策，请输出：\`@lead [blocked:tier_c] <待决策项>\`，不要自行猜测。`,
+              `- 若需用户提供口令、凭据或外部信息才能继续，请输出：\`[need_input] <所需信息>\`。`,
               ...(this.buildLeadPostEditSection(run) ? [`- ${this.buildLeadPostEditSection(run)}`] : []),
               `- 完成后在末尾单独一行输出：\`[done] <改动摘要与自测结果>\`。`
             ]
@@ -7165,6 +7464,8 @@ export class TeamOrchestratorService {
               `- ${isReadOnlyPlanStep ? '当前为只读 Plan 模式，严禁修改任何业务代码；' : ''}上游本地门禁已通过的命令无需重复跑，请聚焦检查改动 Diff、边界逻辑与 AC 清单；引用上游请用 #序号。`,
               ...verifierFinalGateLines,
               `- 若某条 AC 有明确结论，请按行输出：\`[ac:AC-01:passed] <核验摘要>\`（状态支持 passed / failed / limited）；`,
+              `- 若需要用户提供登录口令、测试账号、外部环境或人工输入才能继续，请在末尾单独一行输出：\`[need_input] <所需信息>\`；`,
+              `- 若遇到契约矛盾或范围外阻断，请在末尾单独一行输出：\`@lead [blocked:tier_c] <详情>\`；`,
               `- 若发现实质缺陷，请在末尾单独一行输出：\`@<作者handle> [reject] <缺陷细节>\`；`,
               `- 若全部验证通过，请在末尾单独一行输出：\`[done] <简洁中文验收结论>\`。`
             ]
@@ -7173,6 +7474,7 @@ export class TeamOrchestratorService {
               `- 总控已完成只读调研并给出「共享蓝图」与「接口契约」，请直接打开 targetFiles 精准修改，禁止无意义的全仓扫描。`,
               ...implementerGateLines,
               `- 若遇到契约矛盾、路径缺失或需修改范围外共享文件而无法继续，请输出：\`@lead [blocked:tier_a|tier_b|tier_c] <阻断详情>\`（切勿自行猜测或越界强改）；`,
+              `- 若需用户提供口令、凭据、外部配置或人工输入才能继续，请输出：\`[need_input] <所需信息>\`；`,
               `- 若确需向同组成员确认未定义契约，可在末尾单独一行输出：\`@<对方handle> [ask] <具体问题>\`；`,
               `- 如需同步契约变更，可输出：\`@<对方handle> [handoff] <关键契约>\`；`,
               `- 完成后在末尾单独一行输出：\`[done] <改动摘要与自测结果>\`。`,
@@ -7666,10 +7968,16 @@ export function computeAttentionItems(
   for (const step of run.steps) {
     if (!step.enabled || step.status !== 'awaiting_manual') continue
     if (blocker && blocker.stepId === step.id) continue
+    const body =
+      step.manualKind === 'user_input'
+        ? `等待你提供信息：${(step.manualInstruction || step.title).slice(0, 60)}`
+        : step.manualKind === 'question'
+          ? `等待你回答提问：${(step.manualInstruction || step.title).slice(0, 60)}`
+          : `等待你处理：${step.title.slice(0, 60)}`
     items.push({
       key: `manual:${step.id}:${step.roundCount ?? 1}`,
       title,
-      body: `等待你处理：${step.title.slice(0, 60)}`,
+      body,
       stepId: step.id
     })
   }

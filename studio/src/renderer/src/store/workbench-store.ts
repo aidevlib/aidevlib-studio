@@ -28,6 +28,12 @@ import {
 } from '@/modules/module-registry'
 import { KeyedEntityStore } from './keyed-entity-store'
 import { syncDocumentWindowChromeInsets } from '@/lib/window-chrome'
+import {
+  deriveActivityFromTurnItem,
+  mergeThreadLiveActivity,
+  settleThreadLiveActivity,
+  type ThreadLiveActivity
+} from '@/modules/team/role-activity'
 
 /**
  * Temporary compatibility alias: includes `'copilot'` ONLY until `pane-redesign`
@@ -110,6 +116,7 @@ interface WorkbenchState {
   turnCountByThread: Record<string, number>
 
   runningThreads: Record<string, boolean>
+  threadLiveActivity: Record<string, ThreadLiveActivity>
   pendingApprovalThreads: Record<string, number>
   pendingQuestionThreads: Record<string, number>
   /** Live background tasks (e.g. subagents) of each thread's running turn; replaced on every update. */
@@ -148,6 +155,7 @@ interface WorkbenchState {
   composerDraftSeed: { text: string; nonce: number } | null
   draftPermissionModeByScope: Record<string, PermissionMode>
   previewTarget: PreviewTarget | null
+  roleReturnThreadId: string | null
 
   // Actions
   bootstrap: () => Promise<void>
@@ -155,7 +163,12 @@ interface WorkbenchState {
   removeProject: (projectId: string) => Promise<void>
   selectProject: (projectId: string) => Promise<void>
   setActiveProjectScope: (projectId: string | null) => void
-  selectThread: (threadId: string) => Promise<void>
+  selectThread: (
+    threadId: string,
+    options?: { preserveRoleReturn?: boolean }
+  ) => Promise<void>
+  enterRoleThread: (threadId: string) => Promise<void>
+  returnFromRoleThread: (fallbackThreadId?: string | null) => Promise<void>
   createThreadInProject: (
     projectId: string | null,
     options?: { permissionMode?: PermissionMode }
@@ -299,6 +312,26 @@ export function getOverviewAutoShowMinWidth(chatWidth: AppSettings['chatWidth'])
   if (chatWidth === 'standard') return 1040
   if (chatWidth === 'full') return 1180
   return 1120
+}
+
+const OVERVIEW_STICKY_OPEN_STORAGE_KEY = 'aidevlib:workbench:overview-sticky-open:v1'
+
+function loadPersistedOverviewPanelOpen(): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return true
+    return localStorage.getItem(OVERVIEW_STICKY_OPEN_STORAGE_KEY) !== '0'
+  } catch {
+    return true
+  }
+}
+
+function persistOverviewPanelOpen(open: boolean): void {
+  try {
+    if (typeof localStorage === 'undefined') return
+    localStorage.setItem(OVERVIEW_STICKY_OPEN_STORAGE_KEY, open ? '1' : '0')
+  } catch {
+    // Ignore storage write errors
+  }
 }
 
 const ONBOARDING_STORAGE_KEY = 'aidevlib:workbench:onboarding-completed:v1'
@@ -626,6 +659,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   turnCountByThread: {},
 
   runningThreads: {},
+  threadLiveActivity: {},
   pendingApprovalThreads: {},
   pendingQuestionThreads: {},
   backgroundTasksByThread: {},
@@ -635,8 +669,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   expandedProjects: {},
   rightDrawerOpen: false,
   rightDrawerTab: 'files',
-  overviewPanelOpen: false,
-  overviewAutoEligible: true,
+  overviewPanelOpen: loadPersistedOverviewPanelOpen(),
+  overviewAutoEligible: false,
   overviewNarrowOpen: false,
   settingsOpen: false,
   settingsSection: 'appearance',
@@ -659,6 +693,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   composerDraftSeed: null,
   draftPermissionModeByScope: {},
   previewTarget: null,
+  roleReturnThreadId: null,
 
   bootstrap: async () => {
     const data = await window.workbenchApi.bootstrap()
@@ -831,7 +866,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  selectThread: async (threadId) => {
+  selectThread: async (threadId, options) => {
     const thread = get().threads.find((t) => t.id === threadId)
     if (!thread) return
     // Never render a prototype thread as raw TSX inside the plain chat view
@@ -844,6 +879,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       activeProjectId: thread.projectId,
       ...withExpandedProject(s.expandedProjects, thread.projectId),
       ...(thread.projectId === null ? generalChatReset(s) : {}),
+      ...(options?.preserveRoleReturn ? {} : { roleReturnThreadId: null }),
       prototypeStudioOpen: false,
       activePrototypeIdForStudio: null,
       commandCenterOpen: false,
@@ -894,6 +930,27 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     })
   },
 
+  enterRoleThread: async (threadId) => {
+    const state = get()
+    if (state.activeThreadId === threadId) return
+    const nextReturnId =
+      state.roleReturnThreadId ??
+      (state.activeThreadId && state.activeThreadId !== threadId ? state.activeThreadId : null)
+    set({ roleReturnThreadId: nextReturnId })
+    await get().selectThread(threadId, { preserveRoleReturn: true })
+  },
+
+  returnFromRoleThread: async (fallbackThreadId = null) => {
+    const state = get()
+    const targetId =
+      state.roleReturnThreadId ??
+      (fallbackThreadId && fallbackThreadId !== state.activeThreadId ? fallbackThreadId : null)
+    set({ roleReturnThreadId: null })
+    if (targetId && targetId !== state.activeThreadId) {
+      await get().selectThread(targetId)
+    }
+  },
+
   createThreadInProject: async (projectId, options) => {
     const normalizedProjectId = projectId ?? null
     const scopeKey = normalizedProjectId ?? '__general__'
@@ -916,6 +973,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           set((s) => ({
             activeProjectId: existingEmpty.projectId,
             activeThreadId: existingEmpty.id,
+            roleReturnThreadId: null,
             ...withExpandedProject(s.expandedProjects, existingEmpty.projectId),
             ...(existingEmpty.projectId === null ? generalChatReset(s) : {}),
             prototypeStudioOpen: false,
@@ -947,6 +1005,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         turnCountByThread: { ...s.turnCountByThread, [thread.id]: 0 },
         activeProjectId: thread.projectId,
         activeThreadId: thread.id,
+        roleReturnThreadId: null,
         ...withExpandedProject(s.expandedProjects, thread.projectId),
         ...(thread.projectId === null ? generalChatReset(s) : {}),
         prototypeStudioOpen: false,
@@ -1408,7 +1467,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       prototypeStudioOpen: false,
       activePrototypeIdForStudio: null,
       rightDrawerOpen: false,
-      overviewPanelOpen: false,
       overviewNarrowOpen: false,
       ...(switchingProject
         ? { copilotContext: null, gitFocusFile: null, explorerFocusFile: null }
@@ -1502,6 +1560,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const state = get()
     if (open) {
       if (state.overviewAutoEligible) {
+        persistOverviewPanelOpen(true)
         set({ overviewPanelOpen: true, overviewNarrowOpen: false })
       } else {
         set({ overviewNarrowOpen: true })
@@ -1511,12 +1570,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
       return
     }
+    persistOverviewPanelOpen(false)
     set({ overviewPanelOpen: false, overviewNarrowOpen: false })
   },
   toggleOverviewPanel: () => {
     const state = get()
     if (state.overviewAutoEligible) {
       const next = !state.overviewPanelOpen
+      persistOverviewPanelOpen(next)
       set({ overviewPanelOpen: next, overviewNarrowOpen: false })
       if (next && state.activeProjectId) {
         void get().refreshGitStatus(state.activeProjectId)
@@ -1531,6 +1592,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
   returnToOverview: () => {
     const state = get()
+    persistOverviewPanelOpen(true)
     set({
       rightDrawerOpen: false,
       overviewPanelOpen: true,
@@ -1581,7 +1643,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       activeProjectId: targetProjectId,
       ...withExpandedProject(s.expandedProjects, targetProjectId),
       rightDrawerOpen: false,
-      overviewPanelOpen: false,
       overviewNarrowOpen: false,
       prototypeStudioOpen: true,
       activePrototypeIdForStudio: prototypeId ?? null,
@@ -1734,7 +1795,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       prototypeStudioOpen: false,
       activePrototypeIdForStudio: null,
       rightDrawerOpen: false,
-      overviewPanelOpen: false,
       overviewNarrowOpen: false
     })
     void get().refreshPendingEscalations()
@@ -1936,8 +1996,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             s.activeThreadId === event.threadId
               ? nextActiveTurns.length
               : Math.max((s.turnCountByThread[event.threadId] ?? 0) + 2, 2)
+          const nextActivity = mergeThreadLiveActivity(s.threadLiveActivity[event.threadId], {
+            pose: 'thinking'
+          })
           return {
             runningThreads: { ...s.runningThreads, [event.threadId]: true },
+            ...(nextActivity
+              ? {
+                  threadLiveActivity: {
+                    ...s.threadLiveActivity,
+                    [event.threadId]: nextActivity
+                  }
+                }
+              : {}),
             turnCountByThread: {
               ...s.turnCountByThread,
               [event.threadId]: nextTurnCount
@@ -1952,16 +2023,42 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         // High-frequency path: write directly into KeyedEntityStore first
         turnItemStore.set(event.item.id, event.item)
 
-        // Only mutate Zustand when a NEW itemId is introduced into the active turn
-        if (state.activeThreadId === event.threadId) {
-          const turn = state.activeTurns.find((t) => t.id === event.turnId)
-          if (turn && !turn.itemIds.includes(event.item.id)) {
-            set((s) => ({
-              activeTurns: s.activeTurns.map((t) =>
-                t.id === event.turnId ? { ...t, itemIds: [...t.itemIds, event.item.id] } : t
-              )
-            }))
-          }
+        const derived = deriveActivityFromTurnItem(event.item)
+        const mergedActivity = derived
+          ? mergeThreadLiveActivity(state.threadLiveActivity[event.threadId], derived)
+          : null
+
+        const activeTurn =
+          state.activeThreadId === event.threadId
+            ? state.activeTurns.find((t) => t.id === event.turnId)
+            : undefined
+        const isNewActiveItem = Boolean(activeTurn && !activeTurn.itemIds.includes(event.item.id))
+
+        if (isNewActiveItem || mergedActivity) {
+          set((s) => {
+            const latestMerged = derived
+              ? mergeThreadLiveActivity(s.threadLiveActivity[event.threadId], derived)
+              : null
+            return {
+              ...(isNewActiveItem
+                ? {
+                    activeTurns: s.activeTurns.map((t) =>
+                      t.id === event.turnId && !t.itemIds.includes(event.item.id)
+                        ? { ...t, itemIds: [...t.itemIds, event.item.id] }
+                        : t
+                    )
+                  }
+                : {}),
+              ...(latestMerged
+                ? {
+                    threadLiveActivity: {
+                      ...s.threadLiveActivity,
+                      [event.threadId]: latestMerged
+                    }
+                  }
+                : {})
+            }
+          })
         }
         return
       }
@@ -1978,8 +2075,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                     : t
                 )
               : s.activeTurns
+          const nextActivity = mergeThreadLiveActivity(s.threadLiveActivity[event.threadId], {
+            pose: 'waiting',
+            detail: '等待操作授权'
+          })
           return {
             pendingApprovalThreads: { ...s.pendingApprovalThreads, [event.threadId]: count },
+            ...(nextActivity
+              ? {
+                  threadLiveActivity: {
+                    ...s.threadLiveActivity,
+                    [event.threadId]: nextActivity
+                  }
+                }
+              : {}),
             activeTurns: nextTurns
           }
         })
@@ -2013,8 +2122,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                     : t
                 )
               : s.activeTurns
+          const nextActivity = mergeThreadLiveActivity(s.threadLiveActivity[event.threadId], {
+            pose: 'waiting',
+            detail: '等待补充信息'
+          })
           return {
             pendingQuestionThreads: { ...s.pendingQuestionThreads, [event.threadId]: count },
+            ...(nextActivity
+              ? {
+                  threadLiveActivity: {
+                    ...s.threadLiveActivity,
+                    [event.threadId]: nextActivity
+                  }
+                }
+              : {}),
             activeTurns: nextTurns
           }
         })
@@ -2087,10 +2208,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         set((s) => {
           const nextRunning = { ...s.runningThreads }
           delete nextRunning[event.threadId]
+          const settled = settleThreadLiveActivity(s.threadLiveActivity[event.threadId], 'resting')
           const nextPendingQuestions = { ...s.pendingQuestionThreads }
           delete nextPendingQuestions[event.threadId]
           return {
             runningThreads: nextRunning,
+            ...(settled
+              ? {
+                  threadLiveActivity: {
+                    ...s.threadLiveActivity,
+                    [event.threadId]: settled
+                  }
+                }
+              : {}),
             pendingQuestionThreads: nextPendingQuestions,
             ...(s.activeThreadId === event.threadId
               ? {
@@ -2121,10 +2251,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         set((s) => {
           const nextRunning = { ...s.runningThreads }
           delete nextRunning[event.threadId]
+          const settled = settleThreadLiveActivity(s.threadLiveActivity[event.threadId], 'blocked')
           const nextPendingQuestions = { ...s.pendingQuestionThreads }
           delete nextPendingQuestions[event.threadId]
           return {
             runningThreads: nextRunning,
+            ...(settled
+              ? {
+                  threadLiveActivity: {
+                    ...s.threadLiveActivity,
+                    [event.threadId]: settled
+                  }
+                }
+              : {}),
             pendingQuestionThreads: nextPendingQuestions,
             ...(s.activeThreadId === event.threadId
               ? {

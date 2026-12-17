@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AlertTriangle, Loader2 } from 'lucide-react'
 import {
   applyDocumentTheme,
@@ -138,7 +138,7 @@ export function App(): React.JSX.Element {
 
   // Track <main> chat stage width relative to chatWidth so Overview auto-hides when narrowed
   // and auto-restores whenever width has room for docked side-by-side display without overlapping prose.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!bootstrapped) return
     const el = mainStageRef.current
     if (!el) return

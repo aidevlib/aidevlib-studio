@@ -310,8 +310,10 @@ export function formatTokenCount(tokens: number | null | undefined): string {
 }
 
 export function formatCacheHitRate(usage: TeamTokenUsage | null | undefined): string | null {
-  if (!usage || usage.inputTokens <= 0 || usage.cachedInputTokens <= 0) return null
-  const pct = Math.min(99, Math.round((usage.cachedInputTokens / usage.inputTokens) * 100))
+  if (!usage || usage.cachedInputTokens <= 0) return null
+  const denom = Math.max(0, usage.inputTokens) + usage.cachedInputTokens
+  if (denom <= 0) return null
+  const pct = Math.min(99, Math.round((usage.cachedInputTokens / denom) * 100))
   return pct > 0 ? `${pct}% 缓存` : null
 }
 
@@ -321,6 +323,7 @@ export interface RoleSessionSummary {
   teamSlot: TeamRoleSlot
   provider: ProviderId
   modelId: string | null
+  effort: EffortLevel | null
   primaryThreadId: string | null
   extraThreadIds: string[]
   usage: TeamTokenUsage
@@ -330,6 +333,7 @@ export interface RoleSessionSummary {
   activeStepCount: number
   completedStepCount: number
   totalStepCount: number
+  hasAwaitingStep: boolean
   status: 'running' | 'completed' | 'failed' | 'idle'
 }
 
@@ -413,6 +417,7 @@ export function buildRoleSessionSummaries(run: TeamRunRecord): RoleSessionSummar
     teamSlot: 'coordinator',
     provider: run.coordinatorProvider,
     modelId: run.coordinatorModelId,
+    effort: run.coordinatorEffort ?? leadSteps.find((s) => s.effort)?.effort ?? null,
     primaryThreadId: leadPrimary,
     extraThreadIds: leadExtras,
     usage: leadUsage,
@@ -423,6 +428,9 @@ export function buildRoleSessionSummaries(run: TeamRunRecord): RoleSessionSummar
     activeStepCount: leadActive,
     completedStepCount: leadCompleted,
     totalStepCount: leadSteps.length,
+    hasAwaitingStep: leadSteps.some(
+      (s) => s.status === 'awaiting_approval' || s.status === 'awaiting_manual'
+    ),
     status: leadStatus
   })
 
@@ -492,6 +500,7 @@ export function buildRoleSessionSummaries(run: TeamRunRecord): RoleSessionSummar
       teamSlot: first.teamSlot,
       provider: refStep.provider,
       modelId: refStep.modelId,
+      effort: refStep.effort ?? groupSteps.find((s) => s.effort)?.effort ?? null,
       primaryThreadId,
       extraThreadIds,
       usage,
@@ -503,9 +512,45 @@ export function buildRoleSessionSummaries(run: TeamRunRecord): RoleSessionSummar
       activeStepCount,
       completedStepCount,
       totalStepCount: groupSteps.length,
+      hasAwaitingStep: groupSteps.some(
+        (s) => s.status === 'awaiting_approval' || s.status === 'awaiting_manual'
+      ),
       status
     })
   }
 
   return summaries
+}
+
+export interface ActiveTeamRoleContext {
+  run: TeamRunRecord
+  role: RoleSessionSummary
+  isExtraSubThread: boolean
+  subThreadIndex: number | null
+}
+
+/**
+ * Resolves whether `threadId` belongs to a Team role conversation (excluding the
+ * outer `sourceThreadId` itself so the main conversation keeps its normal header).
+ */
+export function findActiveTeamRoleContext(
+  runsById: Readonly<Record<string, TeamRunRecord>>,
+  threadId: string | null | undefined
+): ActiveTeamRoleContext | null {
+  if (!threadId) return null
+  const sortedRuns = Object.values(runsById).sort((a, b) => b.updatedAt - a.updatedAt)
+  for (const run of sortedRuns) {
+    if (run.sourceThreadId === threadId) continue
+    const summaries = buildRoleSessionSummaries(run)
+    for (const role of summaries) {
+      if (role.primaryThreadId === threadId) {
+        return { run, role, isExtraSubThread: false, subThreadIndex: null }
+      }
+      const extraIdx = role.extraThreadIds.indexOf(threadId)
+      if (extraIdx >= 0) {
+        return { run, role, isExtraSubThread: true, subThreadIndex: extraIdx + 1 }
+      }
+    }
+  }
+  return null
 }

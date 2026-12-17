@@ -267,7 +267,7 @@ function TeamRunDetailContent({
         ws.upsertThreadRecord(found)
       }
       onClose()
-      await useWorkbenchStore.getState().selectThread(threadId)
+      await useWorkbenchStore.getState().enterRoleThread(threadId)
     } catch (err) {
       showToast(err instanceof Error ? err.message : '打开会话失败', 'error')
     }
@@ -829,7 +829,11 @@ function TeamRunDetailContent({
 
   return (
     <>
-      <SheetHeader showClose>
+      <SheetHeader className="gap-2">
+        <div className="flex items-start justify-between gap-3">
+          <SheetTitle className="min-w-0 flex-1 pt-0.5 text-[15px] leading-snug">{run.title}</SheetTitle>
+          <SheetClose />
+        </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)]">
             <Users className="size-3 text-[var(--text-secondary)]" />
@@ -943,7 +947,6 @@ function TeamRunDetailContent({
             创建于 {formatShortDateTime(run.createdAt)}
           </span>
         </div>
-        <SheetTitle className="mt-1">{run.title}</SheetTitle>
       </SheetHeader>
 
       {roleSessions.length > 0 && (
@@ -1408,69 +1411,146 @@ function TeamRunDetailContent({
                   <Hand className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
                   <div className="min-w-0 flex-1 space-y-2">
                     <div className="text-xs font-semibold text-amber-800 dark:text-amber-200">
-                      {manualWaitingStep.takeover?.active ? '已接管' : '待手动确认'} · 步骤 #
-                      {manualWaitingStep.order}：{manualWaitingStep.title}
+                      {manualWaitingStep.manualKind === 'question'
+                        ? '等待回答提问'
+                        : manualWaitingStep.manualKind === 'user_input'
+                          ? '等待回复'
+                          : manualWaitingStep.takeover?.active
+                            ? '已接管'
+                            : '待手动确认'}{' '}
+                      · 步骤 #{manualWaitingStep.order}：{manualWaitingStep.title}
                     </div>
                     <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
                       {manualWaitingStep.manualInstruction || manualWaitingStep.description}
                     </p>
-                    <div className="-m-1 p-1">
-                      <input
-                        type="text"
-                        value={manualNoteDraft}
-                        onChange={(e) => setManualNoteDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                          if (e.key === 'Enter') {
-                            e.preventDefault()
-                            void handleCompleteManual(manualWaitingStep.id)
-                          }
-                        }}
-                        placeholder="可选：填写手动操作备注或回执信息…"
-                        className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
-                      />
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        disabled={busyAction !== null}
-                        onClick={() =>
-                          void (manualWaitingStep.takeover?.active
-                            ? handleHandback(manualWaitingStep.id, 'mark_done')
-                            : handleCompleteManual(manualWaitingStep.id))
-                        }
-                      >
-                        {busyAction === `manual:${manualWaitingStep.id}` ||
-                        busyAction === `handback:mark_done:${manualWaitingStep.id}` ? (
-                          <Loader2 className="size-3.5 animate-spin" />
-                        ) : (
-                          <Check className="size-3.5" />
+                    {manualWaitingStep.manualKind === 'question' ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {manualWaitingStep.threadId && (
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            onClick={() => void handleOpenThread(manualWaitingStep.threadId!)}
+                          >
+                            <ExternalLink className="size-3.5" />
+                            进入对话作答
+                          </Button>
                         )}
-                        {manualWaitingStep.takeover?.active ? '交回·标记完成' : '我已改完，继续'}
-                      </Button>
-                      {!manualWaitingStep.manualAction && manualWaitingStep.threadId && (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={busyAction !== null}
-                          onClick={() => void handleHandback(manualWaitingStep.id, 'resume')}
-                        >
-                          <RefreshCw className="size-3.5" />
-                          {manualWaitingStep.takeover?.active ? '交回·AI 继续' : '让 AI 再跑一轮'}
-                        </Button>
-                      )}
-                      {manualWaitingStep.threadId && (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => void handleOpenThread(manualWaitingStep.threadId!)}
-                        >
-                          <ExternalLink className="size-3.5" />
-                          打开会话
-                        </Button>
-                      )}
-                    </div>
+                      </div>
+                    ) : manualWaitingStep.manualKind === 'user_input' ? (
+                      <>
+                        <div className="-m-1 p-1">
+                          <input
+                            type="text"
+                            value={manualNoteDraft}
+                            onChange={(e) => setManualNoteDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                              if (e.key === 'Enter') {
+                                e.preventDefault()
+                                if (manualNoteDraft.trim()) {
+                                  void handleHandback(manualWaitingStep.id, 'resume')
+                                }
+                              }
+                            }}
+                            placeholder="输入要回复给该角色的信息或口令，按 Enter 发送…"
+                            className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+                          />
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            disabled={!manualNoteDraft.trim() || busyAction !== null}
+                            onClick={() => void handleHandback(manualWaitingStep.id, 'resume')}
+                          >
+                            {busyAction === `handback:resume:${manualWaitingStep.id}` ? (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                              <Check className="size-3.5" />
+                            )}
+                            发送回复并继续
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={busyAction !== null}
+                            onClick={() => void handleCompleteManual(manualWaitingStep.id)}
+                          >
+                            标记已完成
+                          </Button>
+                          {manualWaitingStep.threadId && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => void handleOpenThread(manualWaitingStep.threadId!)}
+                            >
+                              <ExternalLink className="size-3.5" />
+                              打开会话
+                            </Button>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="-m-1 p-1">
+                          <input
+                            type="text"
+                            value={manualNoteDraft}
+                            onChange={(e) => setManualNoteDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                              if (e.key === 'Enter') {
+                                e.preventDefault()
+                                void handleCompleteManual(manualWaitingStep.id)
+                              }
+                            }}
+                            placeholder="可选：填写手动操作备注或回执信息…"
+                            className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+                          />
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            disabled={busyAction !== null}
+                            onClick={() =>
+                              void (manualWaitingStep.takeover?.active
+                                ? handleHandback(manualWaitingStep.id, 'mark_done')
+                                : handleCompleteManual(manualWaitingStep.id))
+                            }
+                          >
+                            {busyAction === `manual:${manualWaitingStep.id}` ||
+                            busyAction === `handback:mark_done:${manualWaitingStep.id}` ? (
+                              <Loader2 className="size-3.5 animate-spin" />
+                            ) : (
+                              <Check className="size-3.5" />
+                            )}
+                            {manualWaitingStep.takeover?.active ? '交回·标记完成' : '我已改完，继续'}
+                          </Button>
+                          {!manualWaitingStep.manualAction && manualWaitingStep.threadId && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={busyAction !== null}
+                              onClick={() => void handleHandback(manualWaitingStep.id, 'resume')}
+                            >
+                              <RefreshCw className="size-3.5" />
+                              {manualWaitingStep.takeover?.active ? '交回·AI 继续' : '让 AI 再跑一轮'}
+                            </Button>
+                          )}
+                          {manualWaitingStep.threadId && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => void handleOpenThread(manualWaitingStep.threadId!)}
+                            >
+                              <ExternalLink className="size-3.5" />
+                              打开会话
+                            </Button>
+                          )}
+                        </div>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1955,7 +2035,14 @@ export function TeamRunDetailSheet(): React.JSX.Element {
     >
       <SheetPortal>
         <SheetBackdrop />
-        <SheetPopup side="right" className="w-[min(700px,94vw)]">
+        <SheetPopup
+          side="right"
+          resizable
+          defaultWidth={920}
+          minWidth={580}
+          maxWidth={1280}
+          storageKey="aidevlib:team-detail-sheet-width"
+        >
           {run && (
             <TeamRunDetailContent
               run={run}

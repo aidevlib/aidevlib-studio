@@ -692,4 +692,28 @@ describe('main-stage project plugins & command center routing', () => {
     expect(getOverviewAutoShowMinWidth('wide')).toBe(1120)
     expect(getOverviewAutoShowMinWidth('full')).toBe(1180)
   })
+
+  it('preserves sticky overviewPanelOpen across full-stage navigation and toggles cleanly', () => {
+    useWorkbenchStore.setState({
+      overviewPanelOpen: true,
+      overviewAutoEligible: true,
+      overviewNarrowOpen: true
+    })
+
+    useWorkbenchStore.getState().openProjectPlugin('board', 'proj_1')
+    let state = useWorkbenchStore.getState()
+    expect(state.overviewPanelOpen).toBe(true)
+    expect(state.overviewNarrowOpen).toBe(false)
+
+    useWorkbenchStore.getState().openCommandCenter('overview', 'proj_1')
+    state = useWorkbenchStore.getState()
+    expect(state.overviewPanelOpen).toBe(true)
+    expect(state.overviewNarrowOpen).toBe(false)
+
+    useWorkbenchStore.getState().toggleOverviewPanel()
+    expect(useWorkbenchStore.getState().overviewPanelOpen).toBe(false)
+
+    useWorkbenchStore.getState().setOverviewPanelOpen(true)
+    expect(useWorkbenchStore.getState().overviewPanelOpen).toBe(true)
+  })
 })

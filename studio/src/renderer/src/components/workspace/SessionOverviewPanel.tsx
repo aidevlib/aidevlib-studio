@@ -51,9 +51,9 @@ import { useTeamStore } from '@/store/team-store'
 import {
   buildRoleSessionSummaries,
   formatDurationShort,
-  formatTokenCount,
   TEAM_RUN_STATUS_META
 } from '@/modules/team/team-constants'
+import { TeamRoleCardItem } from '@/modules/team/TeamRoleCardItem'
 import {
   computeActiveContextUsage,
   computeSessionTelemetry,
@@ -66,7 +66,6 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger
 } from '@/components/ui/menu'
@@ -85,13 +84,6 @@ import {
 
 const CARD_CLASS =
   'shrink-0 rounded-xl border border-[var(--border-whisper)] bg-[var(--surface-elevated)] shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:shadow-[0_1px_2px_rgba(0,0,0,0.22)]'
-
-const ROLE_STATUS_LABELS: Record<'running' | 'completed' | 'failed' | 'idle', string> = {
-  running: '执行中',
-  completed: '已完成',
-  failed: '失败',
-  idle: '空闲'
-}
 
 const restrictToVerticalAxis: Modifier = ({ transform }) => ({
   ...transform,
@@ -169,7 +161,7 @@ function SortableOverviewCard({
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id })
 
   const style: React.CSSProperties = {
-    transform: CSS.Transform.toString(transform),
+    transform: CSS.Translate.toString(transform),
     transition
   }
 
@@ -182,6 +174,20 @@ function SortableOverviewCard({
         <span className="truncate font-mono text-[11px] tabular-nums text-[var(--text-tertiary)]">
           {collapsedSummary}
         </span>
+      )}
+      {hasBody && (
+        <ChevronDown
+          aria-hidden="true"
+          className={cn(
+            'size-3.5 shrink-0 text-[var(--text-tertiary)] transition-[opacity,transform,color] duration-150 group-hover/card-header:text-[var(--text-secondary)]',
+            collapsed
+              ? '-rotate-90 opacity-65 group-hover/card-header:opacity-100'
+              : isDragging
+                ? 'opacity-100'
+                : 'opacity-0 group-hover/card-header:opacity-100 group-focus-within/card-header:opacity-100'
+          )}
+          strokeWidth={1.7}
+        />
       )}
     </>
   )
@@ -201,23 +207,28 @@ function SortableOverviewCard({
         {hasBody ? (
           <button
             type="button"
+            aria-label={collapsed ? `展开 ${title}` : `收起 ${title}`}
             aria-expanded={!collapsed}
+            title={collapsed ? '展开' : '收起'}
             onClick={() => onToggleCollapse(id)}
-            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--focus-ring)]"
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded py-0.5 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--focus-ring)]"
           >
             {headerTitleContent}
           </button>
         ) : (
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">{headerTitleContent}</div>
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5">{headerTitleContent}</div>
         )}
 
-        <div className="flex shrink-0 items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-1">
+          {headerAction}
           <div
             className={cn(
-              'flex items-center gap-0.5 transition-opacity duration-150',
+              'flex shrink-0 items-center overflow-hidden transition-[width,opacity] duration-150',
               isDragging
-                ? 'pointer-events-auto opacity-100'
-                : 'pointer-events-none opacity-0 group-hover/card-header:pointer-events-auto group-hover/card-header:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100'
+                ? 'pointer-events-auto w-5 opacity-100'
+                : headerAction
+                  ? 'pointer-events-none w-0 opacity-0 group-hover/card-header:pointer-events-auto group-hover/card-header:w-5 group-hover/card-header:opacity-100 group-focus-within/card-header:pointer-events-auto group-focus-within/card-header:w-5 group-focus-within/card-header:opacity-100'
+                  : 'pointer-events-none w-5 opacity-0 group-hover/card-header:pointer-events-auto group-hover/card-header:opacity-100 group-focus-within/card-header:pointer-events-auto group-focus-within/card-header:opacity-100'
             )}
           >
             <button
@@ -226,27 +237,11 @@ function SortableOverviewCard({
               title="拖动排序"
               {...attributes}
               {...listeners}
-              className="inline-flex size-5 cursor-grab items-center justify-center rounded text-[var(--text-tertiary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--focus-ring)] active:cursor-grabbing"
+              className="inline-flex size-5 shrink-0 cursor-grab items-center justify-center rounded text-[var(--text-tertiary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--focus-ring)] active:cursor-grabbing"
             >
               <GripVertical className="size-3.5" strokeWidth={1.6} />
             </button>
-            {hasBody && (
-              <button
-                type="button"
-                aria-label={collapsed ? `展开 ${title}` : `折叠 ${title}`}
-                aria-expanded={!collapsed}
-                title={collapsed ? '展开' : '折叠'}
-                onClick={() => onToggleCollapse(id)}
-                className="inline-flex size-5 cursor-pointer items-center justify-center rounded text-[var(--text-tertiary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--focus-ring)]"
-              >
-                <ChevronDown
-                  className={cn('size-3.5 transition-transform duration-150', collapsed && '-rotate-90')}
-                  strokeWidth={1.7}
-                />
-              </button>
-            )}
           </div>
-          {headerAction}
         </div>
       </div>
 
@@ -279,6 +274,7 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
   const threads = useWorkbenchStore((s) => s.threads)
   const activeTurns = useWorkbenchStore((s) => s.activeTurns)
   const runningThreads = useWorkbenchStore((s) => s.runningThreads)
+  const threadLiveActivity = useWorkbenchStore((s) => s.threadLiveActivity)
   const modelsByProvider = useWorkbenchStore((s) => s.modelsByProvider)
   const settings = useWorkbenchStore((s) => s.settings)
   const gitStatusByProject = useWorkbenchStore((s) => s.gitStatusByProject)
@@ -293,6 +289,7 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
   const openPrototypeByThreadId = useWorkbenchStore((s) => s.openPrototypeByThreadId)
   const openFilePreview = useWorkbenchStore((s) => s.openFilePreview)
   const selectThread = useWorkbenchStore((s) => s.selectThread)
+  const enterRoleThread = useWorkbenchStore((s) => s.enterRoleThread)
   const sendTurn = useWorkbenchStore((s) => s.sendTurn)
   const clearActiveThreadContext = useWorkbenchStore((s) => s.clearActiveThreadContext)
   const setSettingsOpen = useWorkbenchStore((s) => s.setSettingsOpen)
@@ -379,6 +376,7 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
       if (!target) return
       if (panelRef.current?.contains(target)) return
       if (target.closest('[data-overview-trigger="true"]')) return
+      if (target.closest('[data-overview-popup="true"]')) return
       if (target.closest('[role="menu"]')) return
       dismissOverviewNarrowOverlay()
     }
@@ -685,6 +683,7 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
     () => (relevantTeamRun ? buildRoleSessionSummaries(relevantTeamRun) : []),
     [relevantTeamRun]
   )
+  const threadsById = useMemo(() => new Map(threads.map((t) => [t.id, t])), [threads])
 
   const [compacting, setCompacting] = useState(false)
   const handleCompactOrClear = useCallback(async () => {
@@ -783,8 +782,8 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
           >
             <div
               className={cn(
-                'space-y-2',
-                roleSessions.length > 4 && 'thin-scroll max-h-[260px] overflow-y-auto pr-0.5'
+                'space-y-1.5',
+                roleSessions.length > 4 && 'thin-scroll max-h-[280px] overflow-y-auto pr-0.5'
               )}
             >
               {roleSessions.map((role) => {
@@ -793,111 +792,29 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
                     (role.primaryThreadId === activeThreadId ||
                       role.extraThreadIds.includes(activeThreadId))
                 )
-                const dotClass =
-                  role.status === 'running'
-                    ? 'bg-blue-500 animate-pulse'
-                    : role.status === 'completed'
-                      ? 'bg-emerald-500'
-                      : role.status === 'failed'
-                        ? 'bg-rose-500'
-                        : 'bg-[var(--text-tertiary)]/50'
-                const pct =
-                  role.latestContextTokens !== null && role.contextWindow && role.contextWindow > 0
-                    ? Math.min(100, Math.round((role.latestContextTokens / role.contextWindow) * 100))
-                    : null
-                const ctxText =
-                  role.latestContextTokens === null
-                    ? '—'
-                    : role.latestContextTokens === 0
-                      ? '已清空'
-                      : role.contextWindow
-                        ? `${formatTokenCount(role.latestContextTokens)} / ${formatTokenCount(role.contextWindow)}`
-                        : formatTokenCount(role.latestContextTokens)
+                const primaryThread = role.primaryThreadId
+                  ? (threadsById.get(role.primaryThreadId) ?? null)
+                  : null
+                const liveActivity =
+                  (role.primaryThreadId ? threadLiveActivity[role.primaryThreadId] : undefined) ??
+                  role.extraThreadIds.map((tid) => threadLiveActivity[tid]).find(Boolean) ??
+                  null
 
                 return (
-                  <div
+                  <TeamRoleCardItem
                     key={role.roleKey}
-                    className={cn(
-                      'rounded-lg px-2 py-1.5 transition-colors',
-                      isCurrentThread
-                        ? 'bg-[var(--surface-hover)]'
-                        : 'hover:bg-[var(--surface-hover)]/70'
-                    )}
-                  >
-                    <div className="flex items-center justify-between gap-1.5">
-                      <button
-                        type="button"
-                        disabled={!role.primaryThreadId}
-                        onClick={() => {
-                          if (role.primaryThreadId) void selectThread(role.primaryThreadId)
-                        }}
-                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left disabled:cursor-default"
-                      >
-                        <span className={cn('size-1.5 shrink-0 rounded-full', dotClass)} />
-                        <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
-                          {role.roleName}
-                        </span>
-                        <span className="shrink-0 text-[10.5px] text-[var(--text-tertiary)]">
-                          {ROLE_STATUS_LABELS[role.status]}
-                        </span>
-                      </button>
-                      <div className="flex shrink-0 items-center gap-1">
-                        {role.totalStepCount > 0 && (
-                          <span className="font-mono text-[10.5px] tabular-nums text-[var(--text-tertiary)]">
-                            {role.completedStepCount}/{role.totalStepCount}
-                          </span>
-                        )}
-                        {role.extraThreadIds.length > 0 && (
-                          <DropdownMenu>
-                            <DropdownMenuTrigger
-                              render={
-                                <button
-                                  type="button"
-                                  className="cursor-pointer rounded bg-[var(--surface-pill)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
-                                >
-                                  +{role.extraThreadIds.length}
-                                </button>
-                              }
-                            />
-                            <DropdownMenuContent side="left" align="start">
-                              <DropdownMenuLabel>{role.roleName} 子对话</DropdownMenuLabel>
-                              {role.extraThreadIds.map((tid, idx) => (
-                                <DropdownMenuItem
-                                  key={tid}
-                                  onClick={() => void selectThread(tid)}
-                                >
-                                  子对话 #{idx + 1}
-                                </DropdownMenuItem>
-                              ))}
-                            </DropdownMenuContent>
-                          </DropdownMenu>
-                        )}
-                      </div>
-                    </div>
-                    {pct !== null && (
-                      <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-[var(--surface-pill)]">
-                        <div
-                          className={cn(
-                            'h-full rounded-full transition-[width] duration-200',
-                            pct >= 80
-                              ? 'bg-rose-500'
-                              : pct >= 60
-                                ? 'bg-amber-500'
-                                : 'bg-blue-500'
-                          )}
-                          style={{ width: `${Math.max(2, pct)}%` }}
-                        />
-                      </div>
-                    )}
-                    <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10.5px] tabular-nums text-[var(--text-tertiary)]">
-                      <span>{ctxText}</span>
-                      <span>
-                        {role.usage.totalTokens > 0
-                          ? `${formatTokenCount(role.usage.totalTokens)} tok`
-                          : '待触发'}
-                      </span>
-                    </div>
-                  </div>
+                    role={role}
+                    isCurrentThread={isCurrentThread}
+                    isPlanning={relevantTeamRun.status === 'planning' && role.roleKey === 'lead'}
+                    primaryThread={primaryThread}
+                    liveActivity={liveActivity}
+                    onSelectThread={(threadId) => void enterRoleThread(threadId)}
+                    onOpenFile={(filePath) => void handleOpenFileTarget(filePath)}
+                    onOpenTerminal={
+                      activeProject ? () => openRightDrawerTab('terminal') : undefined
+                    }
+                    onOpenRunDetail={() => openRunDetail(relevantTeamRun.id)}
+                  />
                 )
               })}
             </div>
@@ -1290,7 +1207,7 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
                 <button
                   type="button"
                   onClick={() => {
-                    setOverviewPanelOpen(false)
+                    dismissOverviewNarrowOverlay()
                     setSearchDialogOpen(true)
                   }}
                   className="flex h-9 w-full cursor-pointer items-center gap-3 rounded-lg px-2 text-left text-[14px] font-normal text-[var(--text-primary)] transition-[background-color] duration-120 hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
@@ -1304,7 +1221,7 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
                 <button
                   type="button"
                   onClick={() => {
-                    setOverviewPanelOpen(false)
+                    dismissOverviewNarrowOverlay()
                     void addProjectByDialog()
                   }}
                   className="flex h-9 w-full cursor-pointer items-center gap-3 rounded-lg px-2 text-left text-[14px] font-normal text-[var(--text-primary)] transition-[background-color] duration-120 hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
@@ -1318,7 +1235,7 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
                 <button
                   type="button"
                   onClick={() => {
-                    setOverviewPanelOpen(false)
+                    dismissOverviewNarrowOverlay()
                     setSettingsOpen(true)
                   }}
                   className="flex h-9 w-full cursor-pointer items-center gap-3 rounded-lg px-2 text-left text-[14px] font-normal text-[var(--text-primary)] transition-[background-color] duration-120 hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
@@ -1359,7 +1276,7 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
                   key={run.id}
                   type="button"
                   onClick={() => {
-                    setOverviewPanelOpen(false)
+                    dismissOverviewNarrowOverlay()
                     if (run.kind === 'work_item') {
                       openWorkItemDetail(run.targetId)
                     } else {
@@ -1472,7 +1389,7 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
                       setSelectedPlanId(entry.planId)
                       openProjectPlugin('board')
                     } else if (entry.type === 'work_item' && entry.workItemId) {
-                      setOverviewPanelOpen(false)
+                      dismissOverviewNarrowOverlay()
                       openWorkItemDetail(entry.workItemId)
                     } else if (entry.type === 'artifact_file' && entry.relPath) {
                       void handleOpenFileTarget(entry.relPath)

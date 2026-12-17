@@ -1,5 +1,6 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import {
+  ArrowLeft,
   Check,
   ChevronRight,
   Columns2,
@@ -14,6 +15,18 @@ import {
 } from 'lucide-react'
 import type { AppSettings } from '@aidevlib/agent-chat-engine'
 import { useWorkbenchStore } from '@/store/workbench-store'
+import { useTeamStore } from '@/store/team-store'
+import {
+  findActiveTeamRoleContext,
+  formatTokenCount
+} from '@/modules/team/team-constants'
+import {
+  formatCompactModelName,
+  formatEffortShortLabel,
+  resolveRoleActivity
+} from '@/modules/team/role-activity'
+import { RoleAvatar } from '@/modules/team/TeamRoleCardItem'
+import { PROVIDER_DISPLAY_NAMES, ProviderIcon } from '@/components/icons/ProviderIcons'
 import { hasPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { ProjectScopePicker } from '@/components/chat/ProjectScopePicker'
 import {
@@ -64,6 +77,9 @@ export function TopHeaderBar(): React.JSX.Element {
   const threads = useWorkbenchStore((s) => s.threads)
   const settings = useWorkbenchStore((s) => s.settings)
   const gitStatusByProject = useWorkbenchStore((s) => s.gitStatusByProject)
+  const roleReturnThreadId = useWorkbenchStore((s) => s.roleReturnThreadId)
+  const threadLiveActivity = useWorkbenchStore((s) => s.threadLiveActivity)
+  const teamRunsById = useTeamStore((s) => s.runsById)
 
   const setSidebarOpen = useWorkbenchStore((s) => s.setSidebarOpen)
   const setRightDrawerOpen = useWorkbenchStore((s) => s.setRightDrawerOpen)
@@ -71,6 +87,7 @@ export function TopHeaderBar(): React.JSX.Element {
   const setSettingsOpen = useWorkbenchStore((s) => s.setSettingsOpen)
   const updateSettings = useWorkbenchStore((s) => s.updateSettings)
   const createThreadInProject = useWorkbenchStore((s) => s.createThreadInProject)
+  const returnFromRoleThread = useWorkbenchStore((s) => s.returnFromRoleThread)
   const openCreatePrototypeDialog = useWorkbenchStore((s) => s.openCreatePrototypeDialog)
   const moveThreadToProject = useWorkbenchStore((s) => s.moveThreadToProject)
   const addProjectByDialog = useWorkbenchStore((s) => s.addProjectByDialog)
@@ -86,6 +103,19 @@ export function TopHeaderBar(): React.JSX.Element {
     : null
   const activeThread = activeThreadId
     ? (threads.find((t) => t.id === activeThreadId) ?? null)
+    : null
+  const activeRoleCtx = useMemo(
+    () => findActiveTeamRoleContext(teamRunsById, activeThreadId),
+    [activeThreadId, teamRunsById]
+  )
+  const backTargetId = activeRoleCtx
+    ? (roleReturnThreadId ??
+      (activeRoleCtx.run.sourceThreadId && activeRoleCtx.run.sourceThreadId !== activeThreadId
+        ? activeRoleCtx.run.sourceThreadId
+        : null))
+    : null
+  const backTargetThread = backTargetId
+    ? (threads.find((t) => t.id === backTargetId) ?? null)
     : null
   const gitStatus = activeProjectId ? gitStatusByProject[activeProjectId] : undefined
   const changeCount = gitStatus?.changes.length ?? 0
@@ -217,7 +247,96 @@ export function TopHeaderBar(): React.JSX.Element {
         )}
 
         {activeThread &&
-          (editingTitle ? (
+          (activeRoleCtx ? (
+            (() => {
+              const role = activeRoleCtx.role
+              const provider = role.provider
+              const modelId = role.modelId ?? activeThread.modelId ?? null
+              const effort = role.effort ?? activeThread.effort ?? null
+              const modelShort = formatCompactModelName(modelId)
+              const effortShort = formatEffortShortLabel(effort)
+              const providerName = PROVIDER_DISPLAY_NAMES[provider]
+              const liveActivity =
+                (activeThreadId ? threadLiveActivity[activeThreadId] : undefined) ??
+                (role.primaryThreadId ? threadLiveActivity[role.primaryThreadId] : undefined) ??
+                null
+              const activity = resolveRoleActivity({
+                status: role.status,
+                hasAwaitingStep: role.hasAwaitingStep,
+                isPlanning: activeRoleCtx.run.status === 'planning' && role.roleKey === 'lead',
+                liveActivity
+              })
+              const backTooltip = backTargetThread
+                ? `返回「${backTargetThread.title}」`
+                : '返回上一对话'
+              return (
+                <div
+                  data-role-header={role.roleKey}
+                  className="app-no-drag flex min-w-0 items-center gap-2"
+                >
+                  {backTargetId && (
+                    <Tooltip content={backTooltip} side="bottom">
+                      <button
+                        type="button"
+                        aria-label="返回上一界面"
+                        onClick={() =>
+                          void returnFromRoleThread(activeRoleCtx.run.sourceThreadId)
+                        }
+                        className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text-secondary)] transition-[background-color,color] duration-140 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                      >
+                        <ArrowLeft className="size-4" />
+                      </button>
+                    </Tooltip>
+                  )}
+
+                  <RoleAvatar
+                    size="xs"
+                    teamSlot={role.teamSlot}
+                    pose={activity.pose}
+                    dotClass={activity.dotClass}
+                  />
+
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="shrink-0 text-[13.5px] font-semibold text-[var(--text-primary)]">
+                      {role.roleName}
+                    </span>
+
+                    {activeRoleCtx.isExtraSubThread &&
+                      activeRoleCtx.subThreadIndex !== null && (
+                        <span className="shrink-0 rounded bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-tertiary)]">
+                          子对话 #{activeRoleCtx.subThreadIndex}
+                        </span>
+                      )}
+
+                    <span className={cn('shrink-0 text-[11.5px] font-medium', activity.textClass)}>
+                      {activity.label}
+                    </span>
+
+                    <span className="hidden text-[var(--text-tertiary)]/60 sm:inline">·</span>
+
+                    <span
+                      title={`${providerName} · ${modelId ?? '默认模型'}${effortShort ? ` · ${effortShort}` : ''}`}
+                      className="hidden min-w-0 items-center gap-1 text-[11.5px] text-[var(--text-secondary)] sm:inline-flex"
+                    >
+                      <ProviderIcon provider={provider} className="size-3.5 shrink-0" />
+                      <span className="max-w-[160px] truncate font-mono">{modelShort}</span>
+                      {effortShort && (
+                        <span className="shrink-0 rounded bg-[var(--surface-pill)] px-1.5 py-px font-mono text-[10px] text-[var(--text-tertiary)]">
+                          {effortShort}
+                        </span>
+                      )}
+                    </span>
+
+                    {role.usage.totalTokens > 0 && (
+                      <span className="hidden shrink-0 font-mono text-[11px] tabular-nums text-[var(--text-tertiary)] md:inline">
+                        · {formatTokenCount(role.usage.totalTokens)} tok
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )
+            })()
+          ) : editingTitle ? (
             <input
               type="text"
               autoFocus
