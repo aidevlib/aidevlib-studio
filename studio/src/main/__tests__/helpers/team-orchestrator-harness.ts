@@ -176,6 +176,9 @@ export function createMockEngine(projectRoot: string): MockEngineHarness {
       roles.set(rec.id, rec)
       return rec
     },
+    deleteProjectRole: (roleId: string) => {
+      roles.delete(roleId)
+    },
     createPlan: (input: CreatePlanInput) => {
       const now = Date.now()
       const plan: PlanRecord = {

@@ -253,6 +253,16 @@ export class TeamCollabStore {
     return next
   }
 
+  deleteRoleConfig(projectId: string, roleKey: string): boolean {
+    const next = this.state.roleConfigs.filter(
+      (c) => !(c.projectId === projectId && c.roleKey === roleKey)
+    )
+    if (next.length === this.state.roleConfigs.length) return false
+    this.state.roleConfigs = next
+    this.persist()
+    return true
+  }
+
   listRuns(projectId?: string | null, sourceThreadId?: string | null): TeamRunRecord[] {
     return this.state.runs
       .filter((r) => {

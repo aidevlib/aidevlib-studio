@@ -98,6 +98,7 @@ export interface TeamOrchestratorEngine {
   listProjectRoles(projectId: string): ProjectRoleRecord[]
   ensureDefaultProjectRoles(projectId: string): ProjectRoleRecord[]
   upsertProjectRole(input: UpsertProjectRoleInput): ProjectRoleRecord
+  deleteProjectRole(roleId: string): void
   createPlan(input: CreatePlanInput): PlanRecord
   getPlan?(planId: string): PlanRecord | null
   createWorkItem(input: CreateWorkItemInput): WorkItemRecord
@@ -1893,11 +1894,6 @@ export class TeamOrchestratorService {
       return defaultProvider
     }
 
-    const coordinatorProvider = pickProvider(['claude', 'antigravity', 'codex'])
-    const frontendProvider = pickProvider(['antigravity', 'claude', 'codex'])
-    const backendProvider = pickProvider(['codex', 'claude', 'antigravity'])
-    const verifierProvider = pickProvider(['claude', 'antigravity', 'codex'])
-
     const presetDefs: Array<{
       roleKey: string
       name: string
@@ -1910,61 +1906,58 @@ export class TeamOrchestratorService {
       sortOrder: number
     }> = [
       {
-        roleKey: 'coordinator',
-        name: '架构规划总控',
+        roleKey: 'lead',
+        name: '主控',
         teamSlot: 'coordinator',
-        provider: coordinatorProvider,
+        provider: pickProvider(['claude', 'antigravity', 'codex']),
         effort: 'high',
-        writeScope: '只读调研代码并拆分互斥任务包（不直接改业务代码）',
+        writeScope: '只读调研代码并拆分任务（不直接改业务代码）',
         responsibilitiesMd:
-          '负责接收 /team 需求或 Bug，阅读仓库架构与规范，拆解出文件归属互斥的实施步骤、验收标准与人工确认点。',
+          '负责接收需求或 Bug，阅读仓库架构与规范，拆解文件归属互斥的实施步骤、验收标准与人工确认点；处理阻断、裁决方案并把关最终放行，不直接修改业务代码。',
         stageGatesJson: JSON.stringify(['proposal', 'spec', 'plan']),
-        sortOrder: 10
+        sortOrder: 0
       },
       {
-        roleKey: 'frontend',
-        name: '前端研发',
+        roleKey: 'implementer',
+        name: '实施',
         teamSlot: 'implementer',
-        provider: frontendProvider,
+        provider: pickProvider(['codex', 'claude', 'antigravity']),
         effort: 'high',
-        writeScope: '前端 UI 与交互层（如 apps/web/**、src/renderer/**）',
+        writeScope: '计划步骤声明的目标文件（遵守文件边界守卫）',
         responsibilitiesMd:
-          '负责前端界面组件、交互状态、样式令牌与视觉打磨，严格遵守项目 UI 规范与左对齐参考线。',
+          '负责按计划步骤完成代码改动（前端、后端与数据层均可），遵守项目规范与文件边界，完成后自检 typecheck / lint / test。',
         stageGatesJson: JSON.stringify(['implementing']),
-        sortOrder: 20
+        sortOrder: 1
       },
       {
-        roleKey: 'backend',
-        name: '后端研发',
-        teamSlot: 'implementer',
-        provider: backendProvider,
-        effort: 'high',
-        writeScope: '服务端、主进程与数据层（如 apps/server/**、src/main/**、src/shared/**）',
-        responsibilitiesMd:
-          '负责服务逻辑、接口契约、持久化存储与核心算法实现，保证类型安全与边界容错。',
-        stageGatesJson: JSON.stringify(['implementing']),
-        sortOrder: 30
-      },
-      {
-        roleKey: 'verifier',
-        name: '代码审查与测试验收',
+        roleKey: 'tester',
+        name: '测试',
         teamSlot: 'tester',
-        provider: verifierProvider,
+        provider: pickProvider(['claude', 'antigravity', 'codex']),
         effort: 'medium',
         writeScope: '测试目录与验证命令（运行 typecheck / lint / test 并审查 Diff）',
         responsibilitiesMd:
-          '负责独立审查实施角色的代码改动，补齐/运行自动化测试并验证目标功能或 Bug 修复彻底达成。',
+          '负责独立审查实施改动，补齐并运行自动化测试与验证命令，逐条核对验收标准，给出通过或阻断结论。',
         stageGatesJson: JSON.stringify(['testing']),
-        sortOrder: 40
+        sortOrder: 2
       }
     ]
+
+    // The default team is exactly 主控 / 实施 / 测试: every other role is removed.
+    const keepKeys = new Set(presetDefs.map((def) => def.roleKey))
+    for (const role of this.engine.listProjectRoles(projectId)) {
+      if (keepKeys.has(role.roleKey)) continue
+      this.engine.deleteProjectRole(role.id)
+      this.store.deleteRoleConfig(projectId, role.roleKey)
+      this.onPmEvent?.({ type: 'role.deleted', projectId, roleId: role.id })
+    }
 
     for (const def of presetDefs) {
       this.engine.upsertProjectRole({
         projectId,
         roleKey: def.roleKey,
         name: def.name,
-        assigneeType: 'human',
+        assigneeType: 'bot',
         assigneeName: def.name,
         provider: def.provider,
         modelId: null,
@@ -1991,6 +1984,16 @@ export class TeamOrchestratorService {
     }
     this.onTeamEvent({ type: 'team.roles_updated', projectId, configs })
     return { roles, configs }
+  }
+
+  /** Drop the /team config of a deleted project role so a later role reusing the key starts clean. */
+  removeTeamRoleConfig(projectId: string, roleKey: string): void {
+    if (!this.store.deleteRoleConfig(projectId, roleKey)) return
+    this.onTeamEvent({
+      type: 'team.roles_updated',
+      projectId,
+      configs: this.listTeamRoleConfigs(projectId)
+    })
   }
 
   listTeamRuns(projectId?: string | null, sourceThreadId?: string | null): TeamRunRecord[] {
@@ -6911,7 +6914,13 @@ export class TeamOrchestratorService {
     const pref = this.engine.getEffectiveProjectPreference(projectId)
     const configs = new Map(this.store.listRoleConfigs(projectId).map((c) => [c.roleKey, c]))
 
-    return roles.map((role) => {
+    // Roles with an explicit team config win over roles whose slot is only inferred from
+    // their name (e.g. a legacy「产品」role must not shadow a configured coordinator).
+    // Array.prototype.sort is stable, so sort_order is preserved within each group.
+    const ordered = [...roles].sort(
+      (a, b) => Number(!configs.has(a.roleKey)) - Number(!configs.has(b.roleKey))
+    )
+    return ordered.map((role) => {
       const cfg = configs.get(role.roleKey)
       return {
         roleKey: role.roleKey,

@@ -167,10 +167,21 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
       onPmEvent: (e) => pmEvents.push(e)
     })
 
-    // 1. Apply 4-role multi-CLI preset
+    // 1. Apply the default 主控 / 实施 / 测试 preset; legacy roles are removed
+    const legacy = harness.engine.upsertProjectRole({ projectId: 'proj_1', roleKey: 'product', name: '产品' })
+    store.upsertRoleConfig({ projectId: 'proj_1', roleKey: 'product', teamSlot: 'coordinator' })
     const preset = await service.applyDefaultTeamPreset('proj_1')
-    expect(preset.roles.length).toBeGreaterThanOrEqual(4)
-    expect(preset.configs.length).toBeGreaterThanOrEqual(4)
+    expect(preset.roles.map((r) => [r.roleKey, r.name])).toEqual([
+      ['lead', '主控'],
+      ['implementer', '实施'],
+      ['tester', '测试']
+    ])
+    expect(preset.configs.map((c) => [c.roleKey, c.teamSlot]).sort()).toEqual([
+      ['implementer', 'implementer'],
+      ['lead', 'coordinator'],
+      ['tester', 'tester']
+    ])
+    expect(pmEvents).toContainEqual({ type: 'role.deleted', projectId: 'proj_1', roleId: legacy.id })
     expect(pmEvents.some((e) => e.type === 'role.updated')).toBe(true)
 
     // 2. Start /team planning from a chat thread

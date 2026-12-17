@@ -443,24 +443,17 @@ describe('WorkbenchDb Schema v4 (PM + Multi-BOT Command Center)', () => {
       // 1. Lazy default project roles seeding (idempotent)
       expect(engine.listProjectRoles(projA.id)).toHaveLength(0)
       const seeded = engine.ensureDefaultProjectRoles(projA.id)
-      expect(seeded).toHaveLength(6)
-      expect(seeded.map((r) => r.roleKey)).toEqual([
-        'product',
-        'prototype',
-        'frontend',
-        'backend',
-        'qa',
-        'reviewer'
-      ])
-      expect(seeded.filter((r) => r.assigneeType === 'human')).toHaveLength(1)
-      expect(seeded.filter((r) => r.assigneeType === 'bot')).toHaveLength(5)
+      expect(seeded).toHaveLength(3)
+      expect(seeded.map((r) => r.roleKey)).toEqual(['lead', 'implementer', 'tester'])
+      expect(seeded.map((r) => r.name)).toEqual(['主控', '实施', '测试'])
+      expect(seeded.every((r) => r.assigneeType === 'bot')).toBe(true)
 
       // Calling ensureDefaultProjectRoles again does NOT duplicate or reset custom edits
-      const reviewer = seeded.find((r) => r.roleKey === 'reviewer')!
+      const reviewer = seeded.find((r) => r.roleKey === 'lead')!
       engine.updateProjectRole(reviewer.id, { assigneeName: 'Afeng (Owner)' })
       const seededAgain = engine.ensureDefaultProjectRoles(projA.id)
-      expect(seededAgain).toHaveLength(6)
-      expect(seededAgain.find((r) => r.roleKey === 'reviewer')?.assigneeName).toBe('Afeng (Owner)')
+      expect(seededAgain).toHaveLength(3)
+      expect(seededAgain.find((r) => r.roleKey === 'lead')?.assigneeName).toBe('Afeng (Owner)')
 
       // Upsert existing role by roleKey + insert new custom role
       const botA = engine.createBot({ projectId: projA.id, name: '前端 BOT', status: 'active' })
@@ -484,7 +477,7 @@ describe('WorkbenchDb Schema v4 (PM + Multi-BOT Command Center)', () => {
         assigneeType: 'human',
         assigneeName: 'SecLead'
       })
-      expect(engine.listProjectRoles(projA.id)).toHaveLength(7)
+      expect(engine.listProjectRoles(projA.id)).toHaveLength(5)
 
       // 2. Milestones CRUD & M-001 auto-code generation
       const m1 = engine.createMilestone({
@@ -628,9 +621,9 @@ describe('WorkbenchDb Schema v4 (PM + Multi-BOT Command Center)', () => {
       expect(entryA.workItemDone).toBe(1)
       expect(entryA.workItemBlocked).toBe(1)
       expect(entryA.progressPercent).toBe(50)
-      expect(entryA.roleCount).toBe(7)
-      expect(entryA.humanRoleCount).toBe(2)
-      expect(entryA.botRoleCount).toBe(5)
+      expect(entryA.roleCount).toBe(5)
+      expect(entryA.humanRoleCount).toBe(1)
+      expect(entryA.botRoleCount).toBe(4)
       expect(entryA.activeBotCount).toBe(1)
       expect(entryA.pendingEscalationCount).toBe(1)
       expect(singlePortfolio.totals.activeBotCount).toBe(1)
@@ -650,7 +643,12 @@ describe('WorkbenchDb Schema v4 (PM + Multi-BOT Command Center)', () => {
       expect(engine.getProjectRole(upsertedFrontend.id)?.botId).toBeNull()
 
       engine.deleteProjectRole(securityRole.id)
-      expect(engine.listProjectRoles(projA.id)).toHaveLength(6)
+      expect(engine.listProjectRoles(projA.id)).toHaveLength(4)
+
+      // Deleting a role clears milestone owner references (plain column, no FK)
+      expect(engine.listMilestones(projA.id).find((m) => m.id === m1.id)?.ownerRoleId).toBe(reviewer.id)
+      engine.deleteProjectRole(reviewer.id)
+      expect(engine.listMilestones(projA.id).find((m) => m.id === m1.id)?.ownerRoleId).toBeNull()
 
       engine.deleteMilestone(m2.id)
       expect(engine.getSpecPackage(s1.id)?.milestoneId).toBeNull()

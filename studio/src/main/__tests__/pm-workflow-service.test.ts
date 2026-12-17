@@ -126,8 +126,8 @@ describe('PmWorkflowService', () => {
     const { projectDir, engine, pmEvents, workEvents, service } = createTempHarness()
     const project = engine.addProject(projectDir, 'Demo App')
     const roles = engine.ensureDefaultProjectRoles(project.id)
-    const backendRole = roles.find((r) => r.roleKey === 'backend')
-    const frontendRole = roles.find((r) => r.roleKey === 'frontend')
+    const implementerRole = roles.find((r) => r.roleKey === 'implementer')!
+    expect(implementerRole).toBeDefined()
 
     const milestone = engine.createMilestone({
       projectId: project.id,
@@ -159,9 +159,9 @@ describe('PmWorkflowService', () => {
     const frontendTask = first.createdWorkItems.find((w) => w.title.includes('收银台'))
     expect(backendTask?.milestoneId).toBe(milestone.id)
     expect(backendTask?.specPackageId).toBe(spec.id)
-    expect(backendTask?.assigneeRoleId).toBe(backendRole?.id)
+    expect(backendTask?.assigneeRoleId).toBe(implementerRole.id)
     expect(backendTask?.steps?.length).toBe(2)
-    expect(frontendTask?.assigneeRoleId).toBe(frontendRole?.id)
+    expect(frontendTask?.assigneeRoleId).toBe(implementerRole.id)
 
     expect(workEvents.filter((e) => e.type === 'workItem.updated')).toHaveLength(2)
     expect(pmEvents.some((e) => e.type === 'spec.updated')).toBe(true)
@@ -185,8 +185,8 @@ describe('PmWorkflowService', () => {
     const { projectDir, engine, pmEvents, service } = createTempHarness()
     const project = engine.addProject(projectDir, 'Demo App')
     const roles = engine.ensureDefaultProjectRoles(project.id)
-    const reviewerRole = roles.find((r) => r.roleKey === 'reviewer')!
-    const qaRole = roles.find((r) => r.roleKey === 'qa')!
+    const leadRole = roles.find((r) => r.roleKey === 'lead')!
+    const testerRole = roles.find((r) => r.roleKey === 'tester')!
 
     const spec = engine.createSpecPackage({
       projectId: project.id,
@@ -196,7 +196,7 @@ describe('PmWorkflowService', () => {
 
     const first = service.signoffSpecPackage({
       specPackageId: spec.id,
-      roleId: reviewerRole.id,
+      roleId: leadRole.id,
       status: 'changes_requested',
       reviewerName: '阿风',
       comment: '补充降级策略'
@@ -205,14 +205,14 @@ describe('PmWorkflowService', () => {
 
     const second = service.signoffSpecPackage({
       specPackageId: spec.id,
-      roleId: reviewerRole.id,
+      roleId: leadRole.id,
       status: 'approved',
       reviewerName: '阿风',
       comment: '修改后确认通过'
     })
     const third = service.signoffSpecPackage({
       specPackageId: spec.id,
-      roleId: qaRole.id,
+      roleId: testerRole.id,
       stage: 'testing',
       status: 'approved',
       comment: '测试通过'
@@ -225,9 +225,9 @@ describe('PmWorkflowService', () => {
       comment: string
     }>
     expect(parsed).toHaveLength(2)
-    expect(parsed.find((s) => s.roleId === reviewerRole.id)?.status).toBe('approved')
-    expect(parsed.find((s) => s.roleId === reviewerRole.id)?.comment).toBe('修改后确认通过')
-    expect(parsed.find((s) => s.roleId === qaRole.id)?.stage).toBe('testing')
+    expect(parsed.find((s) => s.roleId === leadRole.id)?.status).toBe('approved')
+    expect(parsed.find((s) => s.roleId === leadRole.id)?.comment).toBe('修改后确认通过')
+    expect(parsed.find((s) => s.roleId === testerRole.id)?.stage).toBe('testing')
     expect(second?.id).toBe(spec.id)
     expect(pmEvents.filter((e) => e.type === 'spec.updated').length).toBeGreaterThanOrEqual(3)
   })
@@ -236,7 +236,7 @@ describe('PmWorkflowService', () => {
     const { projectDir, engine, service } = createTempHarness()
     const project = engine.addProject(projectDir, 'Demo App')
     const roles = engine.ensureDefaultProjectRoles(project.id)
-    const reviewer = roles.find((r) => r.roleKey === 'reviewer')!
+    const leadRole = roles.find((r) => r.roleKey === 'lead')!
     const milestone = engine.createMilestone({
       projectId: project.id,
       title: 'Release 1.2',
@@ -270,7 +270,7 @@ describe('PmWorkflowService', () => {
 
     service.signoffSpecPackage({
       specPackageId: spec.id,
-      roleId: reviewer.id,
+      roleId: leadRole.id,
       status: 'approved',
       reviewerName: '指挥官',
       comment: '准予归档'

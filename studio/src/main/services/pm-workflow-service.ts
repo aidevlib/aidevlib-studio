@@ -165,23 +165,31 @@ function inferRoleIdForTask(
 ): string | null {
   if (roles.length === 0) return null
   const haystack = `${moduleTag} ${title}`.toLowerCase()
-  const matchKey = (keys: string[]): ProjectRoleRecord | undefined =>
-    roles.find((role) => role.enabled && keys.includes(role.roleKey.toLowerCase()))
+  const matchKey = (keys: string[]): ProjectRoleRecord | undefined => {
+    for (const key of keys) {
+      const hit = roles.find((role) => role.enabled && role.roleKey.toLowerCase() === key)
+      if (hit) return hit
+    }
+    return undefined
+  }
 
   if (/qa|test|e2e|测试|验收|回归/.test(haystack)) {
-    return matchKey(['qa', 'test', 'testing'])?.id ?? null
+    return matchKey(['qa', 'tester', 'test', 'testing'])?.id ?? null
   }
   if (/frontend|web|ui|renderer|前端|页面|组件|交互/.test(haystack)) {
-    return matchKey(['frontend', 'ui'])?.id ?? null
+    return matchKey(['frontend', 'ui', 'implementer'])?.id ?? null
   }
   if (/backend|api|db|sqlite|main|ipc|server|后端|数据|接口|服务/.test(haystack)) {
-    return matchKey(['backend', 'server'])?.id ?? null
+    return matchKey(['backend', 'server', 'implementer'])?.id ?? null
   }
   if (/prototype|design|原型|设计/.test(haystack)) {
-    return matchKey(['prototype', 'design'])?.id ?? null
+    return matchKey(['prototype', 'design', 'implementer', 'lead'])?.id ?? null
   }
-  if (/spec|product|prd|产品|需求|规范/.test(haystack)) {
-    return matchKey(['product', 'pm'])?.id ?? null
+  if (/spec|product|prd|lead|plan|产品|需求|规范|主控|规划/.test(haystack)) {
+    return matchKey(['product', 'pm', 'lead', 'coordinator'])?.id ?? null
+  }
+  if (/implement|dev|实施|开发/.test(haystack)) {
+    return matchKey(['implementer'])?.id ?? null
   }
   return null
 }

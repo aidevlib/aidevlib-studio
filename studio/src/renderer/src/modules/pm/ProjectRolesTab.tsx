@@ -17,7 +17,6 @@ import {
   Pencil,
   Play,
   Plus,
-  RotateCcw,
   Save,
   ShieldCheck,
   SlidersHorizontal,
@@ -272,6 +271,9 @@ function slugifyRoleKey(name: string): string {
   if (ascii) return ascii
   return `role_${Date.now().toString(36).slice(-5)}`
 }
+
+/** Role keys of the default /team preset (主控 / 实施 / 测试); kept in sync with applyDefaultTeamPreset. */
+const DEFAULT_TEAM_ROLE_KEYS: ReadonlySet<string> = new Set(['lead', 'implementer', 'tester'])
 
 function inferLocalTeamSlot(roleKey: string, name: string): TeamRoleSlot {
   const hay = `${roleKey} ${name}`.toLowerCase()
@@ -1173,7 +1175,6 @@ export function ProjectRolesTab({
   const roles = usePmStore((s) => s.roles)
   const bots = usePmStore((s) => s.bots)
   const loadingProject = usePmStore((s) => s.loadingProject)
-  const ensureDefaultRoles = usePmStore((s) => s.ensureDefaultRoles)
   const updateRole = usePmStore((s) => s.updateRole)
   const loadProjectPmData = usePmStore((s) => s.loadProjectPmData)
 
@@ -1189,8 +1190,8 @@ export function ProjectRolesTab({
   const ensureProviderModels = useWorkbenchStore((s) => s.ensureProviderModels)
 
   const feedback = useZoneFeedback()
-  const [seeding, setSeeding] = useState(false)
   const [applyingTeamPreset, setApplyingTeamPreset] = useState(false)
+  const [confirmTeamPreset, setConfirmTeamPreset] = useState(false)
   const [sheetState, setSheetState] = useState<
     { mode: 'edit'; roleId: string } | { mode: 'create'; sessionKey: number } | null
   >(null)
@@ -1241,30 +1242,28 @@ export function ProjectRolesTab({
     return roles.find((r) => r.id === sheetState.roleId) ?? null
   }, [roles, sheetState])
 
+  const extraRoles = useMemo(
+    () => roles.filter((r) => !DEFAULT_TEAM_ROLE_KEYS.has(r.roleKey)),
+    [roles]
+  )
+
   const handleApplyTeamPreset = async (): Promise<void> => {
     if (!scopeProjectId || applyingTeamPreset) return
     setApplyingTeamPreset(true)
     try {
+      const removed = extraRoles.length
       await applyDefaultTeamPreset(scopeProjectId)
       await loadProjectPmData(scopeProjectId)
-      feedback.triggerSuccess('已套用 /team 4 角色模板，并自动匹配本机已安装 CLI')
+      setConfirmTeamPreset(false)
+      feedback.triggerSuccess(
+        removed > 0
+          ? `已使用默认三角色（主控 / 实施 / 测试），并删除其余 ${removed} 个角色`
+          : '已使用默认三角色（主控 / 实施 / 测试），并自动匹配本机已安装 CLI'
+      )
     } catch (err) {
-      feedback.triggerError(err instanceof Error ? err.message : '应用 /team 模板失败')
+      feedback.triggerError(err instanceof Error ? err.message : '使用默认三角色失败')
     } finally {
       setApplyingTeamPreset(false)
-    }
-  }
-
-  const handleSeedDefaults = async (): Promise<void> => {
-    if (!scopeProjectId || seeding) return
-    setSeeding(true)
-    try {
-      await ensureDefaultRoles(scopeProjectId)
-      feedback.triggerSuccess('已补齐默认 6 角色配置')
-    } catch (err) {
-      feedback.triggerError(err instanceof Error ? err.message : '初始化角色失败')
-    } finally {
-      setSeeding(false)
     }
   }
 
@@ -1428,15 +1427,15 @@ export function ProjectRolesTab({
               <Button
                 variant="soft"
                 size="sm"
-                disabled={applyingTeamPreset}
-                onClick={() => void handleApplyTeamPreset()}
+                disabled={applyingTeamPreset || confirmTeamPreset}
+                onClick={() => setConfirmTeamPreset(true)}
               >
                 {applyingTeamPreset ? (
                   <Loader2 className="size-3.5 animate-spin" />
                 ) : (
                   <Sparkles className="size-3.5" />
                 )}
-                <span>套用 /team 4 角色模板</span>
+                <span>使用默认三角色</span>
               </Button>
               {onStartTeamChat && (
                 <Button variant="soft" size="sm" onClick={onStartTeamChat}>
@@ -1446,6 +1445,46 @@ export function ProjectRolesTab({
               )}
             </div>
           </div>
+
+          {confirmTeamPreset && (
+            <div
+              role="alert"
+              className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-rose-500/[0.08] px-4 py-3 text-xs text-rose-700 dark:bg-rose-500/[0.14] dark:text-rose-300"
+            >
+              <span className="flex min-w-0 items-start gap-1.5">
+                <AlertTriangle className="mt-px size-3.5 shrink-0" />
+                <span className="leading-relaxed">
+                  {extraRoles.length > 0 ? (
+                    <>
+                      将删除其余 {extraRoles.length} 个角色：
+                      <span className="font-medium">{extraRoles.map((r) => r.name).join('、')}</span>
+                      ，删除后不可恢复。
+                    </>
+                  ) : null}
+                  主控 / 实施 / 测试的职责、Agent 与 /team 配置将重置为默认值。
+                </span>
+              </span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={applyingTeamPreset}
+                  onClick={() => setConfirmTeamPreset(false)}
+                >
+                  取消
+                </Button>
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  disabled={applyingTeamPreset}
+                  onClick={() => void handleApplyTeamPreset()}
+                >
+                  {applyingTeamPreset && <Loader2 className="size-3.5 animate-spin" />}
+                  {extraRoles.length > 0 ? '确认删除并使用' : '确认重置'}
+                </Button>
+              </div>
+            </div>
+          )}
 
           {/* Slim Project-Level /team Strategy Strip (hairline dividers, zero nested cards) */}
           <div className="mb-5 divide-y divide-[var(--border-whisper)] border-y border-[var(--border-whisper)]">
@@ -1577,7 +1616,7 @@ export function ProjectRolesTab({
                 为「{activeProject?.name ?? '当前工程'}」组建 AI 协作团队
               </p>
               <p className="mt-1 max-w-md text-xs text-[var(--text-tertiary)]">
-                一键套用 4 角色多 CLI 模板（规划总控 / 前端 / 后端 / 测试验收），或按需添加自定义角色。
+                默认团队为主控 / 实施 / 测试三个角色，并自动匹配本机已安装的 CLI；也可以按需添加自定义角色。
               </p>
               <div className="mt-4 flex items-center gap-2">
                 <Button
@@ -1587,16 +1626,7 @@ export function ProjectRolesTab({
                   onClick={() => void handleApplyTeamPreset()}
                 >
                   <Sparkles className="size-3.5" />
-                  <span>一键生成 /team 4 角色</span>
-                </Button>
-                <Button
-                  variant="soft"
-                  size="sm"
-                  disabled={seeding}
-                  onClick={() => void handleSeedDefaults()}
-                >
-                  <RotateCcw className="size-3.5" />
-                  <span>生成默认 6 角色</span>
+                  <span>使用默认三角色</span>
                 </Button>
                 <Button variant="ghost" size="sm" onClick={openCreateSheet}>
                   <Plus className="size-3.5" />

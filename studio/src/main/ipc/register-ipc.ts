@@ -928,6 +928,7 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
     const existing = engine.getProjectRole(roleId)
     engine.deleteProjectRole(roleId)
     if (existing) {
+      teamOrchestratorService.removeTeamRoleConfig(existing.projectId, existing.roleKey)
       emitPmEvent({ type: 'role.deleted', projectId: existing.projectId, roleId })
     }
   })

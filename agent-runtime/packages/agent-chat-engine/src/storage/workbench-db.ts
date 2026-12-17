@@ -528,54 +528,31 @@ const DEFAULT_PROJECT_ROLE_PRESETS: ReadonlyArray<{
   responsibilitiesMd: string
 }> = [
   {
-    roleKey: 'product',
-    name: '产品',
+    roleKey: 'lead',
+    name: '主控',
     assigneeType: 'bot',
-    assigneeName: '产品 BOT',
-    stageGatesJson: '["proposal","spec"]',
+    assigneeName: '主控',
+    stageGatesJson: '["proposal","spec","plan"]',
     responsibilitiesMd:
-      '负责需求立项、用户故事梳理与 Spec 规格文档编写，确保业务目标清晰可验收。'
+      '负责接收需求或 Bug，阅读仓库架构与规范，拆解文件归属互斥的实施步骤、验收标准与人工确认点；处理阻断、裁决方案并把关最终放行，不直接修改业务代码。'
   },
   {
-    roleKey: 'prototype',
-    name: '原型设计',
+    roleKey: 'implementer',
+    name: '实施',
     assigneeType: 'bot',
-    assigneeName: '原型 BOT',
-    stageGatesJson: '["spec"]',
-    responsibilitiesMd: '负责界面布局、交互流程与高保真原型方案设计，对齐前端视觉规范。'
+    assigneeName: '实施',
+    stageGatesJson: '["implementing"]',
+    responsibilitiesMd:
+      '负责按计划步骤完成代码改动（前端、后端与数据层均可），遵守项目规范与文件边界，完成后自检 typecheck / lint / test。'
   },
   {
-    roleKey: 'frontend',
-    name: '前端',
-    assigneeType: 'bot',
-    assigneeName: '前端 BOT',
-    stageGatesJson: '["plan","implementing"]',
-    responsibilitiesMd: '负责前端组件实现、状态管理、交互细节与视觉一致性，遵循项目前端规范。'
-  },
-  {
-    roleKey: 'backend',
-    name: '后端',
-    assigneeType: 'bot',
-    assigneeName: '后端 BOT',
-    stageGatesJson: '["plan","implementing"]',
-    responsibilitiesMd: '负责数据模型、服务接口、核心业务逻辑与异常处理实现。'
-  },
-  {
-    roleKey: 'qa',
+    roleKey: 'tester',
     name: '测试',
     assigneeType: 'bot',
-    assigneeName: '测试 BOT',
+    assigneeName: '测试',
     stageGatesJson: '["testing"]',
-    responsibilitiesMd: '负责编写测试用例、执行自动化回归测试与边界验证，把关交付质量。'
-  },
-  {
-    roleKey: 'reviewer',
-    name: '审核人',
-    assigneeType: 'human',
-    assigneeName: '项目负责人',
-    stageGatesJson: '["spec","plan","testing","archived"]',
     responsibilitiesMd:
-      '负责关键方案拍板、代码与验收签收、风险裁决与归档放行（1 真人 × 多 BOT 核心决策人）。'
+      '负责独立审查实施改动，补齐并运行自动化测试与验证命令，逐条核对验收标准，给出通过或阻断结论。'
   }
 ]
 
@@ -3308,7 +3285,13 @@ export class WorkbenchDb {
   }
 
   deleteProjectRole(roleId: string): void {
-    this.db.prepare(`DELETE FROM project_roles WHERE id = ?`).run(roleId)
+    this.withTransaction(() => {
+      // Milestone owners are a plain column (no FK), so clear them to avoid dangling references.
+      this.db
+        .prepare(`UPDATE project_milestones SET owner_role_id = NULL WHERE owner_role_id = ?`)
+        .run(roleId)
+      this.db.prepare(`DELETE FROM project_roles WHERE id = ?`).run(roleId)
+    })
   }
 
   // ---- Spec Packages (Schema v4) ----
