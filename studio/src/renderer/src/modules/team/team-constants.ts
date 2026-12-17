@@ -1,11 +1,13 @@
-import type { EffortLevel, WorkItemKind } from '@aidevlib/agent-chat-engine'
+import type { EffortLevel, ProviderId, WorkItemKind } from '@aidevlib/agent-chat-engine'
 import type {
   TeamApprovalPolicy,
   TeamBoardMessage,
   TeamCapabilityTag,
   TeamCostProfile,
   TeamExecutionMode,
+  TeamPlanStep,
   TeamRoleSlot,
+  TeamRunRecord,
   TeamRunStatus,
   TeamStepStatus,
   TeamTokenUsage
@@ -311,4 +313,199 @@ export function formatCacheHitRate(usage: TeamTokenUsage | null | undefined): st
   if (!usage || usage.inputTokens <= 0 || usage.cachedInputTokens <= 0) return null
   const pct = Math.min(99, Math.round((usage.cachedInputTokens / usage.inputTokens) * 100))
   return pct > 0 ? `${pct}% 缓存` : null
+}
+
+export interface RoleSessionSummary {
+  roleKey: string
+  roleName: string
+  teamSlot: TeamRoleSlot
+  provider: ProviderId
+  modelId: string | null
+  primaryThreadId: string | null
+  extraThreadIds: string[]
+  usage: TeamTokenUsage
+  totalDurationMs: number
+  latestContextTokens: number | null
+  contextWindow: number | null
+  activeStepCount: number
+  completedStepCount: number
+  totalStepCount: number
+  status: 'running' | 'completed' | 'failed' | 'idle'
+}
+
+function sumTeamTokenUsages(list: readonly (TeamTokenUsage | undefined)[]): TeamTokenUsage {
+  let inputTokens = 0
+  let outputTokens = 0
+  let cachedInputTokens = 0
+  let totalTokens = 0
+  let turns = 0
+  for (const u of list) {
+    if (!u) continue
+    inputTokens += u.inputTokens
+    outputTokens += u.outputTokens
+    cachedInputTokens += u.cachedInputTokens
+    totalTokens += u.totalTokens
+    turns += u.turns
+  }
+  return { inputTokens, outputTokens, cachedInputTokens, totalTokens, turns }
+}
+
+function dedupeThreadIds(
+  candidates: readonly (string | null | undefined)[],
+  excludeId: string | null
+): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const id of candidates) {
+    if (!id || id === excludeId || seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
+function defaultRoleDisplayName(roleKey: string, slot: TeamRoleSlot, fallback: string): string {
+  if (roleKey === 'lead' || slot === 'coordinator') return '主控'
+  if (roleKey === 'implementer') return '实施'
+  if (roleKey === 'tester') return '测试'
+  if (roleKey === 'reviewer') return '审查'
+  return fallback || roleKey
+}
+
+export function buildRoleSessionSummaries(run: TeamRunRecord): RoleSessionSummary[] {
+  const enabledSteps = run.steps.filter((s) => s.enabled !== false)
+  const isLeadStep = (s: TeamPlanStep): boolean => s.owner === 'lead' || s.teamSlot === 'coordinator'
+  const leadSteps = enabledSteps.filter(isLeadStep)
+
+  const summaries: RoleSessionSummary[] = []
+
+  // 1. Coordinator / Lead role summary
+  const leadPrimary =
+    run.roleThreads?.lead ?? run.coordinatorThreadId ?? leadSteps.find((s) => s.threadId)?.threadId ?? null
+  const leadExtras = dedupeThreadIds(
+    [
+      ...(run.roleThreadHistory?.lead ?? []),
+      ...Object.values(run.leadThreadByUnit ?? {}),
+      run.coordinatorThreadId,
+      ...leadSteps.map((s) => s.threadId)
+    ],
+    leadPrimary
+  )
+  const leadUsage = sumTeamTokenUsages([run.coordinatorUsage, ...leadSteps.map((s) => s.usage)])
+  const leadStat = leadPrimary ? run.threadContextStats?.[leadPrimary] : undefined
+  const leadActive = leadSteps.filter(
+    (s) => s.status === 'running' || s.status === 'queued' || s.status === 'awaiting_approval' || s.status === 'awaiting_manual'
+  ).length
+  const leadCompleted = leadSteps.filter((s) => s.status === 'completed' || s.status === 'skipped').length
+  const leadFailed = leadSteps.some((s) => s.status === 'failed')
+  const leadRunning = run.status === 'planning' || leadActive > 0 || Boolean(run.activeBlocker?.leadBriefing)
+  const leadStatus: RoleSessionSummary['status'] = leadRunning
+    ? 'running'
+    : leadFailed
+      ? 'failed'
+      : leadCompleted > 0 || (run.coordinatorUsage?.turns ?? 0) > 0
+        ? 'completed'
+        : 'idle'
+
+  summaries.push({
+    roleKey: 'lead',
+    roleName: '主控',
+    teamSlot: 'coordinator',
+    provider: run.coordinatorProvider,
+    modelId: run.coordinatorModelId,
+    primaryThreadId: leadPrimary,
+    extraThreadIds: leadExtras,
+    usage: leadUsage,
+    totalDurationMs: leadSteps.reduce((acc, s) => acc + (s.durationMs ?? 0), 0),
+    latestContextTokens:
+      leadStat?.contextTokens ?? run.coordinatorUsage?.latestContextTokens ?? null,
+    contextWindow: leadStat?.contextWindow ?? run.coordinatorUsage?.contextWindow ?? null,
+    activeStepCount: leadActive,
+    completedStepCount: leadCompleted,
+    totalStepCount: leadSteps.length,
+    status: leadStatus
+  })
+
+  // 2. Worker roles grouped by roleKey (or teamSlot fallback)
+  const workerGroups = new Map<string, TeamPlanStep[]>()
+  for (const step of enabledSteps) {
+    if (isLeadStep(step)) continue
+    const key = step.roleKey?.trim().toLowerCase() || step.teamSlot
+    const arr = workerGroups.get(key)
+    if (arr) arr.push(step)
+    else workerGroups.set(key, [step])
+  }
+
+  const slotRank: Record<TeamRoleSlot, number> = {
+    coordinator: 0,
+    implementer: 1,
+    reviewer: 2,
+    tester: 3
+  }
+  const orderedEntries = Array.from(workerGroups.entries()).sort(([, a], [, b]) => {
+    const ra = slotRank[a[0]!.teamSlot] ?? 9
+    const rb = slotRank[b[0]!.teamSlot] ?? 9
+    if (ra !== rb) return ra - rb
+    return a[0]!.order - b[0]!.order
+  })
+
+  for (const [key, groupSteps] of orderedEntries) {
+    const first = groupSteps[0]!
+    const activeStep = groupSteps.find((s) => s.status === 'running')
+    const latestWithThread = [...groupSteps].reverse().find((s) => s.threadId)
+    const primaryThreadId =
+      run.roleThreads?.[key] ?? activeStep?.threadId ?? latestWithThread?.threadId ?? null
+    const extraThreadIds = dedupeThreadIds(
+      [...(run.roleThreadHistory?.[key] ?? []), ...groupSteps.map((s) => s.threadId)],
+      primaryThreadId
+    )
+    const usage = sumTeamTokenUsages(groupSteps.map((s) => s.usage))
+    const totalDurationMs = groupSteps.reduce((acc, s) => acc + (s.durationMs ?? 0), 0)
+    const stat = primaryThreadId ? run.threadContextStats?.[primaryThreadId] : undefined
+    const fallbackCtxStep = [...groupSteps]
+      .reverse()
+      .find((s) => s.usage?.latestContextTokens != null)
+    const activeStepCount = groupSteps.filter(
+      (s) =>
+        s.status === 'running' ||
+        s.status === 'queued' ||
+        s.status === 'awaiting_approval' ||
+        s.status === 'awaiting_manual'
+    ).length
+    const completedStepCount = groupSteps.filter(
+      (s) => s.status === 'completed' || s.status === 'skipped'
+    ).length
+    const hasFailed = groupSteps.some((s) => s.status === 'failed')
+    const status: RoleSessionSummary['status'] =
+      activeStepCount > 0
+        ? 'running'
+        : hasFailed
+          ? 'failed'
+          : completedStepCount === groupSteps.length
+            ? 'completed'
+            : 'idle'
+
+    const refStep = activeStep ?? latestWithThread ?? first
+    summaries.push({
+      roleKey: key,
+      roleName: defaultRoleDisplayName(key, first.teamSlot, first.roleName),
+      teamSlot: first.teamSlot,
+      provider: refStep.provider,
+      modelId: refStep.modelId,
+      primaryThreadId,
+      extraThreadIds,
+      usage,
+      totalDurationMs,
+      latestContextTokens:
+        stat?.contextTokens ?? fallbackCtxStep?.usage?.latestContextTokens ?? null,
+      contextWindow:
+        stat?.contextWindow ?? fallbackCtxStep?.usage?.contextWindow ?? null,
+      activeStepCount,
+      completedStepCount,
+      totalStepCount: groupSteps.length,
+      status
+    })
+  }
+
+  return summaries
 }

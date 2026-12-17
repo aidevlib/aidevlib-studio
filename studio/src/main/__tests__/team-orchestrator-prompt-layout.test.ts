@@ -37,14 +37,14 @@ describe('Cache-friendly triad prompt layout (AC-16)', () => {
     let live = fx.service.getTeamRun(run.id)!
     const t1 = live.steps.find((s) => s.id === 'step-t1')!
     const t2 = live.steps.find((s) => s.id === 'step-t2')!
+    const p1 = harness.sentTurns.find((t) => t.threadId === t1.threadId)!.text
+    const p2 = harness.sentTurns.find((t) => t.threadId === t2.threadId)!.text
     await replyOnThread(harness, t1.threadId!, '[done] A 完成')
     live = fx.service.getTeamRun(run.id)!
     const t3 = live.steps.find((s) => s.id === 'step-t3')!
+    expect(t3.threadId).toBe(t1.threadId)
 
-    const promptOf = (threadId: string) => harness.sentTurns.find((t) => t.threadId === threadId)!.text
-    const p1 = promptOf(t1.threadId!)
-    const p2 = promptOf(t2.threadId!)
-    const p3 = promptOf(t3.threadId!)
+    const p3 = harness.sentTurns.filter((t) => t.threadId === t3.threadId).at(-1)!.text
     const prefix = (p: string) => p.slice(0, p.indexOf(TRIAD_PROMPT_DIVIDER))
 
     expect(p1).toContain(TRIAD_PROMPT_DIVIDER)

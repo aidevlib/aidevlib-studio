@@ -63,6 +63,7 @@ import { showToast } from '@/components/ui/toast'
 import { cn } from '@/lib/cn'
 import {
   BOARD_MESSAGE_KIND_LABELS,
+  buildRoleSessionSummaries,
   formatCacheHitRate,
   formatDurationShort,
   formatShortDateTime,
@@ -218,6 +219,7 @@ function TeamRunDetailContent({
   }, [run.triadBundle, run.steps])
 
   const queuedCount = (run.blockerQueue?.length ?? 0) + (run.approvalQueue?.length ?? 0)
+  const roleSessions = useMemo(() => buildRoleSessionSummaries(run), [run])
   const leadThreadIds = useMemo(
     () =>
       Array.from(
@@ -943,6 +945,106 @@ function TeamRunDetailContent({
         </div>
         <SheetTitle className="mt-1">{run.title}</SheetTitle>
       </SheetHeader>
+
+      {roleSessions.length > 0 && (
+        <div
+          className={cn(
+            'grid shrink-0 grid-cols-1 gap-2 border-b border-[var(--border-whisper)] bg-[var(--surface-subtle)]/50 px-4 py-2.5',
+            roleSessions.length <= 3 ? 'sm:grid-cols-3' : 'sm:grid-cols-2 lg:grid-cols-3'
+          )}
+        >
+          {roleSessions.map((role) => {
+            const cacheLabel = formatCacheHitRate(role.usage)
+            const ctxLabel =
+              role.latestContextTokens === null
+                ? null
+                : role.latestContextTokens === 0
+                  ? '上下文已清空'
+                  : role.contextWindow
+                    ? `上下文 ${formatTokenCount(role.latestContextTokens)}/${formatTokenCount(role.contextWindow)}`
+                    : `上下文 ${formatTokenCount(role.latestContextTokens)}`
+            const stepProgressLabel =
+              role.totalStepCount > 0
+                ? `${role.completedStepCount}/${role.totalStepCount} 步`
+                : '规划/协同'
+            const dotClass =
+              role.status === 'running'
+                ? 'bg-blue-500 animate-pulse'
+                : role.status === 'completed'
+                  ? 'bg-emerald-500'
+                  : role.status === 'failed'
+                    ? 'bg-rose-500'
+                    : 'bg-[var(--text-tertiary)]/50'
+
+            return (
+              <div
+                key={role.roleKey}
+                className="flex flex-col justify-between gap-1 rounded-lg border border-[var(--border-whisper)] bg-[var(--surface-base)] px-2.5 py-1.5"
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className={cn('size-1.5 shrink-0 rounded-full', dotClass)} />
+                    <span className="truncate text-xs font-medium text-[var(--text-primary)]">
+                      {role.roleName}
+                    </span>
+                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                      {stepProgressLabel}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {role.primaryThreadId && (
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenThread(role.primaryThreadId!)}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                        title={`打开${role.roleName}主对话`}
+                      >
+                        <MessageSquare className="size-3" />
+                        <span>对话</span>
+                      </button>
+                    )}
+                    {role.extraThreadIds.length > 0 && (
+                      <DropdownMenu>
+                        <DropdownMenuTrigger
+                          render={
+                            <button
+                              type="button"
+                              className="cursor-pointer rounded bg-[var(--surface-pill)] px-1 py-0.5 font-mono text-[10px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                              title="查看该角色历史/并发子对话"
+                            >
+                              +{role.extraThreadIds.length}
+                            </button>
+                          }
+                        />
+                        <DropdownMenuContent side="bottom" align="end">
+                          <DropdownMenuLabel>{role.roleName} 历史/并发对话</DropdownMenuLabel>
+                          {role.extraThreadIds.map((tid, idx) => (
+                            <DropdownMenuItem key={tid} onClick={() => void handleOpenThread(tid)}>
+                              <span className="truncate">子对话 #{idx + 1}</span>
+                            </DropdownMenuItem>
+                          ))}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10.5px] text-[var(--text-tertiary)]">
+                  <span className="truncate font-mono">
+                    {role.usage.totalTokens > 0
+                      ? `${formatTokenCount(role.usage.totalTokens)} tok${cacheLabel ? ` · ${cacheLabel}` : ''}`
+                      : formatShortModel(role.modelId)}
+                  </span>
+                  {ctxLabel && (
+                    <span className="shrink-0 font-mono text-[var(--text-secondary)]">
+                      {ctxLabel}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
 
       <Tabs
         value={activeTab}

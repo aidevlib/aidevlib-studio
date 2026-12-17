@@ -69,6 +69,7 @@ import type {
   TeamRunRecord,
   TeamStreamEvent,
   TeamTaskComplexity,
+  TeamThreadContextStat,
   TeamTokenUsage,
   TriadAcceptanceOutcome,
   TriadAutopilotPolicy,
@@ -418,19 +419,28 @@ export function mergeTokenUsage(
 ): TeamTokenUsage {
   const prev = base ?? createEmptyTokenUsage()
   if (!incoming) {
-    return { ...prev, turns: prev.turns + 1 }
+    return {
+      ...prev,
+      turns: prev.turns + 1
+    }
   }
   const addIn = Math.max(0, Math.round(incoming.inputTokens ?? 0))
   const addOut = Math.max(0, Math.round(incoming.outputTokens ?? 0))
   const addCached = Math.max(0, Math.round(incoming.cachedInputTokens ?? 0))
   const inputTokens = prev.inputTokens + addIn
   const outputTokens = prev.outputTokens + addOut
+  const nextContextTokens =
+    incoming.contextTokens != null ? Math.max(0, Math.round(incoming.contextTokens)) : prev.latestContextTokens
+  const nextContextWindow =
+    incoming.contextWindow !== undefined ? incoming.contextWindow : prev.contextWindow
   return {
     inputTokens,
     outputTokens,
     cachedInputTokens: prev.cachedInputTokens + addCached,
     totalTokens: inputTokens + outputTokens,
-    turns: prev.turns + 1
+    turns: prev.turns + 1,
+    ...(nextContextTokens !== undefined ? { latestContextTokens: nextContextTokens } : {}),
+    ...(nextContextWindow !== undefined ? { contextWindow: nextContextWindow } : {})
   }
 }
 
@@ -986,6 +996,41 @@ function toSuggestedOptions(decision: LeadDecision): NonNullable<TriadBlockerEsc
 }
 
 export type ReuseDecision = 'reuse' | 'clear' | 'new_thread'
+
+export const DEFAULT_CROSS_STEP_REUSE_MAX_TOKENS = 140_000
+
+export function resolveRoleThreadKey(
+  step: Pick<TeamPlanStep, 'roleKey' | 'teamSlot' | 'owner'>
+): string {
+  if (step.owner === 'lead' || step.teamSlot === 'coordinator') return 'lead'
+  const rk = step.roleKey?.trim().toLowerCase()
+  return rk || step.teamSlot
+}
+
+/**
+ * Role-session handoff policy: reuse a role's primary thread across serial steps when idle
+ * and within context budget, or clear it in-place when stale/heavy; create an overflow thread
+ * only when the primary thread is busy (concurrent parallel steps) or uses a different provider.
+ */
+export function decideRoleThreadHandoff(args: {
+  threadId: string | null
+  isBusy: boolean
+  sameProvider: boolean
+  lastAssistantTurn: Pick<TurnRecord, 'usage' | 'createdAt' | 'completedAt'> | null
+  maxContextTokens?: number
+  cacheIdleTtlSec?: number
+  now: number
+}): ReuseDecision {
+  if (!args.threadId || args.isBusy || !args.sameProvider) return 'new_thread'
+  const last = args.lastAssistantTurn
+  if (!last) return 'reuse'
+  const idleMs = args.now - (last.completedAt ?? last.createdAt)
+  const ttlSec = args.cacheIdleTtlSec ?? DEFAULT_TRIAD_CONTEXT_REUSE.cacheIdleTtlSec
+  const maxTokens = args.maxContextTokens ?? DEFAULT_CROSS_STEP_REUSE_MAX_TOKENS
+  const withinTtl = idleMs <= ttlSec * 1000
+  const withinSize = estimateContextTokens(last.usage) <= maxTokens
+  return withinTtl && withinSize ? 'reuse' : 'clear'
+}
 
 export function estimateContextTokens(usage: TurnUsage | null | undefined): number {
   if (!usage) return 0
@@ -2467,6 +2512,8 @@ export class TeamOrchestratorService {
       projectId: project.id,
       sourceThreadId: input.sourceThreadId ?? null,
       coordinatorThreadId: coordThread.id,
+      roleThreads: { lead: coordThread.id },
+      roleThreadHistory: { lead: [coordThread.id] },
       coordinatorProvider,
       coordinatorModelId,
       coordinatorEffort,
@@ -2694,6 +2741,8 @@ export class TeamOrchestratorService {
       projectId: project.id,
       sourceThreadId: null,
       coordinatorThreadId: coordThread.id,
+      roleThreads: { lead: coordThread.id },
+      roleThreadHistory: { lead: [coordThread.id] },
       coordinatorProvider: coordinator.provider,
       coordinatorModelId: coordinator.modelId,
       coordinatorEffort: coordinator.effort,
@@ -4508,7 +4557,7 @@ export class TeamOrchestratorService {
         : []
 
     const updated = this.store.saveRun({
-      ...run,
+      ...this.withThreadContextStat(run, run.coordinatorThreadId, usage),
       title: parsed.title,
       summary: parsed.summary,
       kind: parsed.kind,
@@ -4752,15 +4801,24 @@ export class TeamOrchestratorService {
     const step = run.steps.find((s) => s.id === stepId)
     if (!project || !step) return
 
-    // D5/D6: decide whether this follow-up round may reuse the step's conversation
-    const round0 = await this.prepareStepThreadForRound(run, step, launchOptions.preserveContext)
+    const isSameStepFollowUp = Boolean(step.threadId)
+    const round0 = isSameStepFollowUp
+      ? {
+          ...(await this.prepareStepThreadForRound(run, step, launchOptions.preserveContext)),
+          isOverflow: false
+        }
+      : await this.prepareRoleThreadForNewStep(run, step)
     const reusingThread = Boolean(round0.threadId) && !round0.cleared
     const contextCleared = round0.cleared
+    const roleKey = resolveRoleThreadKey(step)
+    const createdFreshThread = !round0.threadId
     const workerThreadId =
       round0.threadId ??
       this.engine.createThread({
         projectId: project.id,
-        title: `Team · ${this.formatStepActor(step)} · ${step.title}`,
+        title: round0.isOverflow
+          ? `Team · ${this.formatStepActor(step)} · ${step.title}`
+          : `Team · ${step.roleName || this.formatStepActor(step)} · ${run.title}`,
         provider: step.provider,
         modelId: step.modelId,
         effort: step.effort,
@@ -4783,7 +4841,10 @@ export class TeamOrchestratorService {
         )
       }
     }
-    const latestBeforeLaunch = this.store.getRun(runId) ?? run
+    const baseBeforeLaunch = this.store.getRun(runId) ?? run
+    const latestBeforeLaunch = createdFreshThread
+      ? this.appendRoleThread(baseBeforeLaunch, roleKey, workerThreadId, round0.isOverflow)
+      : baseBeforeLaunch
     const updatedRun = this.store.saveRun({
       ...latestBeforeLaunch,
       status: latestBeforeLaunch.pendingApproval ? 'awaiting_approval' : 'running',
@@ -4800,19 +4861,20 @@ export class TeamOrchestratorService {
           : s
       ),
       boardMessages: customFollowUpPrompt
-        ? run.boardMessages
+        ? latestBeforeLaunch.boardMessages
         : [
-            ...run.boardMessages,
-            this.makeBoardMessage(run, {
+            ...latestBeforeLaunch.boardMessages,
+            this.makeBoardMessage(latestBeforeLaunch, {
               stepId: step.id,
               fromRole: '协同编排器',
               toRole: actorLabel,
               provider: step.provider,
               modelId: step.modelId,
               kind: 'brief',
-              content: reusingThread
-                ? `唤醒 ${actorLabel}（第 ${round} 轮复核/续跑）执行步骤 #${step.order}「${step.title}」（${step.provider}${step.modelId ? ` / ${step.modelId}` : ''}）`
-                : `派发步骤 #${step.order}「${step.title}」给 ${actorLabel}（${step.provider}${step.modelId ? ` / ${step.modelId}` : ''}）`,
+              content:
+                isSameStepFollowUp && reusingThread
+                  ? `唤醒 ${actorLabel}（第 ${round} 轮复核/续跑）执行步骤 #${step.order}「${step.title}」（${step.provider}${step.modelId ? ` / ${step.modelId}` : ''}）`
+                  : `派发步骤 #${step.order}「${step.title}」给 ${actorLabel}（${step.provider}${step.modelId ? ` / ${step.modelId}` : ''}）`,
               artifactFiles: step.targetFiles
             })
           ]
@@ -4824,28 +4886,31 @@ export class TeamOrchestratorService {
     const updatedStep = updatedRun.steps.find((s) => s.id === step.id) ?? step
     const slicedAgentsGuide = sliceAgentsGuideForStep(agentsGuide, updatedStep)
     const verifierRunsCommands = this.verifierRunsCommands(updatedRun, updatedStep)
-    const briefPrompt = contextCleared
-      ? [
-          this.buildWorkerStepPrompt(updatedRun, updatedStep, project.name, slicedAgentsGuide),
-          `[本轮追加 · 第 ${round} 轮]`,
-          customFollowUpPrompt ??
-            (updatedStep.teamSlot === 'reviewer' || updatedStep.teamSlot === 'tester'
-              ? '这是复验轮次：上一轮打回的问题已由实施端修复，请完整核验并按协议输出结论。'
-              : '主控已处理上一轮的阻断或计划已更新，请按最新三件套完成本步骤。'),
-          await this.buildReworkDiffSection(updatedRun, updatedStep, project.rootPath)
-        ]
-          .filter(Boolean)
-          .join('\n\n')
-      : customFollowUpPrompt ??
-      (reusingThread && (updatedStep.teamSlot === 'reviewer' || updatedStep.teamSlot === 'tester')
+    const briefPrompt =
+      isSameStepFollowUp && contextCleared
         ? [
-            `[复核唤醒 · 第 ${round} 轮] 你（${actorLabel}）此前打回的问题已由上游修复完成。`,
-            this.buildBoardDigestSection(updatedRun, updatedStep),
-            verifierRunsCommands
-              ? `请按 accept 中失败或受限的用例重新执行并追加本轮记录（只允许写 ${updatedStep.targetFiles.join(', ')}）：若仍有缺陷，请输出 \`@<handle> [reject] <问题细节>\`；若验证全部通过，请输出 \`[done] <验证通过摘要>\`。`
-              : `请仅复查最新改动与门禁结果（避免重读无关文件）：若仍有缺陷，请输出 \`@<handle> [reject] <问题细节>\`；若验证全部通过，请输出 \`[done] <验证通过摘要>\`。`
-          ].join('\n\n')
-        : this.buildWorkerStepPrompt(updatedRun, updatedStep, project.name, slicedAgentsGuide))
+            this.buildWorkerStepPrompt(updatedRun, updatedStep, project.name, slicedAgentsGuide),
+            `[本轮追加 · 第 ${round} 轮]`,
+            customFollowUpPrompt ??
+              (updatedStep.teamSlot === 'reviewer' || updatedStep.teamSlot === 'tester'
+                ? '这是复验轮次：上一轮打回的问题已由实施端修复，请完整核验并按协议输出结论。'
+                : '主控已处理上一轮的阻断或计划已更新，请按最新三件套完成本步骤。'),
+            await this.buildReworkDiffSection(updatedRun, updatedStep, project.rootPath)
+          ]
+            .filter(Boolean)
+            .join('\n\n')
+        : customFollowUpPrompt ??
+          (isSameStepFollowUp &&
+          reusingThread &&
+          (updatedStep.teamSlot === 'reviewer' || updatedStep.teamSlot === 'tester')
+            ? [
+                `[复核唤醒 · 第 ${round} 轮] 你（${actorLabel}）此前打回的问题已由上游修复完成。`,
+                this.buildBoardDigestSection(updatedRun, updatedStep),
+                verifierRunsCommands
+                  ? `请按 accept 中失败或受限的用例重新执行并追加本轮记录（只允许写 ${updatedStep.targetFiles.join(', ')}）：若仍有缺陷，请输出 \`@<handle> [reject] <问题细节>\`；若验证全部通过，请输出 \`[done] <验证通过摘要>\`。`
+                  : `请仅复查最新改动与门禁结果（避免重读无关文件）：若仍有缺陷，请输出 \`@<handle> [reject] <问题细节>\`；若验证全部通过，请输出 \`[done] <验证通过摘要>\`。`
+              ].join('\n\n')
+            : this.buildWorkerStepPrompt(updatedRun, updatedStep, project.name, slicedAgentsGuide))
 
     this.activeThreads.set(workerThreadId, {
       runId,
@@ -5011,7 +5076,7 @@ export class TeamOrchestratorService {
     })
 
     const nextRun = this.store.saveRun({
-      ...run,
+      ...this.withThreadContextStat(run, responder.threadId, usage),
       steps: updatedStepsWithUsage,
       totalUsage,
       boardMessages: [...run.boardMessages, replyMsg]
@@ -5049,8 +5114,9 @@ export class TeamOrchestratorService {
       baseRun.coordinatorUsage,
       ...stepsWithUsage.map((s) => s.usage)
     ])
+    const runWithContext = this.withThreadContextStat(baseRun, baseStep.threadId, usage)
     const run: TeamRunRecord = {
-      ...baseRun,
+      ...runWithContext,
       steps: stepsWithUsage,
       totalUsage
     }
@@ -5731,6 +5797,194 @@ export class TeamOrchestratorService {
     return violations
   }
 
+  private appendRoleThread(
+    run: TeamRunRecord,
+    roleKey: string,
+    threadId: string,
+    isOverflow = false
+  ): TeamRunRecord {
+    const nextRoleThreads = { ...run.roleThreads }
+    if (!nextRoleThreads[roleKey] || !isOverflow) {
+      nextRoleThreads[roleKey] = threadId
+    }
+    const prevHistory = run.roleThreadHistory?.[roleKey] ?? []
+    const nextHistory = prevHistory.includes(threadId) ? prevHistory : [...prevHistory, threadId]
+    return {
+      ...run,
+      roleThreads: nextRoleThreads,
+      roleThreadHistory: {
+        ...run.roleThreadHistory,
+        [roleKey]: nextHistory
+      }
+    }
+  }
+
+  private withThreadContextStat(
+    run: TeamRunRecord,
+    threadId: string | null | undefined,
+    usage: TurnUsage | null | undefined
+  ): TeamRunRecord {
+    if (!threadId || !usage) return run
+    const ctx =
+      usage.contextTokens != null
+        ? Math.max(0, Math.round(usage.contextTokens))
+        : estimateContextTokens(usage)
+    if (ctx <= 0 && usage.contextTokens == null) return run
+    const prev = run.threadContextStats?.[threadId]
+    const nextStat: TeamThreadContextStat = {
+      contextTokens: ctx,
+      contextWindow: usage.contextWindow !== undefined ? usage.contextWindow : (prev?.contextWindow ?? null),
+      updatedAt: this.now()
+    }
+    return {
+      ...run,
+      threadContextStats: {
+        ...run.threadContextStats,
+        [threadId]: nextStat
+      }
+    }
+  }
+
+  private withClearedThreadContextStat(
+    run: TeamRunRecord,
+    threadId: string | null | undefined
+  ): TeamRunRecord {
+    if (!threadId) return run
+    const prev = run.threadContextStats?.[threadId]
+    return {
+      ...run,
+      threadContextStats: {
+        ...run.threadContextStats,
+        [threadId]: {
+          contextTokens: 0,
+          contextWindow: prev?.contextWindow ?? null,
+          updatedAt: this.now()
+        }
+      }
+    }
+  }
+
+  private async prepareRoleThreadForNewStep(
+    run: TeamRunRecord,
+    step: TeamPlanStep
+  ): Promise<{ threadId: string | null; cleared: boolean; isOverflow: boolean }> {
+    const roleKey = resolveRoleThreadKey(step)
+    const candidateThreadId = run.roleThreads?.[roleKey] ?? null
+    if (!candidateThreadId) {
+      return { threadId: null, cleared: false, isOverflow: false }
+    }
+    const isBusy = this.activeThreads.has(candidateThreadId)
+    const existingThread = this.engine.getThread(candidateThreadId)
+    const priorStep = run.steps.find((s) => s.threadId === candidateThreadId)
+    const candidateProvider =
+      existingThread?.provider ??
+      priorStep?.provider ??
+      (roleKey === 'lead' ? run.coordinatorProvider : step.provider)
+    const sameProvider = candidateProvider === step.provider
+
+    const policy = normalizeTriadAutopilotPolicy(run.autopilotPolicy)
+    const maxContextTokens = Math.max(
+      DEFAULT_CROSS_STEP_REUSE_MAX_TOKENS,
+      policy.contextReuse.maxReuseContextTokens
+    )
+    const transcriptLast = this.getLastAssistantTurnSinceClear(candidateThreadId)
+    const trackedStat = run.threadContextStats?.[candidateThreadId]
+    const last =
+      transcriptLast?.usage != null
+        ? transcriptLast
+        : trackedStat && trackedStat.contextTokens > 0
+          ? {
+              createdAt: trackedStat.updatedAt,
+              completedAt: trackedStat.updatedAt,
+              usage: {
+                contextTokens: trackedStat.contextTokens,
+                ...(trackedStat.contextWindow != null
+                  ? { contextWindow: trackedStat.contextWindow }
+                  : {})
+              }
+            }
+          : transcriptLast
+    const decision = decideRoleThreadHandoff({
+      threadId: candidateThreadId,
+      isBusy,
+      sameProvider,
+      lastAssistantTurn: last,
+      maxContextTokens,
+      cacheIdleTtlSec: policy.contextReuse.cacheIdleTtlSec,
+      now: this.now()
+    })
+
+    if (decision === 'new_thread') {
+      return { threadId: null, cleared: false, isOverflow: isBusy }
+    }
+
+    const logRoleDecision = (content: string, clearedStat: boolean): void => {
+      const base = this.store.getRun(run.id) ?? run
+      const withStat = clearedStat ? this.withClearedThreadContextStat(base, candidateThreadId) : base
+      const saved = this.store.saveRun({
+        ...withStat,
+        boardMessages: [
+          ...withStat.boardMessages,
+          this.makeBoardMessage(withStat, {
+            stepId: step.id,
+            fromRole: '协同编排器',
+            toRole: this.formatStepActor(step),
+            kind: 'gate',
+            content
+          })
+        ]
+      })
+      this.emitRun(saved)
+    }
+
+    const syncModelIfNeeded = async (): Promise<void> => {
+      if (
+        typeof this.engine.updateThreadSelection === 'function' &&
+        existingThread &&
+        (existingThread.modelId !== step.modelId || existingThread.effort !== step.effort)
+      ) {
+        try {
+          await this.engine.updateThreadSelection(candidateThreadId, {
+            provider: step.provider,
+            modelId: step.modelId,
+            effort: step.effort
+          })
+        } catch {
+          // Ignore thread selection sync errors
+        }
+      }
+    }
+
+    if (decision === 'reuse') {
+      await syncModelIfNeeded()
+      logRoleDecision(
+        `角色会话（${roleKey}）：复用原对话承接下一步（${this.describeReuse('reuse', last)}）`,
+        false
+      )
+      return { threadId: candidateThreadId, cleared: false, isOverflow: false }
+    }
+
+    if (!this.engine.clearThreadContext) {
+      await syncModelIfNeeded()
+      return { threadId: candidateThreadId, cleared: false, isOverflow: false }
+    }
+    let result = await this.engine.clearThreadContext(candidateThreadId).catch(() => null)
+    if (result && !result.cleared && result.reason === 'running') {
+      await this.engine.stopTurn(candidateThreadId).catch(() => {})
+      result = await this.engine.clearThreadContext(candidateThreadId).catch(() => null)
+    }
+    if (result?.cleared || result?.reason === 'empty') {
+      await syncModelIfNeeded()
+      logRoleDecision(
+        `角色会话（${roleKey}）：同对话已清空上下文后承接下一步（${this.describeReuse('clear', last)}）`,
+        true
+      )
+      return { threadId: candidateThreadId, cleared: true, isOverflow: false }
+    }
+    logRoleDecision(`角色会话（${roleKey}）：原会话无法清空，改用新会话`, false)
+    return { threadId: null, cleared: false, isOverflow: isBusy }
+  }
+
   /**
    * D5/D6/T5.4: for follow-up rounds on an existing step thread, reuse or clear the context.
    * Returns the thread to use (null → create a new one) and whether the context was cleared.
@@ -5782,6 +6036,9 @@ export class TeamOrchestratorService {
       result = await this.engine.clearThreadContext(step.threadId).catch(() => null)
     }
     if (result?.cleared || result?.reason === 'empty') {
+      const latest = this.store.getRun(run.id) ?? run
+      const clearedRun = this.withClearedThreadContextStat(latest, step.threadId)
+      this.store.saveRun(clearedRun)
       logDecision(`上下文：${this.describeReuse('clear', last)}`)
       return { threadId: step.threadId, cleared: true }
     }
@@ -5835,7 +6092,10 @@ export class TeamOrchestratorService {
     return last
   }
 
-  private describeReuse(decision: ReuseDecision, last: TurnRecord | null): string {
+  private describeReuse(
+    decision: ReuseDecision,
+    last: Pick<TurnRecord, 'usage' | 'createdAt' | 'completedAt'> | null
+  ): string {
     if (!last) return decision === 'new_thread' ? '新会话' : '复用（无历史）'
     const idleSec = Math.max(0, Math.round((this.now() - (last.completedAt ?? last.createdAt)) / 1000))
     const ctx = estimateContextTokens(last.usage)
@@ -5870,6 +6130,7 @@ export class TeamOrchestratorService {
     let threadId: string | null = unitKey ? (byUnit[unitKey] ?? null) : null
     let note: string | null = null
 
+    let clearedLeadStat = false
     if (threadId && unitKey) {
       const last = this.getLastAssistantTurnSinceClear(threadId)
       const decision = decideContextReuse({
@@ -5887,6 +6148,8 @@ export class TeamOrchestratorService {
         if (!result || (!result.cleared && result.reason === 'running')) {
           threadId = null
           note = '主控上下文：原会话仍在运行，改用新会话'
+        } else if (result.cleared || result.reason === 'empty') {
+          clearedLeadStat = true
         }
       }
     } else if (!threadId) {
@@ -5904,7 +6167,11 @@ export class TeamOrchestratorService {
     }
     if (unitKey) byUnit[unitKey] = threadId
 
-    const latest = this.store.getRun(run.id) ?? run
+    const latestBase = this.store.getRun(run.id) ?? run
+    const latestWithHistory = this.appendRoleThread(latestBase, 'lead', threadId, true)
+    const latest = clearedLeadStat
+      ? this.withClearedThreadContextStat(latestWithHistory, threadId)
+      : latestWithHistory
     const saved = this.store.saveRun({
       ...latest,
       coordinatorThreadId: threadId,
@@ -6321,7 +6588,7 @@ export class TeamOrchestratorService {
         ? `主控出方案失败（${failedMessage}），请直接根据阻断详情拍板。`
         : `主控未给出可解析的 lead-decision 方案，已保留实施端摘要，请直接拍板。`
     const saved = this.store.saveRun({
-      ...run,
+      ...this.withThreadContextStat(run, run.coordinatorThreadId, usage),
       coordinatorUsage: nextCoordUsage,
       totalUsage,
       activeBlocker: nextBlocker,
@@ -6398,7 +6665,7 @@ export class TeamOrchestratorService {
     })
 
     const saved = this.store.saveRun({
-      ...run,
+      ...this.withThreadContextStat(run, run.coordinatorThreadId, usage),
       coordinatorUsage: nextCoordUsage,
       totalUsage,
       activeBlocker: run.activeBlocker?.stepId === stepId ? null : run.activeBlocker,
@@ -6508,7 +6775,7 @@ export class TeamOrchestratorService {
     )
     const queuedRun = this.setOrQueueApproval({ ...run, steps: nextSteps }, pendingApproval)
     const saved = this.store.saveRun({
-      ...queuedRun,
+      ...this.withThreadContextStat(queuedRun, queuedRun.coordinatorThreadId, usage),
       coordinatorUsage: nextCoordUsage,
       totalUsage,
       activeBlocker: escalation,
@@ -6571,7 +6838,7 @@ export class TeamOrchestratorService {
     })
 
     const saved = this.store.saveRun({
-      ...run,
+      ...this.withThreadContextStat(run, run.coordinatorThreadId, usage),
       coordinatorUsage: nextCoordUsage,
       totalUsage,
       status: computeRunStatusFromSteps(nextSteps, run.pendingApproval),
@@ -7034,8 +7301,8 @@ export class TeamOrchestratorService {
     const focusHandle = (focusStep?.workerHandle ?? focusStep?.roleKey ?? '').toLowerCase()
     const filtered = run.boardMessages.filter((m) => {
       if (m.seq <= 1) return false
-      // Orchestrator bookkeeping (context reuse decisions) is noise for workers
-      if (m.kind === 'gate' && /^(?:主控)?上下文：/.test(m.content)) return false
+      // Orchestrator bookkeeping (context reuse / role-thread decisions) is noise for workers
+      if (m.kind === 'gate' && /^(?:(?:主控)?上下文：|角色会话（)/.test(m.content)) return false
       if (!focusStep) return true
       if (m.stepId && (focusDeps.has(m.stepId) || m.stepId === focusStep.id)) return true
       if (focusHandle && m.toRole.toLowerCase().includes(focusHandle)) return true

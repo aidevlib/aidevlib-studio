@@ -100,7 +100,7 @@ describe('Triad gate & lead post-edit instruction (AC-24, AC-25)', () => {
 
     // Lead static task carries it
     const t0 = fx.service.getTeamRun(run.id)!.steps.find((s) => s.id === 'step-t0')!
-    expect(harness.sentTurns.find((t) => t.threadId === t0.threadId)!.text).toContain(expected)
+    expect(harness.sentTurns.filter((t) => t.threadId === t0.threadId).at(-1)!.text).toContain(expected)
     await replyOnThread(harness, t0.threadId!, '[done] 共享层完成')
 
     const live = fx.service.getTeamRun(run.id)!

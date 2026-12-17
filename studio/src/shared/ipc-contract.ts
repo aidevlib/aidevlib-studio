@@ -557,6 +557,14 @@ export interface TeamTokenUsage {
   cachedInputTokens: number
   totalTokens: number
   turns: number
+  latestContextTokens?: number
+  contextWindow?: number | null
+}
+
+export interface TeamThreadContextStat {
+  contextTokens: number
+  contextWindow: number | null
+  updatedAt: number
 }
 
 export interface TeamGateCheckResult {
@@ -870,6 +878,12 @@ export interface TeamRunRecord {
   activeBlocker?: TriadBlockerEscalation | null
   acceptanceOutcomes?: TriadAcceptanceOutcome[]
   leadThreadByUnit?: Record<string, string>
+  /** Primary persistent threadId per roleKey (e.g. lead / implementer / tester). */
+  roleThreads?: Record<string, string>
+  /** All threads used by each roleKey (primary first, plus any concurrent overflow threads). */
+  roleThreadHistory?: Record<string, string[]>
+  /** Latest observed context occupancy per threadId for live role watermarks. */
+  threadContextStats?: Record<string, TeamThreadContextStat>
   verifyOutcome?: 'verified' | 'unverified' | 'skipped_eco' | null
   directiveMissStats?: Array<{
     provider: ProviderId
