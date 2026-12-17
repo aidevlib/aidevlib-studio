@@ -32,8 +32,7 @@ import { useKeyedEntities } from '@/store/keyed-entity-store'
 import { StreamingMarkdown } from '@/components/markdown/StreamingMarkdown'
 import {
   ApprovalInlineCard,
-  ThinkingItemView,
-  ToolClusterView
+  ProcessClusterView
 } from '@/components/chat/ActivityItems'
 import { QuestionInlineCard } from '@/components/chat/QuestionInlineCard'
 import { ModelPickerPopover } from '@/components/composer/ModelPickerPopover'
@@ -340,19 +339,17 @@ const CopilotAssistantTurnBubble = memo(function CopilotAssistantTurnBubble({
     [combinedText, patchFenceTag, parsePatch, isStreaming]
   )
 
-  const toolItems = useMemo(() => items.filter((i) => i.kind === 'tool_call'), [items])
-  const thinkingItems = useMemo(() => items.filter((i) => i.kind === 'thinking'), [items])
+  const processItems = useMemo(
+    () => items.filter((i) => i.kind === 'thinking' || i.kind === 'tool_call'),
+    [items]
+  )
   const approvalItems = useMemo(() => items.filter((i) => i.kind === 'approval'), [items])
   const questionItems = useMemo(() => items.filter((i) => i.kind === 'question'), [items])
   const errorItems = useMemo(() => items.filter((i) => i.kind === 'error'), [items])
 
   return (
     <div className="flex flex-col gap-2 text-[13px] text-[var(--text-primary)]">
-      {thinkingItems.map((item) => (
-        <ThinkingItemView key={item.id} item={item} />
-      ))}
-
-      {toolItems.length > 0 && <ToolClusterView items={toolItems} />}
+      {processItems.length > 0 && <ProcessClusterView items={processItems} />}
 
       {approvalItems.map((item) => (
         <ApprovalInlineCard
@@ -428,7 +425,7 @@ const CopilotAssistantTurnBubble = memo(function CopilotAssistantTurnBubble({
         </div>
       ))}
 
-      {isStreaming && !combinedText && thinkingItems.length === 0 && toolItems.length === 0 && (
+      {isStreaming && !combinedText && processItems.length === 0 && (
         <div className="flex items-center gap-1.5 py-1 text-xs text-[var(--text-tertiary)]">
           <Loader2 className="size-3.5 animate-spin" />
           <span>AI 助手思考中…</span>

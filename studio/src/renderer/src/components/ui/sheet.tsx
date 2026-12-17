@@ -1,4 +1,5 @@
 import type * as React from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Dialog as BaseDialog } from '@base-ui/react/dialog'
 import { X } from 'lucide-react'
 import { cn } from '@/lib/cn'
@@ -11,6 +12,16 @@ function mergeBaseClassName<State>(
     return (state: State) => cn(base, className(state))
   }
   return cn(base, className)
+}
+
+function mergeBaseStyle<State>(
+  base: React.CSSProperties,
+  style?: React.CSSProperties | ((state: State) => React.CSSProperties | undefined)
+): React.CSSProperties | ((state: State) => React.CSSProperties | undefined) {
+  if (typeof style === 'function') {
+    return (state: State) => ({ ...base, ...style(state) })
+  }
+  return style ? { ...base, ...style } : base
 }
 
 export const Sheet = BaseDialog.Root
@@ -36,30 +47,167 @@ export type SheetSide = 'right' | 'left'
 export interface SheetPopupProps extends BaseDialog.Popup.Props {
   /** Edge the drawer slides in from. Defaults to `'right'`. */
   side?: SheetSide
+  /** Enable drag-to-resize on the inner edge of the drawer. */
+  resizable?: boolean
+  /** Default drawer width in px when `resizable` is enabled. */
+  defaultWidth?: number
+  /** Minimum drawer width in px when `resizable` is enabled. */
+  minWidth?: number
+  /** Maximum drawer width in px when `resizable` is enabled. */
+  maxWidth?: number
+  /** Optional `localStorage` key used to persist user-resized width. */
+  storageKey?: string
+}
+
+function clampSheetWidth(
+  desired: number,
+  viewportWidth: number,
+  minWidth: number,
+  maxWidth: number
+): number {
+  const viewportCap = Math.max(320, viewportWidth - 16)
+  return Math.min(viewportCap, Math.min(maxWidth, Math.max(minWidth, Math.round(desired))))
+}
+
+function readStoredSheetWidth(storageKey: string | undefined, fallback: number): number {
+  if (!storageKey || typeof window === 'undefined') return fallback
+  try {
+    const raw = window.localStorage.getItem(storageKey)
+    if (!raw) return fallback
+    const parsed = Number(raw)
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
+  } catch {
+    return fallback
+  }
+}
+
+function writeStoredSheetWidth(storageKey: string | undefined, width: number): void {
+  if (!storageKey || typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(storageKey, String(Math.round(width)))
+  } catch {
+    // Ignore storage write errors
+  }
 }
 
 export function SheetPopup({
   side = 'right',
+  resizable = false,
+  defaultWidth = 760,
+  minWidth = 480,
+  maxWidth = 1280,
+  storageKey,
   className,
+  style,
+  children,
   ...props
 }: SheetPopupProps): React.JSX.Element {
+  const [width, setWidth] = useState<number>(() => readStoredSheetWidth(storageKey, defaultWidth))
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1440
+  )
+  const [dragging, setDragging] = useState(false)
+  const dragStartRef = useRef<{ x: number; w: number } | null>(null)
+  const latestWidthRef = useRef(width)
+
+  useEffect(() => {
+    if (!resizable) return
+    const onResize = (): void => setViewportWidth(window.innerWidth)
+    onResize()
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [resizable])
+
+  const effectiveWidth = resizable
+    ? clampSheetWidth(width, viewportWidth, minWidth, maxWidth)
+    : width
+
+  useEffect(() => {
+    latestWidthRef.current = effectiveWidth
+  }, [effectiveWidth])
+
+  useEffect(() => {
+    if (!resizable || !dragging) return
+    const prevCursor = document.body.style.cursor
+    const prevUserSelect = document.body.style.userSelect
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+
+    const onMove = (e: MouseEvent): void => {
+      const start = dragStartRef.current
+      if (!start) return
+      const delta = side === 'right' ? start.x - e.clientX : e.clientX - start.x
+      const next = clampSheetWidth(start.w + delta, window.innerWidth, minWidth, maxWidth)
+      latestWidthRef.current = next
+      setWidth(next)
+    }
+
+    const onUp = (): void => {
+      setDragging(false)
+      dragStartRef.current = null
+      writeStoredSheetWidth(storageKey, latestWidthRef.current)
+    }
+
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    return () => {
+      document.body.style.cursor = prevCursor
+      document.body.style.userSelect = prevUserSelect
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+  }, [dragging, maxWidth, minWidth, resizable, side, storageKey])
+
   const edgeClass =
     side === 'right'
-      ? 'right-0 border-l pt-[var(--wb-titlebar-overlay-height,0px)] data-[starting-style]:translate-x-full data-[ending-style]:translate-x-full'
-      : 'left-0 border-r data-[starting-style]:-translate-x-full data-[ending-style]:-translate-x-full'
+      ? 'right-2 data-[starting-style]:translate-x-[calc(100%+16px)] data-[ending-style]:translate-x-[calc(100%+16px)]'
+      : 'left-2 data-[starting-style]:-translate-x-[calc(100%+16px)] data-[ending-style]:-translate-x-[calc(100%+16px)]'
 
   return (
     <BaseDialog.Popup
       className={mergeBaseClassName(
         cn(
-          'app-no-drag fixed inset-y-0 z-50 flex h-dvh w-[min(560px,92vw)] flex-col overflow-hidden border-[var(--border-subtle)] bg-[var(--surface-main,var(--surface-canvas))] text-[var(--text-primary)] shadow-[var(--shadow-popover)] outline-none',
+          'app-no-drag fixed top-[calc(var(--wb-titlebar-overlay-height,0px)+8px)] bottom-2 z-50 flex w-[min(560px,92vw)] max-w-[calc(100vw-16px)] flex-col overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-main,var(--surface-canvas))] text-[var(--text-primary)] shadow-[var(--shadow-dialog)] outline-none',
           'transition-[transform,opacity] duration-220 ease-[var(--motion-ease)] motion-reduce:transition-none data-[starting-style]:opacity-0 data-[ending-style]:opacity-0',
           edgeClass
         ),
         className
       )}
+      style={resizable ? mergeBaseStyle({ width: `${effectiveWidth}px` }, style) : style}
       {...props}
-    />
+    >
+      {resizable && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖拽调整抽屉宽度"
+          title="拖拽调整宽度，双击恢复默认"
+          onMouseDown={(e) => {
+            e.preventDefault()
+            dragStartRef.current = { x: e.clientX, w: effectiveWidth }
+            setDragging(true)
+          }}
+          onDoubleClick={() => {
+            setWidth(defaultWidth)
+            writeStoredSheetWidth(storageKey, defaultWidth)
+          }}
+          className={cn(
+            'group/sheet-resize absolute inset-y-0 z-30 flex w-2.5 cursor-col-resize items-center',
+            side === 'right' ? 'left-0 justify-start pl-[2px]' : 'right-0 justify-end pr-[2px]'
+          )}
+        >
+          <span
+            className={cn(
+              'w-[3px] rounded-full transition-all duration-150',
+              dragging
+                ? 'h-20 bg-[var(--text-tertiary)]/75'
+                : 'h-12 bg-transparent group-hover/sheet-resize:bg-[var(--border-subtle)]'
+            )}
+          />
+        </div>
+      )}
+      {children}
+    </BaseDialog.Popup>
   )
 }
 
@@ -78,7 +226,7 @@ export function SheetHeader({
     return (
       <div
         className={cn(
-          'flex min-h-12 shrink-0 items-start justify-between gap-3 border-b border-[var(--border-whisper)] px-4 py-3',
+          'flex min-h-12 shrink-0 items-start justify-between gap-3 border-b border-[var(--border-whisper)] px-4 pt-4 pb-3.5',
           className
         )}
         {...props}
@@ -92,7 +240,7 @@ export function SheetHeader({
   return (
     <div
       className={cn(
-        'flex min-h-12 shrink-0 flex-col justify-center gap-0.5 border-b border-[var(--border-whisper)] px-4 py-3',
+        'flex min-h-12 shrink-0 flex-col justify-center gap-0.5 border-b border-[var(--border-whisper)] px-4 pt-4 pb-3.5',
         className
       )}
       {...props}

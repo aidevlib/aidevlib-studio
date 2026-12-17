@@ -1415,131 +1415,129 @@ export function FloatingPillComposer({
     >
       {/* Fixed-height @ file mention popup */}
       {mentionQuery !== null && mentionResults.length > 0 && (
-        <div
-          ref={mentionListRef}
-          className="thin-scroll absolute right-4 bottom-full left-4 z-40 mb-2 h-[240px] overflow-y-auto rounded-2xl bg-[var(--surface-elevated)] p-1.5 shadow-[var(--shadow-popover)] backdrop-blur-xl"
-        >
-          <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--text-tertiary)]">
+        <div className="absolute right-4 bottom-full left-4 z-40 mb-2 flex h-[240px] flex-col overflow-hidden rounded-2xl bg-[var(--surface-elevated)] shadow-[var(--shadow-popover)] backdrop-blur-xl">
+          <div className="shrink-0 border-b border-[var(--border-whisper)] px-4 py-2 text-[11px] font-medium text-[var(--text-tertiary)]">
             引用当前工程文件
           </div>
-          {mentionResults.map((entry, idx) => {
-            const active = idx === mentionIndex
-            return (
-              <button
-                key={entry.relativePath}
-                type="button"
-                data-active={active ? 'true' : undefined}
-                onMouseDown={(e) => {
-                  e.preventDefault()
-                  insertMentionFile(entry)
-                }}
-                className={cn(
-                  'flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-left text-xs transition-[background-color] duration-100',
-                  active
-                    ? 'bg-[var(--surface-active)] text-[var(--text-primary)]'
-                    : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
-                )}
-              >
-                <FileTypeIcon name={entry.name} className="size-3.5 shrink-0" />
-                <span className="font-medium">{entry.name}</span>
-                {entry.directory && (
-                  <span className="truncate text-[var(--text-tertiary)]">{entry.directory}</span>
-                )}
-              </button>
-            )
-          })}
+          <div ref={mentionListRef} className="thin-scroll min-h-0 flex-1 overflow-y-auto p-1.5">
+            {mentionResults.map((entry, idx) => {
+              const active = idx === mentionIndex
+              return (
+                <button
+                  key={entry.relativePath}
+                  type="button"
+                  data-active={active ? 'true' : undefined}
+                  onMouseDown={(e) => {
+                    e.preventDefault()
+                    insertMentionFile(entry)
+                  }}
+                  className={cn(
+                    'flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 text-left text-xs transition-[background-color] duration-100',
+                    active
+                      ? 'bg-[var(--surface-active)] text-[var(--text-primary)]'
+                      : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                  )}
+                >
+                  <FileTypeIcon name={entry.name} className="size-3.5 shrink-0" />
+                  <span className="font-medium">{entry.name}</span>
+                  {entry.directory && (
+                    <span className="truncate text-[var(--text-tertiary)]">{entry.directory}</span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
         </div>
       )}
 
       {/* Fixed-height / Slash Commands & Skills popup (CLI commands + Local/Project Skills + Workbench) */}
       {slashQuery !== null && (
-        <div
-          ref={slashListRef}
-          className="thin-scroll absolute right-4 bottom-full left-4 z-40 mb-2 h-[312px] overflow-y-auto rounded-2xl bg-[var(--surface-elevated)] p-1.5 shadow-[var(--shadow-popover)] backdrop-blur-xl"
-        >
-          <div className="flex items-center justify-between px-2.5 py-1 text-[11px] text-[var(--text-tertiary)]">
+        <div className="absolute right-4 bottom-full left-4 z-40 mb-2 flex h-[312px] flex-col overflow-hidden rounded-2xl bg-[var(--surface-elevated)] shadow-[var(--shadow-popover)] backdrop-blur-xl">
+          <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-whisper)] px-4 py-2 text-[11px] text-[var(--text-tertiary)]">
             <span className="font-medium">
               {PROVIDER_DISPLAY_NAMES[provider]} 指令与技能（{filteredSlash.length}）
             </span>
             <span>↑↓ 选择 · Enter 插入</span>
           </div>
 
-          {filteredSlash.length === 0 ? (
-            <div className="flex h-[240px] items-center justify-center text-xs text-[var(--text-tertiary)]">
-              未找到匹配的技能或指令
-            </div>
-          ) : (
-            <div className="flex flex-col gap-0.5">
-              {filteredSlash.map((item, idx) => {
-                const active = idx === slashIndex
-                const sourceTag = SOURCE_LABELS[item.source]
-                return (
-                  <button
-                    key={`${item.category}:${item.name}`}
-                    type="button"
-                    data-active={active ? 'true' : undefined}
-                    onMouseDown={(e) => {
-                      e.preventDefault()
-                      selectSlashCommand(item)
-                    }}
-                    onMouseEnter={() => setSlashIndex(idx)}
-                    className={cn(
-                      'flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-[background-color] duration-100',
-                      active
-                        ? 'bg-[var(--surface-active)] text-[var(--text-primary)]'
-                        : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
-                    )}
-                  >
-                    {item.name === 'do' ? (
-                      <Zap className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                    ) : item.name === 'fix' ? (
-                      <Wrench className="size-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
-                    ) : item.name === 'team' ? (
-                      <Users className="size-3.5 shrink-0 text-violet-600 dark:text-violet-400" />
-                    ) : item.name === 'spec' ? (
-                      <Layers className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-                    ) : item.name === 'log' ? (
-                      <ClipboardCheck className="size-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
-                    ) : item.name === 'clear' ? (
-                      <Eraser className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
-                    ) : item.name === 'proto' ? (
-                      <Palette className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
-                    ) : item.category === 'skill' ? (
-                      <Sparkles className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
-                    ) : item.category === 'agent' ? (
-                      <Terminal className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
-                    ) : (
-                      <Command className="size-3.5 shrink-0 text-[var(--text-tertiary)]" />
-                    )}
+          <div ref={slashListRef} className="thin-scroll min-h-0 flex-1 overflow-y-auto p-1.5">
+            {filteredSlash.length === 0 ? (
+              <div className="flex h-full items-center justify-center text-xs text-[var(--text-tertiary)]">
+                未找到匹配的技能或指令
+              </div>
+            ) : (
+              <div className="flex flex-col gap-0.5">
+                {filteredSlash.map((item, idx) => {
+                  const active = idx === slashIndex
+                  const sourceTag = SOURCE_LABELS[item.source]
+                  return (
+                    <button
+                      key={`${item.category}:${item.name}`}
+                      type="button"
+                      data-active={active ? 'true' : undefined}
+                      onMouseDown={(e) => {
+                        e.preventDefault()
+                        selectSlashCommand(item)
+                      }}
+                      onMouseEnter={() => setSlashIndex(idx)}
+                      className={cn(
+                        'flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-[background-color] duration-100',
+                        active
+                          ? 'bg-[var(--surface-active)] text-[var(--text-primary)]'
+                          : 'text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                      )}
+                    >
+                      {item.name === 'do' ? (
+                        <Zap className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      ) : item.name === 'fix' ? (
+                        <Wrench className="size-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+                      ) : item.name === 'team' ? (
+                        <Users className="size-3.5 shrink-0 text-violet-600 dark:text-violet-400" />
+                      ) : item.name === 'spec' ? (
+                        <Layers className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                      ) : item.name === 'log' ? (
+                        <ClipboardCheck className="size-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
+                      ) : item.name === 'clear' ? (
+                        <Eraser className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
+                      ) : item.name === 'proto' ? (
+                        <Palette className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
+                      ) : item.category === 'skill' ? (
+                        <Sparkles className="size-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                      ) : item.category === 'agent' ? (
+                        <Terminal className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
+                      ) : (
+                        <Command className="size-3.5 shrink-0 text-[var(--text-tertiary)]" />
+                      )}
 
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs font-medium text-[var(--text-primary)]">
-                          /{item.name}
-                        </span>
-                        {item.inputHint && (
-                          <span className="truncate font-mono text-[11px] text-[var(--text-tertiary)]">
-                            {item.inputHint}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-xs font-medium text-[var(--text-primary)]">
+                            /{item.name}
                           </span>
+                          {item.inputHint && (
+                            <span className="truncate font-mono text-[11px] text-[var(--text-tertiary)]">
+                              {item.inputHint}
+                            </span>
+                          )}
+                        </div>
+                        {item.description && (
+                          <div className="mt-0.5 truncate text-[11.5px] text-[var(--text-secondary)]">
+                            {item.description}
+                          </div>
                         )}
                       </div>
-                      {item.description && (
-                        <div className="mt-0.5 truncate text-[11.5px] text-[var(--text-secondary)]">
-                          {item.description}
-                        </div>
-                      )}
-                    </div>
 
-                    {sourceTag && (
-                      <span className="shrink-0 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-tertiary)]">
-                        {sourceTag}
-                      </span>
-                    )}
-                  </button>
-                )
-              })}
-            </div>
-          )}
+                      {sourceTag && (
+                        <span className="shrink-0 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-tertiary)]">
+                          {sourceTag}
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

@@ -1,4 +1,4 @@
-import '@aidevlib/prototype-agent/renderer.css'
+import './prototype-extension.css'
 import { createPrototypeAgentExtension } from '@aidevlib/prototype-agent/renderer'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'

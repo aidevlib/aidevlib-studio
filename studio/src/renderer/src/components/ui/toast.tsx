@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom'
 import { create } from 'zustand'
 import { CheckCircle2, AlertCircle, Info, X } from 'lucide-react'
 import { cn } from '@/lib/cn'
@@ -36,10 +37,10 @@ export function ToastViewport(): React.JSX.Element | null {
   const items = useToastStore((s) => s.items)
   const dismiss = useToastStore((s) => s.dismiss)
 
-  if (items.length === 0) return null
+  if (items.length === 0 || typeof document === 'undefined') return null
 
-  return (
-    <div className="pointer-events-none fixed top-[52px] left-1/2 z-50 flex -translate-x-1/2 flex-col items-center gap-2">
+  return createPortal(
+    <div className="app-no-drag pointer-events-none fixed top-[52px] left-1/2 z-[100] flex -translate-x-1/2 flex-col items-center gap-2">
       {items.map((item) => (
         <div
           key={item.id}
@@ -62,6 +63,7 @@ export function ToastViewport(): React.JSX.Element | null {
           </button>
         </div>
       ))}
-    </div>
+    </div>,
+    document.body
   )
 }

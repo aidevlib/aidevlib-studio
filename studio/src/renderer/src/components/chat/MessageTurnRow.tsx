@@ -17,7 +17,15 @@ import { turnItemStore, useWorkbenchStore, type TurnShell } from '@/store/workbe
 import { useKeyedEntities, useKeyedEntity } from '@/store/keyed-entity-store'
 import { StreamingMarkdown } from '@/components/markdown/StreamingMarkdown'
 import { FileTypeIcon } from '@/components/file-tree'
-import { ApprovalInlineCard, ThinkingItemView, ToolClusterView } from './ActivityItems'
+import {
+  ApprovalInlineCard,
+  PROCESS_TIMELINE_CLASS,
+  ProcessGroupTrigger,
+  ProcessStepContent,
+  ThinkingItemView,
+  ToolClusterView
+} from './ActivityItems'
+import { buildProcessGroupSummary } from './process-group-summary'
 import { QuestionInlineCard } from './QuestionInlineCard'
 import { SubagentRunView } from './SubagentItems'
 import { layoutTurnItems } from './subagent-view-model'
@@ -119,11 +127,53 @@ const LiveSingleActivity = memo(function LiveSingleActivity({
   return null
 })
 
-function ToolGroupSubscriber({ itemIds }: { itemIds: string[] }): React.JSX.Element | null {
+const ProcessGroupHeaderSubscriber = memo(function ProcessGroupHeaderSubscriber({
+  itemIds,
+  open,
+  onToggle
+}: {
+  itemIds: string[]
+  open: boolean
+  onToggle: () => void
+}): React.JSX.Element | null {
   const items = useKeyedEntities(turnItemStore, itemIds)
   if (items.length === 0) return null
-  return <ToolClusterView items={items} />
-}
+  const summary = buildProcessGroupSummary(items)
+  return <ProcessGroupTrigger summary={summary} open={open} onToggle={onToggle} />
+})
+
+const LiveProcessStep = memo(function LiveProcessStep({
+  itemId
+}: {
+  itemId: string
+}): React.JSX.Element | null {
+  const item = useKeyedEntity(turnItemStore, itemId)
+  if (!item) return null
+  return <ProcessStepContent item={item} />
+})
+
+const ProcessGroupSubscriber = memo(function ProcessGroupSubscriber({
+  itemIds
+}: {
+  itemIds: string[]
+}): React.JSX.Element | null {
+  const [open, setOpen] = useState(false)
+  const handleToggle = useCallback(() => setOpen((v) => !v), [])
+  if (itemIds.length === 0) return null
+
+  return (
+    <div className="my-1.5">
+      <ProcessGroupHeaderSubscriber itemIds={itemIds} open={open} onToggle={handleToggle} />
+      {open && (
+        <div className={PROCESS_TIMELINE_CLASS}>
+          {itemIds.map((id) => (
+            <LiveProcessStep key={id} itemId={id} />
+          ))}
+        </div>
+      )}
+    </div>
+  )
+})
 
 const GeneratedFilesStrip = memo(function GeneratedFilesStrip({
   itemIds
@@ -467,9 +517,12 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
         ) : (
           <div className="flex flex-col gap-1">
             {segments.map((segment) => {
-              if (segment.type === 'tool_group') {
+              if (segment.type === 'process_group') {
                 return (
-                  <ToolGroupSubscriber key={segment.ids.join(',')} itemIds={segment.ids} />
+                  <ProcessGroupSubscriber
+                    key={`process:${segment.ids[0]}`}
+                    itemIds={segment.ids}
+                  />
                 )
               }
               if (segment.type === 'subagent') {

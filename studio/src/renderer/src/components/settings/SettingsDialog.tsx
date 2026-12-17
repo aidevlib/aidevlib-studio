@@ -621,7 +621,7 @@ export function SettingsDialog(): React.JSX.Element {
                   </div>
 
                   {defaultProviderProbe && !defaultProviderProbe.installed && (
-                    <div className="flex items-center justify-between gap-2 bg-amber-500/[0.07] px-3 py-2 text-xs text-amber-800 dark:bg-amber-500/[0.12] dark:text-amber-200">
+                    <div className="flex items-center justify-between gap-2 rounded-xl bg-amber-500/[0.07] px-3 py-2 text-xs text-amber-800 dark:bg-amber-500/[0.12] dark:text-amber-200">
                       <span>
                         当前默认供应商 <strong>{defaultProviderProbe.name}</strong> 尚未在本机安装
                       </span>
@@ -1002,70 +1002,72 @@ export function SettingsDialog(): React.JSX.Element {
                   </div>
                 </div>
 
-                {/* Live update status section (aligned with content column, borderless subtle surface tint) */}
+                {/* Live update status section */}
                 {updateState.status === 'available' && updateState.latestVersion && (
-                  <div className="flex flex-col gap-2.5 bg-[var(--surface-hover)] px-4 py-3.5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
-                        <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
-                          <Sparkles className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
-                          <span>发现新版本</span>
-                        </span>
-                        <span className="rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)]">
-                          v{updateState.latestVersion}
-                        </span>
-                        {updateState.latestPublishedAt && (
-                          <span className="text-[var(--text-tertiary)] tabular-nums">
-                            · {updateState.latestPublishedAt}
+                  <div className="py-3.5">
+                    <div className="flex flex-col gap-2.5 rounded-xl border border-[var(--border-whisper)] bg-[var(--surface-hover)]/70 px-4 py-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
+                          <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                            <Sparkles className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
+                            <span>发现新版本</span>
                           </span>
-                        )}
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => openChangelog(updateState.latestVersion)}
-                        >
-                          查看完整日志
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          onClick={() => void handleDownloadOrOpenRelease()}
-                        >
-                          {updateState.canAutoInstall ? (
-                            <>
-                              <ArrowDownToLine className="size-3.5" />
-                              下载更新
-                            </>
-                          ) : (
-                            <>
-                              <ExternalLink className="size-3.5" />
-                              前往下载
-                            </>
+                          <span className="rounded-md bg-[var(--surface-active)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)]">
+                            v{updateState.latestVersion}
+                          </span>
+                          {updateState.latestPublishedAt && (
+                            <span className="text-[var(--text-tertiary)] tabular-nums">
+                              · {updateState.latestPublishedAt}
+                            </span>
                           )}
-                        </Button>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => openChangelog(updateState.latestVersion)}
+                          >
+                            查看完整日志
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            onClick={() => void handleDownloadOrOpenRelease()}
+                          >
+                            {updateState.canAutoInstall ? (
+                              <>
+                                <ArrowDownToLine className="size-3.5" />
+                                下载更新
+                              </>
+                            ) : (
+                              <>
+                                <ExternalLink className="size-3.5" />
+                                前往下载
+                              </>
+                            )}
+                          </Button>
+                        </div>
                       </div>
+                      {updateState.autoInstallHint && (
+                        <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                          {updateState.autoInstallHint}
+                        </p>
+                      )}
+                      {activeUpdateNotesMarkdown && (
+                        <div className="thin-scroll max-h-40 overflow-y-auto border-t border-[var(--border-whisper)] pt-2.5 pr-2">
+                          <StreamingMarkdown
+                            content={activeUpdateNotesMarkdown}
+                            streaming={false}
+                            className="wb-prose-compact text-[var(--text-secondary)]"
+                          />
+                        </div>
+                      )}
                     </div>
-                    {updateState.autoInstallHint && (
-                      <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
-                        {updateState.autoInstallHint}
-                      </p>
-                    )}
-                    {activeUpdateNotesMarkdown && (
-                      <div className="thin-scroll max-h-40 overflow-y-auto border-t border-[var(--border-whisper)] pt-2.5 pr-2">
-                        <StreamingMarkdown
-                          content={activeUpdateNotesMarkdown}
-                          streaming={false}
-                          className="wb-prose-compact text-[var(--text-secondary)]"
-                        />
-                      </div>
-                    )}
                   </div>
                 )}
 
                 {updateState.status === 'downloading' && updateState.progress && (
-                  <div className="flex flex-col gap-2 bg-[var(--surface-hover)] px-4 py-3">
+                  <div className="flex flex-col gap-2.5 py-3.5">
                     <div className="flex items-center justify-between text-xs text-[var(--text-primary)]">
                       <span className="font-medium">
                         正在下载新版本 v{updateState.latestVersion}…
@@ -1086,33 +1088,37 @@ export function SettingsDialog(): React.JSX.Element {
                 )}
 
                 {updateState.status === 'downloaded' && (
-                  <div className="flex items-center justify-between gap-3 bg-emerald-500/[0.07] px-4 py-3 dark:bg-emerald-500/[0.12]">
-                    <div className="flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                      <CheckCircle2 className="size-4 shrink-0" />
-                      <span>
-                        新版本 v{updateState.latestVersion} 已下载就绪，重启应用即可自动安装
-                      </span>
+                  <div className="py-3">
+                    <div className="flex items-center justify-between gap-3 rounded-xl bg-emerald-500/[0.08] px-3.5 py-3 dark:bg-emerald-500/[0.14]">
+                      <div className="flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                        <CheckCircle2 className="size-4 shrink-0" />
+                        <span>
+                          新版本 v{updateState.latestVersion} 已下载就绪，重启应用即可自动安装
+                        </span>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        onClick={() => void handleQuitAndInstall()}
+                      >
+                        <RotateCcw className="size-3.5" />
+                        立即重启并更新
+                      </Button>
                     </div>
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      onClick={() => void handleQuitAndInstall()}
-                    >
-                      <RotateCcw className="size-3.5" />
-                      立即重启并更新
-                    </Button>
                   </div>
                 )}
 
                 {updateState.status === 'error' && updateState.errorMessage && (
-                  <div className="flex items-center justify-between gap-3 bg-amber-500/[0.07] px-4 py-3 dark:bg-amber-500/[0.12]">
-                    <div className="flex min-w-0 items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
-                      <AlertCircle className="size-3.5 shrink-0" />
-                      <span className="truncate">{updateState.errorMessage}</span>
+                  <div className="py-3">
+                    <div className="flex items-center justify-between gap-3 rounded-xl bg-amber-500/[0.08] px-3.5 py-3 dark:bg-amber-500/[0.14]">
+                      <div className="flex min-w-0 items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
+                        <AlertCircle className="size-3.5 shrink-0" />
+                        <span className="truncate">{updateState.errorMessage}</span>
+                      </div>
+                      <Button size="sm" variant="ghost" onClick={() => void handleCheckUpdates()}>
+                        重试
+                      </Button>
                     </div>
-                    <Button size="sm" variant="ghost" onClick={() => void handleCheckUpdates()}>
-                      重试
-                    </Button>
                   </div>
                 )}
 

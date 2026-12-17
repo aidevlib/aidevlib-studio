@@ -2,6 +2,7 @@ import { memo, useState } from 'react'
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
   ChevronRight,
   ExternalLink,
   FileCode2,
@@ -17,6 +18,7 @@ import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
 import { openChatLink } from '@/lib/chat-link-router'
 import { cn } from '@/lib/cn'
+import { buildProcessGroupSummary, type ProcessGroupSummary } from './process-group-summary'
 
 function formatDuration(ms?: number): string {
   if (!ms || ms < 1000) return '1 秒'
@@ -217,6 +219,97 @@ export const ToolClusterView = memo(function ToolClusterView({
         <div className="mt-1 pl-3">
           {items.map((item) => (
             <ToolStepRow key={item.id} item={item} />
+          ))}
+        </div>
+      )}
+    </div>
+  )
+})
+
+export const PROCESS_TIMELINE_CLASS =
+  'thin-scroll mt-1.5 ml-1.5 flex max-h-[420px] flex-col gap-2 overflow-y-auto border-l border-[var(--border-subtle)] pl-3.5'
+
+export const ProcessGroupTrigger = memo(function ProcessGroupTrigger({
+  summary,
+  open,
+  onToggle
+}: {
+  summary: ProcessGroupSummary
+  open: boolean
+  onToggle: () => void
+}): React.JSX.Element {
+  return (
+    <button
+      type="button"
+      disabled={!summary.hasExpandableContent}
+      aria-expanded={summary.hasExpandableContent ? open : undefined}
+      onClick={() => summary.hasExpandableContent && onToggle()}
+      className={cn(
+        'group inline-flex max-w-full items-center gap-1.5 rounded-lg py-1 pr-2 text-[13px] text-[var(--text-secondary)] transition-colors duration-150',
+        summary.hasExpandableContent
+          ? 'cursor-pointer hover:text-[var(--text-primary)]'
+          : 'cursor-default'
+      )}
+    >
+      <span className={cn('min-w-0 truncate font-medium', summary.isLive && 'wb-thinking-shimmer')}>
+        {summary.label}
+      </span>
+      {summary.errorLabel && (
+        <span className="shrink-0 font-medium text-amber-600 dark:text-amber-400">
+          · {summary.errorLabel}
+        </span>
+      )}
+      {summary.hasExpandableContent && (
+        <ChevronDown
+          className={cn(
+            'size-3.5 shrink-0 text-[var(--text-tertiary)] transition-transform duration-180 ease-[var(--motion-ease)]',
+            !open && '-rotate-90'
+          )}
+        />
+      )}
+    </button>
+  )
+})
+
+export const ProcessStepContent = memo(function ProcessStepContent({
+  item
+}: {
+  item: TurnItemRecord
+}): React.JSX.Element | null {
+  if (item.kind === 'thinking') {
+    if (item.text.trim().length === 0) return null
+    return (
+      <div className="text-[13px] leading-[1.65] whitespace-pre-wrap text-[var(--text-secondary)]">
+        {item.text}
+      </div>
+    )
+  }
+  if (item.kind === 'tool_call') {
+    return <ToolStepRow item={item} />
+  }
+  return null
+})
+
+export const ProcessClusterView = memo(function ProcessClusterView({
+  items
+}: {
+  items: TurnItemRecord[]
+}): React.JSX.Element | null {
+  const [open, setOpen] = useState(false)
+  if (items.length === 0) return null
+  const summary = buildProcessGroupSummary(items)
+
+  return (
+    <div className="my-1.5">
+      <ProcessGroupTrigger
+        summary={summary}
+        open={open}
+        onToggle={() => setOpen((v) => !v)}
+      />
+      {open && summary.hasExpandableContent && (
+        <div className={PROCESS_TIMELINE_CLASS}>
+          {items.map((item) => (
+            <ProcessStepContent key={item.id} item={item} />
           ))}
         </div>
       )}

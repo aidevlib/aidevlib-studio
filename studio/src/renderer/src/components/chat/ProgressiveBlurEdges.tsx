@@ -7,50 +7,25 @@ export interface ProgressiveBlurEdgesProps {
   contentKey?: string | number
 }
 
-const TOP_LAYERS: readonly CSSProperties[] = [
-  {
-    backdropFilter: 'blur(1px)',
-    WebkitBackdropFilter: 'blur(1px)',
-    maskImage: 'linear-gradient(to bottom, #000 0%, #000 55%, transparent 100%)',
-    WebkitMaskImage: 'linear-gradient(to bottom, #000 0%, #000 55%, transparent 100%)'
-  },
-  {
-    backdropFilter: 'blur(3px)',
-    WebkitBackdropFilter: 'blur(3px)',
-    maskImage: 'linear-gradient(to bottom, #000 0%, #000 32%, transparent 72%)',
-    WebkitMaskImage: 'linear-gradient(to bottom, #000 0%, #000 32%, transparent 72%)'
-  },
-  {
-    backdropFilter: 'blur(6px)',
-    WebkitBackdropFilter: 'blur(6px)',
-    maskImage: 'linear-gradient(to bottom, #000 0%, transparent 45%)',
-    WebkitMaskImage: 'linear-gradient(to bottom, #000 0%, transparent 45%)'
+function buildEdgeFadeStyle(direction: 'to bottom' | 'to top'): CSSProperties {
+  return {
+    backgroundImage: `linear-gradient(${direction},
+      var(--surface-canvas) 0%,
+      color-mix(in srgb, var(--surface-canvas) 92%, transparent) 16%,
+      color-mix(in srgb, var(--surface-canvas) 72%, transparent) 36%,
+      color-mix(in srgb, var(--surface-canvas) 42%, transparent) 58%,
+      color-mix(in srgb, var(--surface-canvas) 16%, transparent) 78%,
+      color-mix(in srgb, var(--surface-canvas) 4%, transparent) 91%,
+      transparent 100%
+    )`
   }
-]
+}
 
-const BOTTOM_LAYERS: readonly CSSProperties[] = [
-  {
-    backdropFilter: 'blur(1px)',
-    WebkitBackdropFilter: 'blur(1px)',
-    maskImage: 'linear-gradient(to top, #000 0%, #000 55%, transparent 100%)',
-    WebkitMaskImage: 'linear-gradient(to top, #000 0%, #000 55%, transparent 100%)'
-  },
-  {
-    backdropFilter: 'blur(3px)',
-    WebkitBackdropFilter: 'blur(3px)',
-    maskImage: 'linear-gradient(to top, #000 0%, #000 32%, transparent 72%)',
-    WebkitMaskImage: 'linear-gradient(to top, #000 0%, #000 32%, transparent 72%)'
-  },
-  {
-    backdropFilter: 'blur(6px)',
-    WebkitBackdropFilter: 'blur(6px)',
-    maskImage: 'linear-gradient(to top, #000 0%, transparent 45%)',
-    WebkitMaskImage: 'linear-gradient(to top, #000 0%, transparent 45%)'
-  }
-]
+const TOP_FADE_STYLE: CSSProperties = buildEdgeFadeStyle('to bottom')
+const BOTTOM_FADE_STYLE: CSSProperties = buildEdgeFadeStyle('to top')
 
 /**
- * 3-layer progressive optical blur + linear mask feathering on top and bottom scroll edges.
+ * Smooth eased alpha-scrim feathering on top and bottom scroll edges.
  * Automatically fades in only when content overflows each respective edge.
  */
 export function ProgressiveBlurEdges({
@@ -107,30 +82,22 @@ export function ProgressiveBlurEdges({
       <div
         aria-hidden="true"
         data-progressive-edge="top"
+        style={TOP_FADE_STYLE}
         className={cn(
-          'pointer-events-none absolute inset-x-0 top-0 z-10 h-9 transition-opacity duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
+          'pointer-events-none absolute top-0 right-[6px] left-0 z-10 h-[40px] transition-opacity duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
           edges.showTop ? 'opacity-100' : 'opacity-0'
         )}
-      >
-        {TOP_LAYERS.map((style, idx) => (
-          <div key={idx} className="pointer-events-none absolute inset-0" style={style} />
-        ))}
-        <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-[var(--surface-canvas)]/70 via-[var(--surface-canvas)]/22 to-transparent" />
-      </div>
+      />
 
       <div
         aria-hidden="true"
         data-progressive-edge="bottom"
+        style={BOTTOM_FADE_STYLE}
         className={cn(
-          'pointer-events-none absolute inset-x-0 bottom-0 z-10 h-9 transition-opacity duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
+          'pointer-events-none absolute right-[6px] bottom-0 left-0 z-10 h-[48px] transition-opacity duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none',
           edges.showBottom ? 'opacity-100' : 'opacity-0'
         )}
-      >
-        {BOTTOM_LAYERS.map((style, idx) => (
-          <div key={idx} className="pointer-events-none absolute inset-0" style={style} />
-        ))}
-        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[var(--surface-canvas)]/75 via-[var(--surface-canvas)]/25 to-transparent" />
-      </div>
+      />
     </>
   )
 }

@@ -27,8 +27,16 @@ function text(id: string): TurnItemRecord {
   return { id, turnId: 'turn', seq: 0, kind: 'text', status: 'completed', text: id, meta: null, updatedAt: 0 }
 }
 
+function thinking(id: string): TurnItemRecord {
+  return { id, turnId: 'turn', seq: 0, kind: 'thinking', status: 'completed', text: id, meta: { durationMs: 1200 }, updatedAt: 0 }
+}
+
+function singleItem(id: string, kind: 'approval' | 'question' | 'error'): TurnItemRecord {
+  return { id, turnId: 'turn', seq: 0, kind, status: 'completed', text: id, meta: null, updatedAt: 0 }
+}
+
 describe('layoutTurnItems', () => {
-  it('pulls subagent calls out of the main flow and never folds a spawn into a tool group', () => {
+  it('pulls subagent calls out of the main flow and never folds a spawn into a process group', () => {
     const items = new Map<string, TurnItemRecord>([
       ['t1', text('t1')],
       ['bash', tool('bash', { toolCallId: 'b' })],
@@ -41,12 +49,64 @@ describe('layoutTurnItems', () => {
     const layout = layoutTurnItems([...items.keys()], (id) => items.get(id))
     expect(layout.segments).toEqual([
       { type: 'single', id: 't1', kind: 'text' },
-      { type: 'tool_group', ids: ['bash'] },
+      { type: 'process_group', ids: ['bash'] },
       { type: 'subagent', id: 'spawn', toolUseId: 'tu1' },
       // The hidden child does not break up the main agent's consecutive calls.
-      { type: 'tool_group', ids: ['read', 'grep'] }
+      { type: 'process_group', ids: ['read', 'grep'] }
     ])
     expect(layout.childrenByParent.get('tu1')).toEqual(['child1', 'child2'])
+  })
+
+  it('merges alternating thinking and tool_call items into one process_group in arrival order', () => {
+    const items = new Map<string, TurnItemRecord>([
+      ['th1', thinking('th1')],
+      ['bash', tool('bash', { toolCallId: 'b1' })],
+      ['th2', thinking('th2')],
+      ['read', tool('read', { toolCallId: 'r1' })],
+      ['child', tool('child', { toolCallId: 'c1', parentToolUseId: 'tu_bg' })],
+      ['th3', thinking('th3')],
+      ['answer', text('answer')]
+    ])
+    const layout = layoutTurnItems([...items.keys()], (id) => items.get(id))
+    expect(layout.segments).toEqual([
+      { type: 'process_group', ids: ['th1', 'bash', 'th2', 'read', 'th3'] },
+      { type: 'single', id: 'answer', kind: 'text' }
+    ])
+  })
+
+  it('breaks process_group on text, approval, question, error, and subagent boundaries', () => {
+    const items = new Map<string, TurnItemRecord>([
+      ['th1', thinking('th1')],
+      ['read', tool('read', { toolCallId: 'r1' })],
+      ['q1', singleItem('q1', 'question')],
+      ['th2', thinking('th2')],
+      ['ap1', singleItem('ap1', 'approval')],
+      ['edit', tool('edit', { toolCallId: 'e1' })],
+      ['err1', singleItem('err1', 'error')],
+      ['th3', thinking('th3')]
+    ])
+    const layout = layoutTurnItems([...items.keys()], (id) => items.get(id))
+    expect(layout.segments).toEqual([
+      { type: 'process_group', ids: ['th1', 'read'] },
+      { type: 'single', id: 'q1', kind: 'question' },
+      { type: 'process_group', ids: ['th2'] },
+      { type: 'single', id: 'ap1', kind: 'approval' },
+      { type: 'process_group', ids: ['edit'] },
+      { type: 'single', id: 'err1', kind: 'error' },
+      { type: 'process_group', ids: ['th3'] }
+    ])
+  })
+
+  it('folds a standalone thinking item into its own process_group', () => {
+    const items = new Map<string, TurnItemRecord>([
+      ['th1', thinking('th1')],
+      ['answer', text('answer')]
+    ])
+    const layout = layoutTurnItems([...items.keys()], (id) => items.get(id))
+    expect(layout.segments).toEqual([
+      { type: 'process_group', ids: ['th1'] },
+      { type: 'single', id: 'answer', kind: 'text' }
+    ])
   })
 
   it('nests a subagent spawned by a subagent one level deeper and survives cycles', () => {

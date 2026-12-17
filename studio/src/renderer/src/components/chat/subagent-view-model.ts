@@ -8,7 +8,7 @@ import { formatCompactTokens } from '@/components/composer/context-usage'
 
 export type TurnSegment =
   | { type: 'single'; id: string; kind: TurnItemRecord['kind'] }
-  | { type: 'tool_group'; ids: string[] }
+  | { type: 'process_group'; ids: string[] }
   | { type: 'subagent'; id: string; toolUseId: string }
 
 export interface TurnLayout {
@@ -29,8 +29,9 @@ export function subagentOf(item: TurnItemRecord | undefined): SubagentMeta | nul
 
 /**
  * Lay out a turn's items: a subagent's own calls leave the main flow (they render inside its
- * row), each spawning call becomes its own segment (never folded into a tool group), and the
- * remaining consecutive tool calls are grouped as before.
+ * row), each spawning call becomes its own segment (never folded into a process group), and
+ * consecutive thinking segments and non-subagent tool calls merge into one process group
+ * until broken by prose, approvals, questions, errors, or subagent spawns.
  */
 export function layoutTurnItems(
   itemIds: readonly string[],
@@ -38,6 +39,15 @@ export function layoutTurnItems(
 ): TurnLayout {
   const segments: TurnSegment[] = []
   const childrenByParent = new Map<string, string[]>()
+
+  const pushProcessItem = (id: string): void => {
+    const prev = segments[segments.length - 1]
+    if (prev && prev.type === 'process_group') {
+      prev.ids.push(id)
+    } else {
+      segments.push({ type: 'process_group', ids: [id] })
+    }
+  }
 
   for (const id of itemIds) {
     const item = getItem(id)
@@ -54,12 +64,9 @@ export function layoutTurnItems(
         segments.push({ type: 'subagent', id, toolUseId: meta.toolCallId })
         continue
       }
-      const prev = segments[segments.length - 1]
-      if (prev && prev.type === 'tool_group') {
-        prev.ids.push(id)
-      } else {
-        segments.push({ type: 'tool_group', ids: [id] })
-      }
+      pushProcessItem(id)
+    } else if (item.kind === 'thinking') {
+      pushProcessItem(id)
     } else {
       segments.push({ type: 'single', id, kind: item.kind })
     }
