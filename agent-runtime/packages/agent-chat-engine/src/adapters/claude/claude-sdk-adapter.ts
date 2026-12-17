@@ -19,7 +19,7 @@ import type {
   TurnUsage
 } from '../../types.js'
 import {
-  buildAugmentedPath,
+  buildSpawnEnv,
   isHighRiskShellCommand,
   probeProviderBinary,
   type AdapterRunTurnRequest,
@@ -829,12 +829,11 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
     request.signal.addEventListener('abort', onAbort, { once: true })
 
     const env: Record<string, string> = {}
-    for (const [key, val] of Object.entries(process.env)) {
+    for (const [key, val] of Object.entries(buildSpawnEnv())) {
       if (typeof val === 'string') {
         env[key] = val
       }
     }
-    env.PATH = buildAugmentedPath()
     // Strip parent Claude session markers so nested CLI invocations work cleanly
     delete env.CLAUDECODE
     delete env.CLAUDE_CODE_ENTRYPOINT

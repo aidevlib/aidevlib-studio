@@ -28,8 +28,23 @@ const EMPTY_STATE: PersistedTeamCollabState = {
 
 const DEFAULT_MAX_REVIEW_ROUNDS = 3
 
-const DEFAULT_VERIFY_COMMAND_TIMEOUT_SEC = 60
+const DEFAULT_VERIFY_COMMAND_TIMEOUT_SEC = 300
 const MAX_LEAD_POST_EDIT_INSTRUCTION_CHARS = 600
+
+export function normalizeFinalGateCommands(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const cmd = item.replace(/[\r\n]/g, '').trim()
+    if (!cmd || cmd.length > 240 || seen.has(cmd)) continue
+    seen.add(cmd)
+    result.push(cmd)
+    if (result.length >= 10) break
+  }
+  return result
+}
 
 export function normalizeVerifyCommandAllowPrefixes(raw: unknown): string[] {
   if (!Array.isArray(raw)) return []
@@ -156,6 +171,8 @@ export class TeamCollabStore {
         ),
         verifyCommandTimeoutSec: normalizeVerifyCommandTimeoutSec(existing.verifyCommandTimeoutSec),
         leadPostEditInstruction: normalizeLeadPostEditInstruction(existing.leadPostEditInstruction),
+        finalGateCommands: normalizeFinalGateCommands(existing.finalGateCommands),
+        mergeSameCapabilityInEco: existing.mergeSameCapabilityInEco ?? true,
         updatedAt: existing.updatedAt ?? 0
       }
     }
@@ -169,6 +186,8 @@ export class TeamCollabStore {
       verifyCommandAllowPrefixes: [],
       verifyCommandTimeoutSec: DEFAULT_VERIFY_COMMAND_TIMEOUT_SEC,
       leadPostEditInstruction: null,
+      finalGateCommands: [],
+      mergeSameCapabilityInEco: true,
       updatedAt: 0
     }
   }
@@ -207,6 +226,14 @@ export class TeamCollabStore {
         input.leadPostEditInstruction !== undefined
           ? normalizeLeadPostEditInstruction(input.leadPostEditInstruction)
           : existing.leadPostEditInstruction,
+      finalGateCommands:
+        input.finalGateCommands !== undefined
+          ? normalizeFinalGateCommands(input.finalGateCommands)
+          : existing.finalGateCommands,
+      mergeSameCapabilityInEco:
+        input.mergeSameCapabilityInEco !== undefined
+          ? Boolean(input.mergeSameCapabilityInEco)
+          : existing.mergeSameCapabilityInEco,
       updatedAt: Date.now()
     }
     this.state.projectSettings = [

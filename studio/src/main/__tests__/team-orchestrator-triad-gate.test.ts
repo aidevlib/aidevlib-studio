@@ -14,12 +14,16 @@ import {
 
 const MVN =
   'mvn -f dxaiflow-platform/pom.xml -pl dxaiflow-modules/a-api,dxaiflow-modules/b-api -am -DskipTests compile'
-const DX_ACCEPT = `\`${MVN}\` 编译通过，\`module_deps.py\` 与 \`migrations.py\` 0 错误；冒烟：\`AC-01\``
+const PY_CHECK = 'python3 dxaiflow-platform/tools/quality/checks/module_deps.py'
+const DX_ACCEPT = `\`${MVN}\` 编译通过，\`${PY_CHECK}\` 0 错误；冒烟：\`AC-01\``
 
 describe('Verify command extraction (AC-24)', () => {
-  it('only keeps allow-listed commands and never relaxes the blocklist', () => {
-    expect(extractVerifyCommandsFromAcceptance(DX_ACCEPT)).toEqual([])
-    expect(extractVerifyCommandsFromAcceptance(DX_ACCEPT, ['mvn '])).toEqual([MVN])
+  it('allows built-in safe mvn goals, gates non-built-in prefixes, and never relaxes the blocklist', () => {
+    expect(extractVerifyCommandsFromAcceptance(DX_ACCEPT)).toEqual([MVN])
+    expect(extractVerifyCommandsFromAcceptance(DX_ACCEPT, ['python3 dxaiflow-platform/tools/quality/'])).toEqual([
+      MVN,
+      PY_CHECK
+    ])
     expect(extractVerifyCommandsFromAcceptance('`pnpm run typecheck` 与 `pnpm run lint`')).toEqual([
       'pnpm run typecheck',
       'pnpm run lint'
@@ -27,6 +31,7 @@ describe('Verify command extraction (AC-24)', () => {
     expect(isSafeVerifyCommand('mvn clean; rm -rf /', ['mvn '])).toBe(false)
     expect(isSafeVerifyCommand('mvn compile && curl x', ['mvn '])).toBe(false)
     expect(isSafeVerifyCommand('sudo mvn compile', ['sudo '])).toBe(false)
+    expect(isSafeVerifyCommand('mvn deploy')).toBe(false)
   })
 })
 

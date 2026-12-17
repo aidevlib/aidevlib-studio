@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildAugmentedPath,
+  buildSpawnEnv,
   getAugmentedExtraDirs,
-  PROVIDER_METADATA
+  mergePathLists,
+  parseShellEnvOutput,
+  PROVIDER_METADATA,
+  resetUserShellEnvCacheForTest,
+  sampleUserShellEnv
 } from '../adapters/adapter-contract.js'
 import {
   enrichAcpPermissionToolInfo,
@@ -207,5 +212,51 @@ describe('Upstream P0 + P1 integration helpers', () => {
     expect(truncatedPrompt).toContain('Latest answer summary')
     expect(truncatedPrompt).toContain('omitted')
     expect(truncatedPrompt).not.toContain('First question')
+  })
+
+  it('parses user interactive shell env between markers and merges allowlisted vars safely', () => {
+    resetUserShellEnvCacheForTest()
+    const rawStdout =
+      'Welcome to zsh!\n__AIDEVLIB_ENV_START__\n' +
+      'JAVA_HOME=/Users/test/jdk\0MAVEN_HOME=/Users/test/maven\0PATH=/Users/test/maven/bin:/usr/bin\0SECRET_NOISE=ignore_me\0' +
+      '__AIDEVLIB_ENV_END__\nbye\n'
+
+    expect(parseShellEnvOutput(rawStdout)).toEqual({
+      JAVA_HOME: '/Users/test/jdk',
+      MAVEN_HOME: '/Users/test/maven',
+      PATH: '/Users/test/maven/bin:/usr/bin',
+      SECRET_NOISE: 'ignore_me'
+    })
+
+    const sampled = sampleUserShellEnv({
+      platform: 'darwin',
+      shell: '/bin/zsh',
+      execFileSyncFn: (() => rawStdout) as unknown as typeof import('node:child_process').execFileSync
+    })
+    expect(sampled.JAVA_HOME).toBe('/Users/test/jdk')
+    expect(sampled.MAVEN_HOME).toBe('/Users/test/maven')
+
+    const fallback = sampleUserShellEnv({
+      platform: 'darwin',
+      shell: '/bin/zsh',
+      execFileSyncFn: (() => {
+        throw new Error('ETIMEDOUT')
+      }) as unknown as typeof import('node:child_process').execFileSync
+    })
+    expect(fallback).toEqual({})
+
+    expect(mergePathLists('/a:/b', '/b:/c', 'darwin')).toBe('/a:/b:/c')
+
+    const merged = buildSpawnEnv(
+      { CUSTOM_FLAG: '1' },
+      { JAVA_HOME: '/already/set/jdk', PATH: '/usr/bin' },
+      sampled
+    )
+    expect(merged.JAVA_HOME).toBe('/already/set/jdk')
+    expect(merged.MAVEN_HOME).toBe('/Users/test/maven')
+    expect(merged.SECRET_NOISE).toBeUndefined()
+    expect(merged.CUSTOM_FLAG).toBe('1')
+    expect(merged.PATH).toContain('/Users/test/maven/bin')
+    expect(merged.PATH).toContain('/usr/bin')
   })
 })

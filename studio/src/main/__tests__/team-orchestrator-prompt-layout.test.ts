@@ -62,4 +62,46 @@ describe('Cache-friendly triad prompt layout (AC-16)', () => {
     expect(priorLines.length).toBeLessThanOrEqual(5)
     fx.service.dispose()
   })
+
+  it('injects finalGateCommands prohibition into implementer prompts and lists them in verifier prompts without breaking prefix cache', async () => {
+    const repo = makeTriadRepoFixture(tempDirs, {
+      taskLines: [
+        '- [ ] **T1** Server A',
+        '  - 修改：`apps/server/src/a.ts`',
+        '- [ ] **T2** Server B',
+        '  - 修改：`apps/server/src/b.ts`'
+      ]
+    })
+    const harness = createMockEngine(repo.root)
+    const fx = createTriadService(harness, repo)
+    fx.store.upsertProjectSettings({
+      projectId: 'proj_1',
+      finalGateCommands: ['bash tools/quality/run-all.sh', 'mvn clean verify -DskipTests']
+    })
+    const run = await fx.service.startTriadAutopilot({
+      projectId: 'proj_1',
+      planId: fx.planId,
+      executionMode: 'auto',
+      policy: { runPreflight: false, confirmBeforeVerify: false, verifyAccess: 'run_commands' }
+    })
+    await settle()
+    const live = fx.service.getTeamRun(run.id)!
+    const t1 = live.steps.find((s) => s.id === 'step-t1')!
+    const t2 = live.steps.find((s) => s.id === 'step-t2')!
+    const p1 = harness.sentTurns.find((t) => t.threadId === t1.threadId)!.text
+    const p2 = harness.sentTurns.find((t) => t.threadId === t2.threadId)!.text
+    const prefix = (p: string) => p.slice(0, p.indexOf(TRIAD_PROMPT_DIVIDER))
+
+    expect(prefix(p1)).toBe(prefix(p2))
+    expect(p1).toContain('禁止运行')
+    expect(p1).toContain('bash tools/quality/run-all.sh')
+
+    await replyOnThread(harness, t1.threadId!, '[done] A')
+    await replyOnThread(harness, t2.threadId!, '[done] B')
+    const verifyStep = fx.service.getTeamRun(run.id)!.steps.find((s) => s.stepKind === 'verify')!
+    const pv = harness.sentTurns.find((t) => t.threadId === verifyStep.threadId)!.text
+    expect(pv).toContain('仓库级全量门禁')
+    expect(pv).toContain('mvn clean verify -DskipTests')
+    fx.service.dispose()
+  })
 })

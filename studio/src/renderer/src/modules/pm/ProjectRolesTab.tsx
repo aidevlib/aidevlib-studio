@@ -146,6 +146,8 @@ interface TriadProjectAdaptRowProps {
   allowPrefixes: string[]
   timeoutSec: number
   leadPostEditInstruction: string | null
+  finalGateCommands: string[]
+  mergeSameCapabilityInEco: boolean
   onSaved: (message: string) => void
   onError: (message: string) => void
 }
@@ -156,6 +158,8 @@ function TriadProjectAdaptRow({
   allowPrefixes,
   timeoutSec,
   leadPostEditInstruction,
+  finalGateCommands,
+  mergeSameCapabilityInEco,
   onSaved,
   onError
 }: TriadProjectAdaptRowProps): React.JSX.Element {
@@ -164,10 +168,14 @@ function TriadProjectAdaptRow({
   const [prefixDraft, setPrefixDraft] = useState(allowPrefixes.join('\n'))
   const [timeoutDraft, setTimeoutDraft] = useState(String(timeoutSec))
   const [instructionDraft, setInstructionDraft] = useState(leadPostEditInstruction ?? '')
+  const [finalGateDraft, setFinalGateDraft] = useState(finalGateCommands.join('\n'))
+  const [mergeEcoDraft, setMergeEcoDraft] = useState(mergeSameCapabilityInEco)
   const [saving, setSaving] = useState(false)
 
   const summary = [
     allowPrefixes.length > 0 ? `放行前缀 ${allowPrefixes.length} 项` : '未放行额外命令',
+    finalGateCommands.length > 0 ? `全量门禁 ${finalGateCommands.length} 条` : '未配置全量门禁',
+    mergeSameCapabilityInEco ? 'Eco 自动合并同能力步' : 'Eco 不合并',
     `超时 ${timeoutSec}s`,
     leadPostEditInstruction ? '已配置主控附加指令' : '无主控附加指令'
   ].join(' · ')
@@ -184,9 +192,14 @@ function TriadProjectAdaptRow({
           .map((line) => line.replace(/^\s+/, ''))
           .filter((line) => line.trim().length > 0),
         verifyCommandTimeoutSec: Number.isFinite(parsedTimeout) ? parsedTimeout : timeoutSec,
-        leadPostEditInstruction: instructionDraft.trim() || null
+        leadPostEditInstruction: instructionDraft.trim() || null,
+        finalGateCommands: finalGateDraft
+          .split('\n')
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0),
+        mergeSameCapabilityInEco: mergeEcoDraft
       })
-      onSaved('已保存三件套闭环项目适配设置')
+      onSaved('已保存三件套闭环与门禁分层设置')
     } catch (err) {
       onError(err instanceof Error ? err.message : '保存项目适配设置失败')
     } finally {
@@ -247,6 +260,29 @@ function TriadProjectAdaptRow({
               placeholder="修订三件套后执行 python3 .agents/skills/plan-writing/scripts/check_plan.py --freeze {specPath}，ERROR 清零后再输出 [done]"
               className="w-full resize-none rounded-lg bg-[var(--surface-hover)] px-2.5 py-2 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
             />
+          </label>
+          <label className="block space-y-1 text-xs md:col-span-2">
+            <span className="block text-[11px] text-[var(--text-tertiary)]">
+              仓库级全量门禁命令（一行一条，如 <code className="font-mono">bash dxaiflow-platform/tools/quality/run-all.sh</code>）：仅由最终验收步执行一次，实施步禁止运行
+            </span>
+            <textarea
+              value={finalGateDraft}
+              onChange={(e) => setFinalGateDraft(e.target.value)}
+              rows={2}
+              placeholder={
+                'bash dxaiflow-platform/tools/quality/run-all.sh\nmvn -f dxaiflow-platform/pom.xml clean verify -DskipTests'
+              }
+              className="w-full resize-none rounded-lg bg-[var(--surface-hover)] px-2.5 py-2 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+            />
+          </label>
+          <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)] md:col-span-2">
+            <input
+              type="checkbox"
+              checked={mergeEcoDraft}
+              onChange={(e) => setMergeEcoDraft(e.target.checked)}
+              className="size-3.5 rounded accent-[var(--accent)]"
+            />
+            <span>省流 Eco 自动合并同能力实施步（如多段 backend 合并为一个步骤，减少冷启动与返工）</span>
           </label>
           <div className="flex items-center justify-end md:col-span-2">
             <Button variant="soft" size="sm" disabled={saving} onClick={() => void handleSave()}>
@@ -1600,8 +1636,10 @@ export function ProjectRolesTab({
                 key={`${scopeProjectId}:${teamProjectSettings?.updatedAt ?? 0}`}
                 projectId={scopeProjectId}
                 allowPrefixes={teamProjectSettings?.verifyCommandAllowPrefixes ?? EMPTY_PREFIXES}
-                timeoutSec={teamProjectSettings?.verifyCommandTimeoutSec ?? 60}
+                timeoutSec={teamProjectSettings?.verifyCommandTimeoutSec ?? 300}
                 leadPostEditInstruction={teamProjectSettings?.leadPostEditInstruction ?? null}
+                finalGateCommands={teamProjectSettings?.finalGateCommands ?? EMPTY_PREFIXES}
+                mergeSameCapabilityInEco={teamProjectSettings?.mergeSameCapabilityInEco ?? true}
                 onSaved={(msg) => feedback.triggerSuccess(msg)}
                 onError={(msg) => feedback.triggerError(msg)}
               />

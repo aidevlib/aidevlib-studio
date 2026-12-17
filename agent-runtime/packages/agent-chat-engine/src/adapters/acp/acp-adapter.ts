@@ -21,7 +21,7 @@ import type {
 import { parseAcpFormElicitation } from './acp-form-elicitation.js'
 import { discoverLocalSlashCommands } from '../../discovery/slash-command-scanner.js'
 import {
-  buildAugmentedPath,
+  buildSpawnEnv,
   isHighRiskShellCommand,
   needsWindowsCmdShell,
   probeProviderBinary,
@@ -778,11 +778,9 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     sessionResult: Record<string, unknown>
   }> {
     const safeCwd = resolveSafeSpawnCwd(cwd)
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      PATH: buildAugmentedPath(),
+    const env: NodeJS.ProcessEnv = buildSpawnEnv({
       AGY_CLI_DISABLE_AUTO_UPDATE: '1'
-    }
+    })
     const launchArgs = resolveAcpLaunchArgs(this.providerId, executablePath)
     const child = spawn(executablePath, launchArgs, {
       cwd: safeCwd,

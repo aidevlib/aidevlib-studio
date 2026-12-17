@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import type {
   ApprovalMeta,
@@ -159,6 +159,127 @@ export function getAugmentedExtraDirs(
       ]
 }
 
+export const SHELL_ENV_ALLOWLIST = [
+  'JAVA_HOME',
+  'MAVEN_HOME',
+  'M2_HOME',
+  'GRADLE_HOME',
+  'ANDROID_HOME',
+  'GOPATH',
+  'GOROOT',
+  'PNPM_HOME',
+  'NVM_DIR',
+  'SDKMAN_DIR',
+  'PYENV_ROOT',
+  'VOLTA_HOME',
+  'BUN_INSTALL',
+  'CARGO_HOME'
+] as const
+
+const SHELL_ENV_START = '__AIDEVLIB_ENV_START__'
+const SHELL_ENV_END = '__AIDEVLIB_ENV_END__'
+
+let cachedUserShellEnv: Record<string, string> | null = null
+
+export function resetUserShellEnvCacheForTest(): void {
+  cachedUserShellEnv = null
+}
+
+export function parseShellEnvOutput(raw: string): Record<string, string> {
+  const startIdx = raw.indexOf(SHELL_ENV_START)
+  if (startIdx < 0) return {}
+  let bodyStart = startIdx + SHELL_ENV_START.length
+  if (raw[bodyStart] === '\r') bodyStart += 1
+  if (raw[bodyStart] === '\n') bodyStart += 1
+  const endIdx = raw.indexOf(SHELL_ENV_END, bodyStart)
+  if (endIdx < 0) return {}
+  const body = raw.slice(bodyStart, endIdx)
+  const sep = body.includes('\0') ? '\0' : /\r?\n/
+  const result: Record<string, string> = {}
+  for (const entry of body.split(sep)) {
+    const eq = entry.indexOf('=')
+    if (eq <= 0) continue
+    const key = entry.slice(0, eq)
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue
+    result[key] = entry.slice(eq + 1)
+  }
+  return result
+}
+
+export function sampleUserShellEnv(options?: {
+  execFileSyncFn?: typeof execFileSync
+  platform?: NodeJS.Platform
+  shell?: string
+}): Record<string, string> {
+  const platform = options?.platform ?? process.platform
+  if (platform === 'win32') return {}
+  const useCache = !options?.execFileSyncFn && !options?.platform && !options?.shell
+  if (useCache && cachedUserShellEnv !== null) {
+    return cachedUserShellEnv
+  }
+  const runSync = options?.execFileSyncFn ?? execFileSync
+  const shell = options?.shell ?? (process.env.SHELL || '/bin/zsh')
+  let parsed: Record<string, string> = {}
+  try {
+    const stdout = runSync(
+      shell,
+      ['-ilc', `printf "${SHELL_ENV_START}\\n"; env -0; printf "${SHELL_ENV_END}\\n"`],
+      {
+        encoding: 'utf8',
+        timeout: 5000,
+        stdio: ['ignore', 'pipe', 'ignore']
+      }
+    )
+    parsed = parseShellEnvOutput(typeof stdout === 'string' ? stdout : String(stdout ?? ''))
+  } catch {
+    parsed = {}
+  }
+  if (useCache) {
+    cachedUserShellEnv = parsed
+  }
+  return parsed
+}
+
+export function mergePathLists(
+  primary?: string,
+  secondary?: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const sep = platform === 'win32' ? ';' : ':'
+  const seen = new Set<string>()
+  const merged: string[] = []
+  for (const list of [primary, secondary]) {
+    for (const entry of (list ?? '').split(sep)) {
+      if (!entry || seen.has(entry)) continue
+      seen.add(entry)
+      merged.push(entry)
+    }
+  }
+  return merged.join(sep)
+}
+
+export function buildSpawnEnv(
+  extra: NodeJS.ProcessEnv = {},
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  shellEnvOverride?: Record<string, string>
+): NodeJS.ProcessEnv {
+  const shellEnv = shellEnvOverride ?? sampleUserShellEnv()
+  const picked: Record<string, string> = {}
+  for (const key of SHELL_ENV_ALLOWLIST) {
+    const val = shellEnv[key]
+    if (val && !baseEnv[key]) {
+      picked[key] = val
+    }
+  }
+  const mergedPath = mergePathLists(shellEnv.PATH, baseEnv.PATH)
+  return {
+    ...baseEnv,
+    ...picked,
+    PATH: buildAugmentedPath({ PATH: mergedPath }),
+    ...extra
+  }
+}
+
 export function buildAugmentedPath(baseEnv: NodeJS.ProcessEnv = process.env): string {
   const sep = process.platform === 'win32' ? ';' : ':'
   const extraDirs = getAugmentedExtraDirs()
@@ -202,7 +323,7 @@ export function pickPreferredExecutable(
 }
 
 export async function resolveExecutablePath(commands: readonly string[]): Promise<string | null> {
-  const env = { ...process.env, PATH: buildAugmentedPath() }
+  const env = buildSpawnEnv()
   const locator = process.platform === 'win32' ? 'where' : 'which'
 
   for (const cmd of commands) {
@@ -228,7 +349,7 @@ export async function resolveExecutablePath(commands: readonly string[]): Promis
 }
 
 export async function probeCliVersion(executablePath: string): Promise<string | null> {
-  const env = { ...process.env, PATH: buildAugmentedPath() }
+  const env = buildSpawnEnv()
   try {
     const { stdout, stderr } = await execFileAsync(executablePath, ['--version'], {
       env,

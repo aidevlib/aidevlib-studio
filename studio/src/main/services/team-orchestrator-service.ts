@@ -38,6 +38,7 @@ import type {
   WorkItemStatus,
   WorkItemStepRecord
 } from '@aidevlib/agent-chat-engine'
+import { buildSpawnEnv } from '@aidevlib/agent-chat-engine'
 import type {
   CompleteTeamManualStepInput,
   HandbackTeamStepInput,
@@ -446,25 +447,95 @@ function addTokenUsages(list: readonly (TeamTokenUsage | undefined)[]): TeamToke
   return acc
 }
 
+const ALLOWED_JVM_GOALS = new Set([
+  'clean',
+  'compile',
+  'test-compile',
+  'verify',
+  'test',
+  'package',
+  'spotless:check',
+  'spotless:apply',
+  'check',
+  'classes',
+  'testClasses'
+])
+
+const JVM_FLAGS_WITH_ARG = new Set([
+  '-f',
+  '--file',
+  '-pl',
+  '--projects',
+  '-P',
+  '--activate-profiles',
+  '-T',
+  '--threads',
+  '-p',
+  '--project-dir'
+])
+
+function isSafeMavenOrGradleSegment(seg: string): boolean {
+  if (!/^(?:(?:\.\/)?mvnw?|(?:\.\/)?gradlew?)\s+/.test(seg)) return false
+  const tokens = seg.trim().split(/\s+/).slice(1)
+  const goals: string[] = []
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!
+    if (JVM_FLAGS_WITH_ARG.has(tok)) {
+      if (i + 1 >= tokens.length) return false
+      i += 1
+      continue
+    }
+    if (tok.startsWith('-')) {
+      if (
+        /^-(?:am|amd|q|B|o|N|e|X|U|C|c|ntp)$/.test(tok) ||
+        /^--(?:no-daemon|offline|batch-mode|quiet|info|stacktrace|also-make|also-make-dependents)$/.test(tok) ||
+        /^-[DP][A-Za-z0-9_.,=-]+$/.test(tok)
+      ) {
+        continue
+      }
+      return false
+    }
+    goals.push(tok)
+  }
+  return goals.length > 0 && goals.every((g) => ALLOWED_JVM_GOALS.has(g))
+}
+
+function isSafeVerifySegment(
+  rawSegment: string,
+  extraAllowPrefixes: readonly string[]
+): boolean {
+  const cmd = rawSegment.trim()
+  if (!cmd || cmd.length > 220) return false
+  if (
+    /[;&|`$<>()]/.test(cmd) ||
+    /\b(rm|mv|sudo|curl|wget|chmod|chown|git\s+push|git\s+reset)\b/i.test(cmd)
+  ) {
+    return false
+  }
+  if (extraAllowPrefixes.some((prefix) => prefix.trim().length >= 2 && cmd.startsWith(prefix))) {
+    return true
+  }
+  if (isSafeMavenOrGradleSegment(cmd)) {
+    return true
+  }
+  return /^(?:(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?(?:typecheck(?::\w+)?|lint|test(?::\w+)?|build|check|vitest|tsc|oxlint|eslint)|npx\s+(?:tsc|vitest|eslint|oxlint)|vitest\s+run|tsc\s+--noEmit|pytest|cargo\s+(?:check|test|clippy)|go\s+(?:test|vet))\b/i.test(
+    cmd
+  )
+}
+
 /**
- * Strictly allowlists safe, non-destructive local verification commands for the 0-token
- * deterministic gate before waking any AI verifier.
+ * Strictly allowlists safe, non-destructive local verification commands (including `&&` chains
+ * of up to 3 individually-validated segments) for the 0-token deterministic gate.
  */
 export function isSafeVerifyCommand(
   rawCommand: string,
   extraAllowPrefixes: readonly string[] = []
 ): boolean {
   const cmd = rawCommand.trim()
-  if (!cmd || cmd.length > 220) return false
-  if (/[;&|`$<>]/.test(cmd) || /\b(rm|mv|sudo|curl|wget|chmod|chown|git\s+push|git\s+reset)\b/i.test(cmd)) {
-    return false
-  }
-  if (extraAllowPrefixes.some((prefix) => prefix.trim().length >= 2 && cmd.startsWith(prefix))) {
-    return true
-  }
-  return /^(?:(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?(?:typecheck(?::\w+)?|lint|test(?::\w+)?|build|check|vitest|tsc|oxlint|eslint)|npx\s+(?:tsc|vitest|eslint|oxlint)|vitest\s+run|tsc\s+--noEmit|pytest|cargo\s+(?:check|test|clippy)|go\s+(?:test|vet))\b/i.test(
-    cmd
-  )
+  if (!cmd || cmd.length > 360) return false
+  const segments = cmd.split('&&')
+  if (segments.length === 0 || segments.length > 3) return false
+  return segments.every((seg) => isSafeVerifySegment(seg, extraAllowPrefixes))
 }
 
 /**
@@ -492,19 +563,16 @@ export function extractVerifyCommandsFromAcceptance(
 function defaultRunLocalVerifyCommand(
   cwd: string,
   command: string,
-  timeoutMs = 60_000
+  timeoutMs = 300_000
 ): Promise<{ exitCode: number; output: string; durationMs: number }> {
   const startedAt = Date.now()
   return new Promise((resolve) => {
     const shellBin = process.platform === 'win32' ? 'cmd.exe' : '/bin/zsh'
-    const shellArgs =
-      process.platform === 'win32'
-        ? ['/c', command]
-        : ['-lc', `export PATH="/opt/homebrew/opt/node@24/bin:$PATH"; ${command}`]
+    const shellArgs = process.platform === 'win32' ? ['/c', command] : ['-lc', command]
     execFile(
       shellBin,
       shellArgs,
-      { cwd, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 },
+      { cwd, env: buildSpawnEnv(), timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 },
       (error, stdout, stderr) => {
         const combined = [stdout, stderr].filter(Boolean).join('\n').trim()
         const exitCode =
@@ -1261,6 +1329,172 @@ export function extractTeamPlanFromMarkdown(
     priority: defaultPriority,
     steps: fallbackSteps
   }
+}
+
+export interface MergedStepGroupSummary {
+  capabilityTag: string
+  mergedStepId: string
+  sourceOrders: number[]
+  sourceTitles: string[]
+}
+
+export interface MergeStepsResult {
+  steps: TeamPlanStep[]
+  mergedGroups: MergedStepGroupSummary[]
+}
+
+function uniqueStringsInOrder(lists: readonly (readonly string[] | undefined)[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const list of lists) {
+    if (!list) continue
+    for (const item of list) {
+      if (!item || seen.has(item)) continue
+      seen.add(item)
+      out.push(item)
+    }
+  }
+  return out
+}
+
+function wouldMergeCreateCycle(steps: readonly TeamPlanStep[], groupIds: Set<string>): boolean {
+  const byId = new Map(steps.map((s) => [s.id, s]))
+  const children = new Map<string, string[]>()
+  for (const s of steps) {
+    for (const dep of s.dependsOn) {
+      const arr = children.get(dep)
+      if (arr) arr.push(s.id)
+      else children.set(dep, [s.id])
+    }
+  }
+
+  // BFS forward from groupIds along dependency edges (dep -> dependent)
+  const forward = new Set<string>()
+  const fq: string[] = [...groupIds]
+  while (fq.length > 0) {
+    const cur = fq.shift()!
+    for (const nxt of children.get(cur) ?? []) {
+      if (!forward.has(nxt)) {
+        forward.add(nxt)
+        fq.push(nxt)
+      }
+    }
+  }
+
+  // BFS backward from groupIds along reverse edges (step -> step.dependsOn)
+  const backward = new Set<string>()
+  const bq: string[] = [...groupIds]
+  while (bq.length > 0) {
+    const cur = bq.shift()!
+    const node = byId.get(cur)
+    if (!node) continue
+    for (const dep of node.dependsOn) {
+      if (!backward.has(dep)) {
+        backward.add(dep)
+        bq.push(dep)
+      }
+    }
+  }
+
+  // Any external node reachable both from the group and reaching back to the group induces a cycle
+  for (const nodeId of forward) {
+    if (!groupIds.has(nodeId) && backward.has(nodeId)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Merges implementer steps sharing the same capabilityTag (when doing so does not introduce
+ * a cycle through an external intermediate step) so Eco runs avoid redundant cold starts.
+ */
+export function mergeSameCapabilityImplementSteps(steps: readonly TeamPlanStep[]): MergeStepsResult {
+  let working: TeamPlanStep[] = steps.map((s) => ({
+    ...s,
+    dependsOn: [...s.dependsOn],
+    targetFiles: [...s.targetFiles],
+    verifyCommands: s.verifyCommands ? [...s.verifyCommands] : undefined
+  }))
+  const mergedGroups: MergedStepGroupSummary[] = []
+
+  const tags = uniqueStringsInOrder([
+    working
+      .filter(
+        (s) =>
+          s.enabled !== false &&
+          s.teamSlot === 'implementer' &&
+          !s.manualAction &&
+          Boolean(s.capabilityTag?.trim())
+      )
+      .map((s) => s.capabilityTag!.trim())
+  ])
+
+  for (const tag of tags) {
+    const group = working
+      .filter(
+        (s) =>
+          s.enabled !== false &&
+          s.teamSlot === 'implementer' &&
+          !s.manualAction &&
+          s.capabilityTag?.trim() === tag
+      )
+      .sort((a, b) => a.order - b.order)
+
+    if (group.length < 2) continue
+    const groupIds = new Set(group.map((s) => s.id))
+    if (wouldMergeCreateCycle(working, groupIds)) continue
+
+    const primary = group[0]!
+    const mergedId = primary.id
+    const mergedTitle =
+      group.length === 2
+        ? `${primary.title} & ${group[1]!.title}`
+        : `${primary.title} 等 ${group.length} 项`
+    const mergedDescription = group
+      .map((s, i) => `### 子任务 ${i + 1}：${s.title}\n${s.description}`)
+      .join('\n\n')
+    const contractParts = group
+      .filter((s) => s.interfaceContract?.trim())
+      .map((s) => `[${s.title}]\n${s.interfaceContract!.trim()}`)
+    const criteriaParts = group
+      .filter((s) => s.acceptanceCriteria?.trim())
+      .map((s) => `- ${s.title}：${s.acceptanceCriteria!.trim()}`)
+    const mergedDependsOn = uniqueStringsInOrder(
+      group.map((s) => s.dependsOn.filter((dep) => !groupIds.has(dep)))
+    )
+
+    const mergedStep: TeamPlanStep = {
+      ...primary,
+      title: mergedTitle,
+      description: mergedDescription,
+      dependsOn: mergedDependsOn,
+      targetFiles: uniqueStringsInOrder(group.map((s) => s.targetFiles)),
+      interfaceContract: contractParts.length > 0 ? contractParts.join('\n\n') : undefined,
+      verifyCommands: uniqueStringsInOrder(group.map((s) => s.verifyCommands)),
+      acceptanceCriteria: criteriaParts.join('\n')
+    }
+
+    working = working
+      .filter((s) => s.id === mergedId || !groupIds.has(s.id))
+      .map((s) => {
+        if (s.id === mergedId) return mergedStep
+        const rewrittenDeps = uniqueStringsInOrder([
+          s.dependsOn.map((dep) => (groupIds.has(dep) ? mergedId : dep))
+        ]).filter((dep) => dep !== s.id)
+        return { ...s, dependsOn: rewrittenDeps }
+      })
+
+    mergedGroups.push({
+      capabilityTag: tag,
+      mergedStepId: mergedId,
+      sourceOrders: group.map((s) => s.order),
+      sourceTitles: group.map((s) => s.title)
+    })
+  }
+
+  const reordered = working.map((s, idx) => ({ ...s, order: idx + 1 }))
+  return { steps: reordered, mergedGroups }
 }
 
 /**
@@ -2279,7 +2513,8 @@ export class TeamOrchestratorService {
       roster,
       agentsGuide,
       executionMode,
-      costProfile
+      costProfile,
+      projectSettings
     })
 
     this.activeThreads.set(coordThread.id, {
@@ -4162,12 +4397,20 @@ export class TeamOrchestratorService {
       }
     })
 
-    // Filter out invalid dependency references & enforce disjoint file ownership for parallel runs
+    // Filter out invalid dependency references, merge same-capability Eco steps, & enforce disjoint file ownership
     const validIds = new Set(normalizedSteps.map((s) => s.id))
     for (const step of normalizedSteps) {
       step.dependsOn = step.dependsOn.filter((dep) => dep !== step.id && validIds.has(dep))
     }
-    const safeSteps = enforceDisjointParallelFileOwnership(normalizedSteps)
+    const projectSettings = this.store.getProjectSettings(run.projectId)
+    let mergedGroups: MergedStepGroupSummary[] = []
+    let candidateSteps = normalizedSteps
+    if (costProfile === 'eco' && projectSettings.mergeSameCapabilityInEco !== false) {
+      const merged = mergeSameCapabilityImplementSteps(normalizedSteps)
+      candidateSteps = merged.steps
+      mergedGroups = merged.mergedGroups
+    }
+    const safeSteps = enforceDisjointParallelFileOwnership(candidateSteps)
 
     // Sync planned work straight into Workbench Project Management & Kanban (Plan + WorkItem + Steps)
     const planRecord = this.engine.createPlan({
@@ -4247,6 +4490,23 @@ export class TeamOrchestratorService {
       .join(' · ')
     const blueprintHint = parsed.sharedContextPack ? '（已附带压缩施工蓝图与接口契约）' : ''
 
+    const mergeMessages: TeamBoardMessage[] =
+      mergedGroups.length > 0
+        ? [
+            this.makeBoardMessage(run, {
+              fromRole: '协同编排器',
+              toRole: '用户',
+              kind: 'brief',
+              content: mergedGroups
+                .map(
+                  (g) =>
+                    `省流 Eco 已自动合并同能力实施步（${g.capabilityTag}）：原 ${g.sourceOrders.map((o) => `#${o}`).join('/')} 合并为 1 步（减少冷启动 ×${g.sourceOrders.length - 1}）。`
+                )
+                .join('\n')
+            })
+          ]
+        : []
+
     const updated = this.store.saveRun({
       ...run,
       title: parsed.title,
@@ -4263,6 +4523,7 @@ export class TeamOrchestratorService {
       steps: safeSteps,
       boardMessages: [
         ...run.boardMessages,
+        ...mergeMessages,
         this.makeBoardMessage(run, {
           fromRole: roster.find((r) => r.teamSlot === 'coordinator')?.name ?? '架构规划总控',
           toRole: '用户',
@@ -6481,6 +6742,7 @@ export class TeamOrchestratorService {
     agentsGuide: string | null
     executionMode: TeamExecutionMode
     costProfile: TeamCostProfile
+    projectSettings?: TeamProjectSettings
   }): string {
     const enabledRoster = args.roster.filter((r) => r.enabledForTeam)
     const rosterSection =
@@ -6503,17 +6765,24 @@ export class TeamOrchestratorService {
           ? `顶配策略 (Max)：拆解清晰互斥并行步骤 + 完整独立只读审查/验收工种，并提供精确 sharedContextPack 与 verifyCommands。`
           : `均衡策略 (Balanced)：强脑一次调研、轻量执行。S 级小改收敛为 1 实施步；M/L 级拆 2–4 个互斥步骤 + 1 个轻量 Diff 审查步，并为每步提供精确 sharedContextPack、interfaceContract 与最小验证命令 verifyCommands（系统会先用 0 Token 本地门禁校验）。`
 
+    const finalGateCommands = args.projectSettings?.finalGateCommands ?? []
+    const gateTieringRule =
+      finalGateCommands.length > 0
+        ? `6. 门禁分层：实施步的 verifyCommands 只能是模块级、2 分钟内能跑完的局部检查；下列仓库级全量门禁只允许放在最后一个验收步（testing/review）中统一执行一次，严禁写入实施步的 verifyCommands：\n${finalGateCommands.map((c) => `   - \`${c}\``).join('\n')}`
+        : `6. 门禁分层：实施步的 verifyCommands 只能是模块级、2 分钟内能跑完的局部检查；全仓级慢门禁（如全仓 lint/全量 build/全量测试）只允许放在最后一个验收步中执行一次。`
+
     const sections: string[] = [
       `[WORKBENCH /team COORDINATOR — READ-ONLY BLUEPRINT PLANNING MODE]`,
       `工程名称：${args.project.name}（${args.project.rootPath}）`,
       `执行模式：${args.executionMode === 'auto' ? '全自动模式 (Auto — 规划完成后将立即自动执行)' : '确认后启动模式 (Confirm — 规划完成后交由用户确认/调整 CLI 与模型再启动)'}`,
       profileDirective,
       `核心规则：`,
-      `1. 你当前处于「只读规划阶段」，**严禁直接修改任何业务代码或执行写操作命令**。你可以只读检索关键文件来一次摸清架构，帮下游省掉重复搜仓 Token。`,
-      `2. 评估复杂度 complexity（S=1-2文件小改，M=2-3模块联调，L=跨层大需求），动态拆解工种（workerHandle 为简短小写英文标识，如 auth-api、login-ui、verifier），确保并行实施步骤拥有互斥的 targetFiles。`,
-      `3. 必须产出精简的 sharedContextPack（≤ 400 字：核心文件路径、关键函数/类型名与红线约束），并为每个实施步骤写清 interfaceContract（接口/类型签名）和 verifyCommands（1-2 条最小本地验证命令，如 pnpm run typecheck 或单测命令，由主进程 0 Token 免费先验）。`,
-      `4. 为每个步骤标注 capabilityTag（frontend | backend | fullstack | testing | review | docs | research），系统将自动路由到项目偏好的 Agent CLI 与模型。`,
-      `5. 若某步骤必须由人工在外部系统操作（如配密钥、登录第三方后台），请设置 "manualAction": true 并写清 "manualInstruction"。`,
+      `1. 你当前处于「只读规划阶段」，**严禁直接修改任何业务代码或执行写操作命令**。若需求已引用现成实施计划文件（如 \`.coding/plans/*-impl.md\`），请直接按其中的任务包映射步骤，不要重复深度全仓调研。`,
+      `2. 评估复杂度 complexity（S=1-2文件小改，M=2-3模块联调，L=跨层大需求），动态拆解工种（workerHandle 为简短小写英文标识，如 auth-api、login-ui、verifier）。**只有能真正并行（互不依赖且并行路数 ≥ 2）时才拆分**；同一技术栈的串行步骤应合并为一步，避免重复冷启动。`,
+      `3. 必须产出精简的 sharedContextPack（≤ 400 字：核心文件路径、关键函数/类型名与红线约束），并为每个实施步骤写清 interfaceContract（接口/类型签名）和 verifyCommands（1-2 条模块级本地验证命令，由主进程 0 Token 免费先验）。`,
+      `4. 涉及依赖注入、Spring Bean 装配或服务端启动配置的后端改动，最后一个后端实施步的 acceptanceCriteria 必须包含一次本地启动冒烟（例如启动本地服务并验证 \`/v3/api-docs\` 或健康检查端点），让循环依赖等装配问题在后端步骤内就地暴露。`,
+      `5. 为每个步骤标注 capabilityTag（frontend | backend | fullstack | testing | review | docs | research），系统将自动路由到项目偏好的 Agent CLI 与模型；若必须由人工在外部系统操作，请设置 "manualAction": true 并写清 "manualInstruction"。`,
+      gateTieringRule,
       rosterSection,
       args.agentsGuide ? `仓库规范摘要（AGENTS.md）：\n${args.agentsGuide}` : '',
       [
@@ -6568,12 +6837,33 @@ export class TeamOrchestratorService {
 
     const isVerifier = step.teamSlot === 'reviewer' || step.teamSlot === 'tester'
     const isReadOnlyPlanStep = step.executionMode === 'plan' || step.stepKind === 'preflight'
+    const finalGateCommands = this.store.getProjectSettings(run.projectId).finalGateCommands
     const upstreamPassedGates = isVerifier
       ? run.steps
           .flatMap((s) => s.gateResults ?? [])
           .filter((g) => g.passed)
           .map((g) => `✓ ${g.command}`)
       : []
+
+    const verifierFinalGateLines =
+      finalGateCommands.length > 0
+        ? [
+            `- 本项目需在本验收步统一执行一次的仓库级全量门禁：\n${finalGateCommands.map((c) => `  - \`${c}\``).join('\n')}`
+          ]
+        : []
+
+    const implementerGateLines = [
+      ...(finalGateCommands.length > 0
+        ? [
+            `- 仓库级全量门禁（${finalGateCommands.join('；')}）统一由最终验收步执行一次；你在本实施步中**禁止运行**这些全量门禁（此协同规则优先于仓库 AGENTS.md 中的收尾门禁要求）。`
+          ]
+        : [
+            `- 仓库级全量慢门禁统一留待最终验收步执行一次；本实施步聚焦当前模块局部编译与自测，避免重复运行全仓慢门禁。`
+          ]),
+      ...(run.enableDeterministicGate !== false && (step.verifyCommands?.length ?? 0) > 0
+        ? [`- 你的局部 verifyCommands 将在输出 \`[done]\` 后由编排器自动执行，无需自己重复运行仓库级门禁。`]
+        : [])
+    ]
 
     const protocolLines =
       step.stepKind === 'preflight'
@@ -6587,6 +6877,7 @@ export class TeamOrchestratorService {
           ? [
               `[WORKBENCH TRIAD · 测试端协议 · 可执行]`,
               `- 你可以启动本地服务、调用接口、运行测试与检查脚本，按 accept=${run.triadBundle?.acceptPath ?? '-'} 逐条执行验收用例。`,
+              ...verifierFinalGateLines,
               `- 严禁修改业务代码、契约与设计文档、冻结的用例期望；唯一允许写入的文件是 ${run.triadBundle?.acceptPath || step.targetFiles.join(', ') || '-accept.md'}（按项目约定追加轮次记录与缺陷）。`,
               `- 每条用例输出一行：\`[ac:AC-xx:passed|failed|limited] <证据>\`。`,
               `- 实现不符合用例：末尾单独一行 \`@<作者handle> [reject] <缺陷>\`。`,
@@ -6605,6 +6896,7 @@ export class TeamOrchestratorService {
           ? [
               `跨 CLI 协同板联动协议（只读验收 · 省 Token）：`,
               `- ${isReadOnlyPlanStep ? '当前为只读 Plan 模式，严禁修改任何业务代码；' : ''}上游本地门禁已通过的命令无需重复跑，请聚焦检查改动 Diff、边界逻辑与 AC 清单；引用上游请用 #序号。`,
+              ...verifierFinalGateLines,
               `- 若某条 AC 有明确结论，请按行输出：\`[ac:AC-01:passed] <核验摘要>\`（状态支持 passed / failed / limited）；`,
               `- 若发现实质缺陷，请在末尾单独一行输出：\`@<作者handle> [reject] <缺陷细节>\`；`,
               `- 若全部验证通过，请在末尾单独一行输出：\`[done] <简洁中文验收结论>\`。`
@@ -6612,6 +6904,7 @@ export class TeamOrchestratorService {
           : [
               `跨 CLI 协同板联动协议（省 Token 原则）：`,
               `- 总控已完成只读调研并给出「共享蓝图」与「接口契约」，请直接打开 targetFiles 精准修改，禁止无意义的全仓扫描。`,
+              ...implementerGateLines,
               `- 若遇到契约矛盾、路径缺失或需修改范围外共享文件而无法继续，请输出：\`@lead [blocked:tier_a|tier_b|tier_c] <阻断详情>\`（切勿自行猜测或越界强改）；`,
               `- 若确需向同组成员确认未定义契约，可在末尾单独一行输出：\`@<对方handle> [ask] <具体问题>\`；`,
               `- 如需同步契约变更，可输出：\`@<对方handle> [handoff] <关键契约>\`；`,

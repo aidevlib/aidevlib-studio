@@ -16,7 +16,7 @@ import type {
   TurnUsage
 } from '../../types.js'
 import {
-  buildAugmentedPath,
+  buildSpawnEnv,
   needsWindowsCmdShell,
   probeProviderBinary,
   resolveSafeSpawnCwd,
@@ -333,7 +333,7 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
     const safeCwd = resolveSafeSpawnCwd(cwd ?? tmpdir())
     const child = spawn(probe.executablePath, ['app-server'], {
       cwd: safeCwd,
-      env: { ...process.env, PATH: buildAugmentedPath() },
+      env: buildSpawnEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       shell: needsWindowsCmdShell(probe.executablePath)
@@ -385,7 +385,7 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
     const safeCwd = resolveSafeSpawnCwd(request.cwd)
     const child = spawn(probe.executablePath, ['app-server'], {
       cwd: safeCwd,
-      env: { ...process.env, PATH: buildAugmentedPath() },
+      env: buildSpawnEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       shell: needsWindowsCmdShell(probe.executablePath)

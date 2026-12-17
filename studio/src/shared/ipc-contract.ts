@@ -581,6 +581,10 @@ export interface TeamProjectSettings {
   verifyCommandTimeoutSec: number
   /** Extra instruction appended to lead prompts that may write files. Supports {specPath} {implPath} {acceptPath}. */
   leadPostEditInstruction: string | null
+  /** Repo-wide full gate commands (e.g. run-all.sh, mvn clean verify) run once in final verify step, forbidden in implement steps. */
+  finalGateCommands: string[]
+  /** In Eco cost profile, automatically merge consecutive/non-cyclic implement steps with the same capabilityTag. */
+  mergeSameCapabilityInEco: boolean
   updatedAt: number
 }
 
@@ -594,6 +598,8 @@ export interface UpdateTeamProjectSettingsInput {
   verifyCommandAllowPrefixes?: string[]
   verifyCommandTimeoutSec?: number
   leadPostEditInstruction?: string | null
+  finalGateCommands?: string[]
+  mergeSameCapabilityInEco?: boolean
 }
 
 export interface TeamRoleConfig {

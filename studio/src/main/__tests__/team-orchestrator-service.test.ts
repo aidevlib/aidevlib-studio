@@ -20,6 +20,7 @@ import {
   extractInlineTeamFlags,
   extractTeamPlanFromMarkdown,
   isSafeVerifyCommand,
+  mergeSameCapabilityImplementSteps,
   mergeTokenUsage,
   parseAcceptanceOutcomeDirectives,
   parseWorkerBoardDirectives,
@@ -900,6 +901,17 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
     expect(isSafeVerifyCommand('pnpm run typecheck')).toBe(true)
     expect(isSafeVerifyCommand('pnpm vitest run src/main/__tests__/auth.test.ts')).toBe(true)
     expect(isSafeVerifyCommand('cargo test')).toBe(true)
+    expect(
+      isSafeVerifyCommand(
+        'mvn -f dxaiflow-platform/pom.xml spotless:apply && mvn -f dxaiflow-platform/pom.xml -pl mod -am -DskipTests compile'
+      )
+    ).toBe(true)
+    expect(isSafeVerifyCommand('mvn deploy')).toBe(false)
+    expect(isSafeVerifyCommand('mvn compile && rm -rf /')).toBe(false)
+    expect(isSafeVerifyCommand('python3 tools/quality/checks/module_deps.py')).toBe(false)
+    expect(
+      isSafeVerifyCommand('python3 tools/quality/checks/module_deps.py', ['python3 tools/quality/'])
+    ).toBe(true)
     expect(isSafeVerifyCommand('rm -rf /')).toBe(false)
     expect(isSafeVerifyCommand('pnpm test && curl https://evil.test')).toBe(false)
 
@@ -1637,5 +1649,99 @@ describe('P2-C Triad Autopilot & Tiered Blocker Triage Engine', () => {
     expect(service.listProjectChangeLogs('proj_1')).toHaveLength(1)
 
     service.dispose()
+  })
+
+  it('merges same-capability implementer steps in Eco without introducing cycles, and persists gate tiering settings', () => {
+    const { root: dir } = makeTriadRepo()
+    const store = new TeamCollabStore(dir)
+    const defaults = store.getProjectSettings('proj_1')
+    expect(defaults.verifyCommandTimeoutSec).toBe(300)
+    expect(defaults.finalGateCommands).toEqual([])
+    expect(defaults.mergeSameCapabilityInEco).toBe(true)
+
+    const savedSettings = store.upsertProjectSettings({
+      projectId: 'proj_1',
+      finalGateCommands: [
+        'bash dxaiflow-platform/tools/quality/run-all.sh',
+        'mvn -f dxaiflow-platform/pom.xml clean verify -DskipTests'
+      ],
+      mergeSameCapabilityInEco: false
+    })
+    expect(savedSettings.finalGateCommands).toHaveLength(2)
+    expect(savedSettings.mergeSameCapabilityInEco).toBe(false)
+
+    const makeStep = (
+      id: string,
+      order: number,
+      capabilityTag: TeamPlanStep['capabilityTag'],
+      dependsOn: string[],
+      targetFiles: string[],
+      teamSlot: TeamPlanStep['teamSlot'] = 'implementer',
+      manualAction = false
+    ): TeamPlanStep => ({
+      id,
+      order,
+      title: `Step ${id}`,
+      description: `Do ${id}`,
+      roleKey: id,
+      roleName: id,
+      workerHandle: id,
+      capabilityTag,
+      teamSlot,
+      provider: 'antigravity',
+      modelId: null,
+      effort: 'medium',
+      dependsOn,
+      targetFiles,
+      verifyCommands: [`echo ${id}`],
+      acceptanceCriteria: `AC ${id}`,
+      manualAction,
+      enabled: true,
+      status: 'pending',
+      threadId: null,
+      workItemStepId: null,
+      summary: '',
+      error: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null,
+      changedFiles: []
+    })
+
+    // WF-PRO-3b shape: #1/#2/#3 backend -> #4 frontend -> #5 testing -> #6 docs
+    const wfSteps: TeamPlanStep[] = [
+      makeStep('step_1', 1, 'backend', [], ['api/A.java']),
+      makeStep('step_2', 2, 'backend', ['step_1'], ['wf/B.java']),
+      makeStep('step_3', 3, 'backend', ['step_1'], ['apv/C.java']),
+      makeStep('step_4', 4, 'frontend', ['step_2', 'step_3'], ['ui/D.tsx']),
+      makeStep('step_5', 5, 'testing', ['step_4'], ['accept.md'], 'tester'),
+      makeStep('step_6', 6, 'docs', ['step_5'], ['docs/E.md'])
+    ]
+    const merged = mergeSameCapabilityImplementSteps(wfSteps)
+    expect(merged.steps.map((s) => s.id)).toEqual(['step_1', 'step_4', 'step_5', 'step_6'])
+    expect(merged.steps[0]!.targetFiles).toEqual(['api/A.java', 'wf/B.java', 'apv/C.java'])
+    expect(merged.steps[0]!.dependsOn).toEqual([])
+    expect(merged.steps[1]!.dependsOn).toEqual(['step_1'])
+    expect(merged.steps.map((s) => s.order)).toEqual([1, 2, 3, 4])
+    expect(merged.mergedGroups).toHaveLength(1)
+
+    // Cyclic intermediate dependency: backend_1 -> frontend_1 -> backend_2 must NOT merge backend
+    const cyclicSteps: TeamPlanStep[] = [
+      makeStep('b1', 1, 'backend', [], ['a.java']),
+      makeStep('f1', 2, 'frontend', ['b1'], ['b.tsx']),
+      makeStep('b2', 3, 'backend', ['f1'], ['c.java'])
+    ]
+    const notMerged = mergeSameCapabilityImplementSteps(cyclicSteps)
+    expect(notMerged.steps.map((s) => s.id)).toEqual(['b1', 'f1', 'b2'])
+    expect(notMerged.mergedGroups).toHaveLength(0)
+
+    // Manual action & verifier steps are never merged
+    const mixedSteps: TeamPlanStep[] = [
+      makeStep('m1', 1, 'backend', [], ['a.java'], 'implementer', true),
+      makeStep('b1', 2, 'backend', [], ['b.java'], 'implementer', false),
+      makeStep('v1', 3, 'testing', ['b1'], ['accept.md'], 'tester', false),
+      makeStep('v2', 4, 'testing', ['b1'], ['report.md'], 'tester', false)
+    ]
+    expect(mergeSameCapabilityImplementSteps(mixedSteps).steps).toHaveLength(4)
   })
 })
