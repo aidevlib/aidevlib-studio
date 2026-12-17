@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest'
 import type { TurnItemRecord } from '@aidevlib/agent-chat-engine'
 import type { TurnShell } from '@/store/workbench-store'
 import {
+  MAX_TICK_GAP_PX,
+  MIN_TICK_GAP_PX,
   buildRulerMarks,
+  computeRulerTickGap,
   deriveMarkTitle,
   markdownToPlainSummary,
   summarizeReply
@@ -76,5 +79,21 @@ describe('summarizeReply', () => {
       i2: { kind: 'text', text: '这是回复' }
     }
     expect(summarizeReply(['i1', 'i2', 'missing'], (id) => items[id] as TurnItemRecord | undefined)).toBe('这是回复')
+  })
+})
+
+describe('computeRulerTickGap', () => {
+  it('returns an even integer clamped between MIN_TICK_GAP_PX and MAX_TICK_GAP_PX', () => {
+    expect(computeRulerTickGap(0, 10)).toBe(MAX_TICK_GAP_PX)
+    expect(computeRulerTickGap(600, 0)).toBe(MAX_TICK_GAP_PX)
+    expect(computeRulerTickGap(800, 10)).toBe(MAX_TICK_GAP_PX)
+
+    const mid = computeRulerTickGap(379, 45)
+    expect(mid).toBe(8)
+    expect(mid % 2).toBe(0)
+
+    const dense = computeRulerTickGap(400, 100)
+    expect(dense).toBe(MIN_TICK_GAP_PX)
+    expect(dense % 2).toBe(0)
   })
 })

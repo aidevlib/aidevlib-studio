@@ -73,6 +73,20 @@ export function markdownToPlainSummary(markdown: string, max = SUMMARY_MAX): str
   return truncate(plain, max)
 }
 
+export const MAX_TICK_GAP_PX = 10
+export const MIN_TICK_GAP_PX = 6
+
+/**
+ * Returns an even integer pixel height per tick so 2px bars always land on
+ * exact CSS pixel boundaries (preventing subpixel thinning in fullscreen).
+ */
+export function computeRulerTickGap(railHeight: number, markCount: number): number {
+  if (markCount <= 0 || railHeight <= 0) return MAX_TICK_GAP_PX
+  const rawFit = Math.floor(railHeight / markCount)
+  const evenFit = rawFit - (rawFit % 2)
+  return Math.max(MIN_TICK_GAP_PX, Math.min(MAX_TICK_GAP_PX, evenFit))
+}
+
 export function summarizeReply(
   itemIds: readonly string[],
   getItem: (id: string) => TurnItemRecord | undefined

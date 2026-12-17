@@ -1,14 +1,17 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { turnItemStore, type TurnShell } from '@/store/workbench-store'
 import { cn } from '@/lib/cn'
-import { buildRulerMarks, summarizeReply, type RulerMark } from './conversation-ruler-model'
+import {
+  buildRulerMarks,
+  computeRulerTickGap,
+  summarizeReply,
+  type RulerMark
+} from './conversation-ruler-model'
 
 const ANCHOR_ATTR = 'data-turn-anchor'
 /** Fraction of the viewport height used as the "reading line" for the active mark. */
 const READING_LINE = 0.3
 const RAIL_VERTICAL_INSET_PX = 56
-const MAX_TICK_GAP_PX = 10
-const MIN_TICK_GAP_PX = 4
 const JUMP_OFFSET_PX = 16
 const JUMP_LOCK_FALLBACK_MS = 900
 
@@ -172,11 +175,11 @@ export const ConversationRuler = memo(function ConversationRuler({
 
   const turnsById = useMemo(() => new Map(turns.map((t) => [t.id, t])), [turns])
 
-  const tickGap = useMemo(() => {
-    if (marks.length === 0) return MAX_TICK_GAP_PX
-    const fit = railHeight / marks.length
-    return Math.max(MIN_TICK_GAP_PX, Math.min(MAX_TICK_GAP_PX, fit))
-  }, [marks.length, railHeight])
+  const tickGap = useMemo(
+    () => computeRulerTickGap(railHeight, marks.length),
+    [marks.length, railHeight]
+  )
+  const navMaxHeight = railHeight > 0 ? railHeight - (railHeight % 2) : undefined
 
   const showHover = useCallback((index: number) => {
     const wrapper = wrapperRef.current
@@ -184,7 +187,9 @@ export const ConversationRuler = memo(function ConversationRuler({
     if (!wrapper || !button) return
     const w = wrapper.getBoundingClientRect()
     const b = button.getBoundingClientRect()
-    setHover({ index, y: b.top - w.top + b.height / 2 })
+    const rawY = b.top - w.top + b.height / 2
+    const clampedY = Math.min(Math.max(44, rawY), Math.max(44, w.height - 44))
+    setHover({ index, y: clampedY })
   }, [])
 
   const handleKeyDown = useCallback(
@@ -218,14 +223,14 @@ export const ConversationRuler = memo(function ConversationRuler({
   return (
     <div
       ref={wrapperRef}
-      className="pointer-events-none absolute top-1/2 left-2 z-10 -translate-y-1/2"
+      className="pointer-events-none absolute inset-y-0 left-2 z-10 flex items-center"
     >
       <nav
         aria-label="会话导航"
         onMouseLeave={() => setHover(null)}
         onKeyDown={handleKeyDown}
-        style={{ maxHeight: railHeight }}
-        className="pointer-events-auto flex flex-col overflow-y-auto opacity-60 transition-opacity duration-150 [scrollbar-width:none] hover:opacity-100 focus-within:opacity-100 [&::-webkit-scrollbar]:hidden"
+        style={navMaxHeight !== undefined ? { maxHeight: navMaxHeight } : undefined}
+        className="pointer-events-auto flex flex-col overflow-y-auto opacity-75 transition-opacity duration-150 [scrollbar-width:none] hover:opacity-100 focus-within:opacity-100 [&::-webkit-scrollbar]:hidden"
       >
         {marks.map((mark, i) => {
           const active = mark.turnId === activeId
@@ -248,7 +253,7 @@ export const ConversationRuler = memo(function ConversationRuler({
             >
               <span
                 className={cn(
-                  'block h-[1.5px] rounded-full transition-[width,background-color] duration-150 ease-[var(--motion-ease)]',
+                  'block h-[2px] rounded-full transition-[width,background-color] duration-150 ease-[var(--motion-ease)]',
                   active
                     ? 'w-5 bg-[var(--text-primary)]'
                     : hovered
