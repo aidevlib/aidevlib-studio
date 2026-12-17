@@ -218,7 +218,7 @@ export const ConversationRuler = memo(function ConversationRuler({
   return (
     <div
       ref={wrapperRef}
-      className="pointer-events-none absolute top-1/2 right-2 z-10 -translate-y-1/2"
+      className="pointer-events-none absolute top-1/2 left-2 z-10 -translate-y-1/2"
     >
       <nav
         aria-label="会话导航"
@@ -244,7 +244,7 @@ export const ConversationRuler = memo(function ConversationRuler({
               onBlur={() => setHover(null)}
               onClick={() => jumpTo(mark.turnId)}
               style={{ height: tickGap }}
-              className="group flex w-8 shrink-0 cursor-pointer items-center justify-end rounded-sm border-0 bg-transparent p-0 pr-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--focus-ring)]"
+              className="group flex w-8 shrink-0 cursor-pointer items-center justify-start rounded-sm border-0 bg-transparent p-0 pl-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--focus-ring)]"
             >
               <span
                 className={cn(
@@ -265,7 +265,7 @@ export const ConversationRuler = memo(function ConversationRuler({
         <div
           role="tooltip"
           style={{ top: hover.y }}
-          className="pointer-events-none absolute right-full mr-2 w-64 -translate-y-1/2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-3.5 py-2.5 shadow-[var(--shadow-popover)] transition-[top] duration-120 ease-[var(--motion-ease)]"
+          className="pointer-events-none absolute left-full ml-2 w-64 -translate-y-1/2 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-3.5 py-2.5 shadow-[var(--shadow-popover)] transition-[top] duration-120 ease-[var(--motion-ease)]"
         >
           <div className="flex items-baseline justify-between gap-3">
             <span className="min-w-0 truncate text-[13px] font-semibold text-[var(--text-primary)]">
