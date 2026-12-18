@@ -131,13 +131,15 @@ export function extractGuidedPlanMetadata(
   const normalizedPlan = planMarkdown.replace(/\r\n/g, '\n').trim()
   const lines = splitNonFencedLines(normalizedPlan)
 
-  let detectedTitle = explicitTitle?.trim() || ''
-  if (!detectedTitle) {
+  const firstNonGenericHeadingByLevel: { 1?: string; 2?: string; 3?: string } = {}
+  if (!explicitTitle?.trim()) {
     for (const { text, inFence } of lines) {
       if (inFence) continue
-      const heading = /^#{1,3}\s+(.+)$/.exec(text.trim())
-      if (!heading?.[1]) continue
-      const candidate = stripMarkdownDecorators(heading[1])
+      const heading = /^(#{1,3})\s+(.+)$/.exec(text.trim())
+      if (!heading?.[1] || !heading?.[2]) continue
+      const level = heading[1].length as 1 | 2 | 3
+      if (firstNonGenericHeadingByLevel[level]) continue
+      const candidate = stripMarkdownDecorators(heading[2])
       if (!candidate) continue
       if (
         GENERIC_SECTION_HEADINGS.has(candidate.toLowerCase()) ||
@@ -145,17 +147,34 @@ export function extractGuidedPlanMetadata(
       ) {
         continue
       }
-      detectedTitle = candidate
-      break
+      firstNonGenericHeadingByLevel[level] = candidate
     }
   }
-  if (!detectedTitle && requirementsMd?.trim()) {
-    const firstReq = requirementsMd
-      .replace(/\r\n/g, '\n')
-      .split('\n')
-      .map((l) => stripMarkdownDecorators(l.trim()))
-      .find((l) => l.length >= 2)
-    if (firstReq) detectedTitle = firstReq
+
+  let detectedTitle = explicitTitle?.trim() || ''
+  if (!detectedTitle) {
+    const h1 = firstNonGenericHeadingByLevel[1]
+    const lowerHeading = firstNonGenericHeadingByLevel[2] ?? firstNonGenericHeadingByLevel[3]
+    const firstReq = requirementsMd?.trim()
+      ? requirementsMd
+          .replace(/\r\n/g, '\n')
+          .split('\n')
+          .map((l) => stripMarkdownDecorators(l.trim()))
+          .find((l) => l.length >= 4)
+      : undefined
+    const isSubLayerHeading = Boolean(
+      lowerHeading &&
+        /^(?:代码层|数据层|配置层|存量数据|前端层|后端层|步骤\s*\d+|阶段\s*\d+|[一二三四五1-5][、.．)）])/.test(
+          lowerHeading
+        )
+    )
+    if (h1) {
+      detectedTitle = h1
+    } else if (isSubLayerHeading && firstReq) {
+      detectedTitle = firstReq
+    } else {
+      detectedTitle = lowerHeading ?? firstReq ?? ''
+    }
   }
   if (!detectedTitle) {
     const firstLine = lines
@@ -238,6 +257,12 @@ export function extractGuidedPlanMetadata(
         !token.startsWith('.coding/plans/')
       ) {
         targetFiles.add(token.replace(/^\.\//, ''))
+      } else if (
+        /^[A-Za-z][A-Za-z0-9_.-]*\.(?:ts|tsx|js|jsx|mjs|cjs|java|kt|py|go|rs|vue|svelte|css|scss|html|sql|xml|yaml|yml|toml|json|sh)$/.test(
+          token
+        )
+      ) {
+        targetFiles.add(token)
       }
     }
 

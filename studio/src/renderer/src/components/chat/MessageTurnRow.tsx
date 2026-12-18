@@ -245,6 +245,7 @@ export interface MessageTurnRowProps {
   turn: TurnShell
   isLatestAssistant: boolean
   isThreadRunning?: boolean
+  isPlanPromptReply?: boolean
   onCopyText: (text: string) => void
   onReusePrompt: (text: string) => void
   onRegenerate: (turnId: string) => void
@@ -488,6 +489,7 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   turn,
   isLatestAssistant,
   isThreadRunning,
+  isPlanPromptReply,
   onCopyText,
   onReusePrompt,
   onRegenerate,
@@ -515,7 +517,9 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
         .filter((item): item is TurnItemRecord => item?.kind === 'text' && item.text.length > 0)
         .map((item) => item.text)
         .join('\n\n')
-  const isPlanLikeReply = Boolean(finalAssistantMarkdown) && looksLikeImplementationPlan(finalAssistantMarkdown)
+  const isPlanLikeReply =
+    Boolean(finalAssistantMarkdown) &&
+    (Boolean(isPlanPromptReply) || looksLikeImplementationPlan(finalAssistantMarkdown))
   const isStartingGuidedPlan = startingGuidedPlanTurnId === turn.id
   const durationLabel = formatTurnDuration(turn.durationMs)
   const providerName = turn.provider ? PROVIDER_DISPLAY_NAMES[turn.provider] : null

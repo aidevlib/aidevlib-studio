@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   AlertTriangle,
   BookOpen,
@@ -77,6 +77,15 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [manualReplyDraft, setManualReplyDraft] = useState('')
   const [planRevisionDraft, setPlanRevisionDraft] = useState('')
+
+  const isLiveRunning = run.status === 'running' || run.status === 'planning'
+  const [nowTick, setNowTick] = useState(() => Date.now())
+  useEffect(() => {
+    if (!isLiveRunning) return
+    setNowTick(Date.now())
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [isLiveRunning])
 
   const statusMeta = TEAM_RUN_STATUS_META[run.status]
   const kindMeta = WORK_ITEM_KIND_TEAM_META[run.kind]
@@ -199,8 +208,8 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
       await respondGuidedTestCases({ runId: run.id, decision })
       showToast(
         decision === 'write'
-          ? '主控已开始并行编写测试用例，实施完成后自动汇合'
-          : '已确认跳过独立测试用例，实施与冒烟完成后将直接进入待验收',
+          ? '主控已开始并行编写测试用例，并已追加「独立验收」步骤'
+          : '已确认跳过测试用例（仅由实施端完成代码与冒烟测试）',
         'success'
       )
     } catch (err) {
@@ -304,6 +313,11 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
           <h3 className="mt-1.5 text-[14px] font-semibold leading-snug text-[var(--text-primary)]">
             {run.title}
           </h3>
+          {run.triadBundle?.implPath && (
+            <div className="mt-1 inline-flex max-w-full items-center rounded bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+              <span className="truncate">计划文件：{run.triadBundle.implPath}</span>
+            </div>
+          )}
           {run.summary && (
             <p className="mt-0.5 line-clamp-2 text-xs leading-relaxed text-[var(--text-secondary)]">
               {run.summary}
@@ -577,10 +591,10 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
               <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <div className="min-w-0 flex-1 text-xs">
                   <div className="font-medium text-[var(--text-primary)]">
-                    主控询问：实施端已按计划开始开发，是否同步编写测试用例？
+                    是否需要根据本次改动编写测试用例进行测试？
                   </div>
                   <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                    选「是」将在不中断编码的前提下由主控并行撰写测试用例，实施与冒烟完成后统一交测试端验收。
+                    选「是」将同步编写测试用例并追加独立测试验收；选「否」则不写测试用例，仅由实施端完成代码与冒烟测试。
                   </p>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -593,7 +607,7 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
                     {busyAction === 'guided-cases:write' && (
                       <Loader2 className="size-3.5 animate-spin" />
                     )}
-                    是，同步编写测试用例
+                    是，编写测试用例
                   </Button>
                   <Button
                     variant="ghost"
@@ -604,7 +618,7 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
                     {busyAction === 'guided-cases:skip' && (
                       <Loader2 className="size-3.5 animate-spin" />
                     )}
-                    否，跳过测试
+                    否，仅实施端冒烟
                   </Button>
                 </div>
               </div>
@@ -650,7 +664,7 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
 
             {run.guidedTestCases.status === 'skipped' && (
               <div className="text-xs text-[var(--text-secondary)]">
-                已跳过独立测试用例（实施与冒烟完成后将直接进入看板「待验收」）
+                已跳过测试用例（仅由实施端完成代码与冒烟测试）
               </div>
             )}
 
@@ -692,6 +706,9 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
                 ? `${run.guidedPlannerRole === 'implementer' ? '实施角色' : '主控角色'}正在依据主对话需求执行原生 Plan 并生成实施计划…`
                 : `规划总控（${PROVIDER_DISPLAY_NAMES[run.coordinatorProvider]} · ${formatShortModel(run.coordinatorModelId)}）正在只读分析仓库并拆解跨 CLI 实施步骤…`}
             </span>
+            <span className="shrink-0 font-mono text-[11px] text-[var(--text-tertiary)] tabular-nums">
+              已耗时 {formatDurationShort(Math.max(0, nowTick - run.createdAt))}
+            </span>
           </div>
           {run.flowKind === 'guided_plan' && run.guidedPlannerThreadId && (
             <Button
@@ -709,58 +726,89 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
       )}
       {run.status !== 'planning' && run.steps.length > 0 ? (
         <div className="divide-y divide-[var(--border-whisper)] border-t border-[var(--border-whisper)]">
-          {run.steps.map((step) => (
-            <div
-              key={step.id}
-              className={cn(
-                'flex items-center gap-2.5 px-4 py-2.5 text-xs transition-colors',
-                !step.enabled && 'opacity-45'
-              )}
-            >
-              <StepStatusIcon status={step.status} />
-              <span className="w-5 shrink-0 font-mono text-[11px] text-[var(--text-tertiary)]">
-                #{step.order}
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="truncate font-medium text-[var(--text-primary)]">
-                    {step.title}
-                  </span>
-                  {(step.roundCount ?? 1) > 1 && (
-                    <span className="shrink-0 rounded bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">
-                      第 {step.roundCount} 轮
+          {run.steps.map((step) => {
+            const elapsedMs =
+              step.status === 'running' && step.startedAt
+                ? Math.max(0, nowTick - step.startedAt)
+                : step.durationMs
+            const isDirectChatReuse = Boolean(step.threadId && step.threadId === run.sourceThreadId)
+            return (
+              <div
+                key={step.id}
+                className={cn(
+                  'flex items-center gap-2.5 px-4 py-2.5 text-xs transition-colors',
+                  !step.enabled && 'opacity-45'
+                )}
+              >
+                <StepStatusIcon status={step.status} />
+                <span className="w-5 shrink-0 font-mono text-[11px] text-[var(--text-tertiary)]">
+                  #{step.order}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate font-medium text-[var(--text-primary)]">
+                      {step.title}
                     </span>
-                  )}
-                  {step.manualAction && (
-                    <span className="shrink-0 rounded bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">
-                      需手动确认
-                    </span>
-                  )}
-                </div>
-                {step.targetFiles.length > 0 && (
-                  <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-tertiary)]">
-                    {step.targetFiles.slice(0, 3).join(' · ')}
-                    {step.targetFiles.length > 3 ? ` +${step.targetFiles.length - 3}` : ''}
+                    {isDirectChatReuse && (
+                      <span className="shrink-0 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
+                        当前会话直连
+                      </span>
+                    )}
+                    {(step.roundCount ?? 1) > 1 && (
+                      <span className="shrink-0 rounded bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">
+                        第 {step.roundCount} 轮
+                      </span>
+                    )}
+                    {step.manualAction && (
+                      <span className="shrink-0 rounded bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/20 dark:text-amber-300">
+                        需手动确认
+                      </span>
+                    )}
                   </div>
-                )}
-              </div>
+                  {step.status === 'completed' && step.summary.trim() ? (
+                    <div className="mt-0.5 truncate text-[11px] text-[var(--text-secondary)]">
+                      {step.summary.trim()}
+                    </div>
+                  ) : step.targetFiles.length > 0 ? (
+                    <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--text-tertiary)]">
+                      {step.targetFiles.slice(0, 3).join(' · ')}
+                      {step.targetFiles.length > 3 ? ` +${step.targetFiles.length - 3}` : ''}
+                    </div>
+                  ) : null}
+                </div>
 
-              <div className="flex shrink-0 items-center gap-1.5">
-                {step.workerHandle && (
-                  <span className="rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--text-primary)]">
-                    @{step.workerHandle}
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {elapsedMs != null && (elapsedMs > 0 || step.status === 'running') && (
+                    <span className="font-mono text-[11px] text-[var(--text-tertiary)] tabular-nums">
+                      {formatDurationShort(elapsedMs)}
+                    </span>
+                  )}
+                  {step.threadId && !isDirectChatReuse && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-2 text-[11px]"
+                      onClick={() => void handleOpenStepThread(step.threadId!)}
+                    >
+                      {step.status === 'running' ? '查看实时输出' : '查看会话'}
+                    </Button>
+                  )}
+                  {step.workerHandle && (
+                    <span className="rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--text-primary)]">
+                      @{step.workerHandle}
+                    </span>
+                  )}
+                  <span className="rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
+                    {step.roleName}
                   </span>
-                )}
-                <span className="rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
-                  {step.roleName}
-                </span>
-                <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-hover)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
-                  <ProviderIcon provider={step.provider} className="size-3 shrink-0" />
-                  <span className="max-w-[110px] truncate">{formatShortModel(step.modelId)}</span>
-                </span>
+                  <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-hover)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]">
+                    <ProviderIcon provider={step.provider} className="size-3 shrink-0" />
+                    <span className="max-w-[110px] truncate">{formatShortModel(step.modelId)}</span>
+                  </span>
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
       ) : null}
 

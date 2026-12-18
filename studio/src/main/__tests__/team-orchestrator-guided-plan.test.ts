@@ -150,10 +150,11 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
       onWorkEvent: () => {}
     })
 
-    // 1. User triggers `/dev` from main chat -> coordinator executes Plan mode
+    // 1. User triggers `/dev --by=lead` from main chat -> coordinator executes Plan mode
     const planningRun = await service.startGuidedDev({
       projectId: 'proj_1',
       sourceThreadId: mainChat.id,
+      plannerRole: 'coordinator',
       supplement: '优先确保大列表不阻塞主进程'
     })
 
@@ -203,7 +204,8 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
     expect(awaitingApproval.status).toBe('awaiting_run')
     expect(awaitingApproval.guidedPlanRevisionCount).toBe(1)
     expect(awaitingApproval.guidedTestCases).toBeNull()
-    expect(awaitingApproval.steps).toHaveLength(2)
+    expect(awaitingApproval.steps).toHaveLength(1)
+    expect(awaitingApproval.steps[0]?.id).toBe('step_impl')
     expect(awaitingApproval.triadBundle?.specPath).toBeTruthy()
     expect(awaitingApproval.triadBundle?.implPath).toBeTruthy()
     expect(existsSync(join(repoDir, awaitingApproval.triadBundle!.specPath!))).toBe(true)
@@ -275,13 +277,15 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
       persistPreference: false
     })
 
-    // 5. While implementer runs, user answers YES to write test cases -> coordinator runs read-only in parallel
+    // 5. While implementer runs, user answers YES to write test cases -> coordinator runs read-only in parallel & step_verify is appended
     const afterWriteChoice = await service.respondGuidedTestCases({
       runId: started.id,
       decision: 'write',
       note: '重点测大文件超时与编码'
     })
     expect(afterWriteChoice?.guidedTestCases?.status).toBe('writing')
+    expect(afterWriteChoice?.steps).toHaveLength(2)
+    expect(afterWriteChoice?.steps.find((s) => s.stepKind === 'verify')).toBeTruthy()
 
     const tcTurn = harness.sentTurns[3]!
     expect(tcTurn).toMatchObject({
@@ -370,7 +374,7 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
     service.dispose()
   })
 
-  it('allows implementer to run Plan mode (--by=impl) and reuses the exact same thread without clearing context on launch', async () => {
+  it('defaults /dev to implementer Plan mode, reuses the exact same thread, and never inherits read_only on implement launch', async () => {
     const dataDir = makeDir()
     const repoDir = makeDir()
     const store = new TeamCollabStore(dataDir)
@@ -378,9 +382,14 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
     seedProjectRoles(harness, store)
     store.upsertProjectSettings({
       projectId: 'proj_1',
-      guidedPlannerRole: 'implementer',
       planStorageMode: 'db_only',
       defaultExecutionMode: 'confirm'
+    })
+    harness.engine.getEffectiveProjectPreference = () => ({
+      provider: 'claude',
+      modelId: 'claude-opus-4-6',
+      effort: 'high',
+      permissionMode: 'read_only'
     })
 
     const service = new TeamOrchestratorService({
@@ -433,11 +442,12 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
     )
     expect(existsSync(join(repoDir, '.coding', 'plans'))).toBe(false)
 
-    // User approves plan -> implementer launches in THE EXACT SAME THREAD in write mode without clearing context!
+    // User approves plan -> implementer launches in THE EXACT SAME THREAD in write mode (auto, never read_only) without clearing context!
     await service.approveAndRunTeamPlan(awaitingApproval.id)
     const implExecTurn = harness.sentTurns[1]!
     expect(implExecTurn.threadId).toBe(planningRun.guidedPlannerThreadId)
     expect(implExecTurn.executionMode).toBe('default')
+    expect(implExecTurn.permissionMode).toBe('auto')
     expect(implExecTurn.text).toContain('核实通过')
     expect(harness.clearedThreads).not.toContain(planningRun.guidedPlannerThreadId!)
 
@@ -474,9 +484,11 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
       planMarkdown: '# 修复分页闪烁\n\n- [ ] 保持页码受控'
     })
 
-    // db_only writes NO files into .coding/plans/
+    // db_only writes NO files into .coding/plans/ and starts with only 1 step
     expect(run.planStorageMode).toBe('db_only')
     expect(run.triadBundle).toBeNull()
+    expect(run.steps).toHaveLength(1)
+    expect(run.steps[0]?.stepKind).toBe('implement')
     expect(existsSync(join(repoDir, '.coding', 'plans'))).toBe(false)
     expect(harness.specPackages.get(run.specPackageId!)).toBeTruthy()
 
@@ -552,9 +564,79 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
 
     const skippedFinished = service.getTeamRun(runSkip.id)!
     expect(skippedFinished.status).toBe('completed')
-    expect(skippedFinished.steps.find((s) => s.stepKind === 'verify')?.status).toBe('skipped')
+    expect(skippedFinished.steps).toHaveLength(1)
+    expect(skippedFinished.steps.find((s) => s.stepKind === 'verify')).toBeUndefined()
+    expect(skippedFinished.verifyOutcome).toBe('unverified')
     expect(harness.workItems.get(runSkip.workItemId!)?.status).toBe('in_review')
     expect(harness.specPackages.get(runSkip.specPackageId!)?.stage).toBe('testing')
+
+    service.dispose()
+  })
+
+  it('reuses idle matching sourceThread directly on startGuidedPlanRun and deduplicates planMarkdown on cold-start', async () => {
+    const dataDir = makeDir()
+    const repoDir = makeDir()
+    const store = new TeamCollabStore(dataDir)
+    const harness = createMockEngine(repoDir)
+    seedProjectRoles(harness, store)
+
+    // Matching provider (codex == implementer) & idle -> reuses hot sourceThreadId directly!
+    const hotChat = harness.engine.createThread({
+      projectId: 'proj_1',
+      title: 'Plan 会话',
+      provider: 'codex',
+      modelId: 'gpt-5-codex',
+      effort: 'high',
+      permissionMode: 'read_only',
+      threadKind: 'chat'
+    })
+
+    const service = new TeamOrchestratorService({
+      engine: harness.engine,
+      store,
+      gitService: {
+        getHeadCommit: vi.fn().mockResolvedValue('base_hot_1'),
+        getWorkingDiffStats: vi.fn().mockResolvedValue([])
+      },
+      onTeamEvent: () => {},
+      onWorkEvent: () => {}
+    })
+
+    const hotRun = await service.startGuidedPlanRun({
+      projectId: 'proj_1',
+      sourceThreadId: hotChat.id,
+      planMarkdown: '# 热会话直连计划\n\n- [ ] 修改 `ProjectServiceImpl.java`'
+    })
+
+    expect(hotRun.steps).toHaveLength(1)
+    expect(hotRun.steps[0]?.threadId).toBe(hotChat.id)
+    const hotTurn = harness.sentTurns[0]!
+    expect(hotTurn.threadId).toBe(hotChat.id)
+    expect(hotTurn.permissionMode).toBe('auto')
+    expect(hotTurn.displayText).toContain('按此计划启动实施')
+    expect(harness.clearedThreads).not.toContain(hotChat.id)
+
+    // Non-matching provider -> cold-starts a fresh thread with deduplicated planMarkdown
+    const otherChat = harness.engine.createThread({
+      projectId: 'proj_1',
+      title: '跨 Provider 会话',
+      provider: 'claude',
+      modelId: 'opus',
+      effort: 'high',
+      threadKind: 'chat'
+    })
+    const uniqueMarker = 'UNIQUE_PLAN_MARKER_98765'
+    const coldRun = await service.startGuidedPlanRun({
+      projectId: 'proj_1',
+      sourceThreadId: otherChat.id,
+      planMarkdown: `# 冷启动精简计划\n\n- [ ] ${uniqueMarker}`
+    })
+
+    expect(coldRun.steps[0]?.threadId).not.toBe(otherChat.id)
+    const coldTurn = harness.sentTurns[1]!
+    expect(coldTurn.threadId).not.toBe(otherChat.id)
+    expect(coldTurn.permissionMode).toBe('auto')
+    expect(coldTurn.text.split(uniqueMarker).length - 1).toBe(1)
 
     service.dispose()
   })

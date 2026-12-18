@@ -96,8 +96,8 @@ const WORKBENCH_SLASH_COMMANDS: readonly SlashCommandItem[] = [
   },
   {
     name: 'dev',
-    description: '需求定稿后转入多角色规划：角色用 Plan 模式出实施计划并同步项目管理，核实后启动实施',
-    inputHint: '[--by=lead|--by=impl] [--auto] [补充要求，留空则自动读取当前对话]',
+    description: '默认由实施端在原生 Plan 模式出计划文件，核实后同会话直接实施，按需选择是否编写测试用例',
+    inputHint: '[--by=impl|--by=lead] [--auto] [补充要求，留空则自动读取当前对话]',
     category: 'workbench',
     source: 'workbench'
   },
@@ -162,8 +162,8 @@ const QUICK_FLAG_OPTIONS: Readonly<
   do: [{ flag: '--plan', label: '--plan 先只读预检' }],
   fix: [{ flag: '--plan', label: '--plan 先只读定位' }],
   dev: [
+    { flag: '--by=impl', label: '--by=impl 实施出计划（默认）' },
     { flag: '--by=lead', label: '--by=lead 主控出计划' },
-    { flag: '--by=impl', label: '--by=impl 实施出计划' },
     { flag: '--auto', label: '--auto 测前自动开测' },
     { flag: '--confirm', label: '--confirm 测前确认' }
   ],

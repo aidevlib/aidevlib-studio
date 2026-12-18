@@ -1315,6 +1315,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       thread?.permissionMode ?? draftPerm ?? projectPref?.permissionMode ?? settings.defaultPermissionMode ?? 'auto'
 
     const trimmedDisplay = displayText?.trim()
+    const isNativePlanTurn = /^\/plan(?:\s|$)/i.test(trimmed)
     await window.workbenchApi.sendTurn({
       threadId: activeThreadId,
       text: trimmed,
@@ -1323,7 +1324,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       provider: thread?.provider,
       modelId: thread?.modelId,
       effort: thread?.effort,
-      permissionMode: effectivePermissionMode
+      permissionMode: effectivePermissionMode,
+      ...(isNativePlanTurn ? { executionMode: 'plan' as const } : {})
     })
     const sentThreadId = activeThreadId
     set((s) => {

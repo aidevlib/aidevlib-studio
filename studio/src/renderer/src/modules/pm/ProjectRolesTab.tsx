@@ -1359,7 +1359,7 @@ export function ProjectRolesTab({
   const deterministicGateEnabled = teamProjectSettings?.enableDeterministicGate ?? true
   const tokenBudgetSoftLimit = teamProjectSettings?.tokenBudgetSoftLimit ?? null
   const planStorageMode: TeamPlanStorageMode = teamProjectSettings?.planStorageMode ?? 'repo_and_db'
-  const guidedPlannerRole: GuidedPlannerRole = teamProjectSettings?.guidedPlannerRole ?? 'coordinator'
+  const guidedPlannerRole: GuidedPlannerRole = teamProjectSettings?.guidedPlannerRole ?? 'implementer'
 
   const handleExecutionModeChange = async (nextMode: TeamExecutionMode): Promise<void> => {
     if (!scopeProjectId || nextMode === executionMode) return
@@ -1694,8 +1694,8 @@ export function ProjectRolesTab({
                   }
                 >
                   <TabsList size="sm" variant="pill">
+                    <TabsTab value="implementer">实施端出 Plan（推荐）</TabsTab>
                     <TabsTab value="coordinator">主控出 Plan</TabsTab>
-                    <TabsTab value="implementer">实施端出 Plan</TabsTab>
                   </TabsList>
                 </Tabs>
               </div>

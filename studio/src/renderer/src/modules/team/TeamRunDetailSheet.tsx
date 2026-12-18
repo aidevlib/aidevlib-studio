@@ -433,8 +433,8 @@ function TeamRunDetailContent({
       await respondGuidedTestCases({ runId: run.id, decision })
       showToast(
         decision === 'write'
-          ? '主控已开始并行编写测试用例'
-          : '已跳过独立测试用例，实施与冒烟完成后将直接进入待验收',
+          ? '主控已开始并行编写测试用例，并已追加「独立验收」步骤'
+          : '已跳过测试用例（仅由实施端完成代码与冒烟测试）',
         'success'
       )
     } catch (err) {
@@ -1391,10 +1391,10 @@ function TeamRunDetailContent({
                     <div className="flex flex-wrap items-center justify-between gap-2.5">
                       <div className="min-w-0 flex-1 text-xs">
                         <div className="font-medium text-[var(--text-primary)]">
-                          主控询问：实施端已按计划开发，是否同步编写验收测试用例？
+                          是否需要根据本次改动编写测试用例进行测试？
                         </div>
                         <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                          实施期间可同步撰写测试用例，待实施与冒烟完成后统一交测试端验收。
+                          选「是」将同步编写测试用例并追加独立测试验收；选「否」则不写测试用例，仅由实施端完成代码与冒烟测试。
                         </p>
                       </div>
                       <div className="flex shrink-0 items-center gap-2">
@@ -1404,7 +1404,7 @@ function TeamRunDetailContent({
                           disabled={busyAction !== null}
                           onClick={() => void handleRespondGuidedTestCases('write')}
                         >
-                          是，同步编写测试用例
+                          是，编写测试用例
                         </Button>
                         <Button
                           variant="ghost"
@@ -1412,7 +1412,7 @@ function TeamRunDetailContent({
                           disabled={busyAction !== null}
                           onClick={() => void handleRespondGuidedTestCases('skip')}
                         >
-                          否，跳过测试
+                          否，仅实施端冒烟
                         </Button>
                       </div>
                     </div>
@@ -1465,7 +1465,7 @@ function TeamRunDetailContent({
                   )}
                   {run.guidedTestCases.status === 'skipped' && (
                     <div className="text-xs text-[var(--text-secondary)]">
-                      已跳过独立测试用例（实施与冒烟完成后将直接进入看板「待验收」）
+                      已跳过测试用例（仅由实施端完成代码与冒烟测试）
                     </div>
                   )}
                   {run.guidedTestCases.status === 'failed' && (

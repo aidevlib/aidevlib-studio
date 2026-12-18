@@ -110,6 +110,22 @@ export function ChatStage({
     return items
   }, [activeTurns, threadTeamRuns])
 
+  const planPromptAssistantTurnIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (let i = 1; i < activeTurns.length; i++) {
+      const curr = activeTurns[i]
+      const prev = activeTurns[i - 1]
+      if (
+        curr?.role === 'assistant' &&
+        prev?.role === 'user' &&
+        /^\/plan(?:\s|$)/i.test((prev.userText ?? '').trim())
+      ) {
+        ids.add(curr.id)
+      }
+    }
+    return ids
+  }, [activeTurns])
+
   const activeProject = activeProjectId
     ? (projects.find((p) => p.id === activeProjectId) ?? null)
     : null
@@ -488,6 +504,7 @@ export function ChatStage({
                 turn={entry.turn}
                 isLatestAssistant={entry.turn.id === lastAssistantId}
                 isThreadRunning={Boolean(activeThreadId && runningThreads[activeThreadId])}
+                isPlanPromptReply={planPromptAssistantTurnIds.has(entry.turn.id)}
                 onCopyText={handleCopyText}
                 onReusePrompt={handleReusePrompt}
                 onRegenerate={handleRegenerate}

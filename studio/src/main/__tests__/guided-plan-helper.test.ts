@@ -252,4 +252,27 @@ describe('guided-plan-helper', () => {
     expect(testCasesPrompt).toContain('重点测中文表头')
     expect(testCasesPrompt).toContain('.coding/plans/export-accept.md')
   })
+
+  it('prefers H1 over H2/H3, avoids sub-layer headings when requirements exist, and extracts standalone source filenames', () => {
+    const h1Plan = [
+      '## 局部细节',
+      '### 子模块',
+      '# 统一类别字母解析方案',
+      '- [ ] 修改 `ProjectServiceImpl.java`'
+    ].join('\n')
+    const h1Meta = extractGuidedPlanMetadata(h1Plan, '修复类别字母解析')
+    expect(h1Meta.title).toBe('统一类别字母解析方案')
+    expect(h1Meta.targetFiles).toContain('ProjectServiceImpl.java')
+
+    const subLayerPlan = [
+      '### 代码层：统一类别字母解析（必须）',
+      '- [ ] 调整 `ProjectServiceImpl.java` 与 `tools/sql/fix_prod.sql`'
+    ].join('\n')
+    const subLayerMeta = extractGuidedPlanMetadata(
+      subLayerPlan,
+      '修复 ProjectServiceImpl 中类别字母解析不一致问题'
+    )
+    expect(subLayerMeta.title).toBe('修复 ProjectServiceImpl 中类别字母解析不一致问题')
+    expect(subLayerMeta.targetFiles).toEqual(['ProjectServiceImpl.java', 'tools/sql/fix_prod.sql'])
+  })
 })

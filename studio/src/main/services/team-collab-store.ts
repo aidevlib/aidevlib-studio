@@ -81,7 +81,7 @@ export function normalizePlanStorageMode(raw: unknown): TeamPlanStorageMode {
 }
 
 export function normalizeGuidedPlannerRole(raw: unknown): GuidedPlannerRole {
-  return raw === 'implementer' ? 'implementer' : 'coordinator'
+  return raw === 'coordinator' ? 'coordinator' : 'implementer'
 }
 
 const MAX_STORED_RUNS = 200
@@ -203,7 +203,7 @@ export class TeamCollabStore {
       mergeSameCapabilityInEco: true,
       singleImplementer: true,
       planStorageMode: 'repo_and_db',
-      guidedPlannerRole: 'coordinator',
+      guidedPlannerRole: 'implementer',
       updatedAt: 0
     }
   }
