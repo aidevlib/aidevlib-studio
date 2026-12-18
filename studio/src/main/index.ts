@@ -333,6 +333,8 @@ void app.whenReady().then(() => {
     }
   })
 
+  const teamStore = new TeamCollabStore(dataDir)
+
   taskExecutionService = new TaskExecutionService({
     engine,
     gitService: {
@@ -341,6 +343,7 @@ void app.whenReady().then(() => {
       commitProjectChanges
     },
     planSyncService,
+    listTeamRoleConfigs: (projectId) => teamStore.listRoleConfigs(projectId),
     onWorkEvent: emitWorkEvent,
     importPlanFile: (projectId, relPath, options) => {
       if (!engine || !planSyncService) {
@@ -376,6 +379,7 @@ void app.whenReady().then(() => {
 
   pmWorkflowService = new PmWorkflowService({
     engine,
+    listTeamRoleConfigs: (projectId) => teamStore.listRoleConfigs(projectId),
     onPmEvent: emitPmEvent,
     onWorkEvent: emitWorkEvent
   })
@@ -391,7 +395,6 @@ void app.whenReady().then(() => {
     getPrototype: (prototypeId) => engine?.getPrototype(prototypeId) ?? null
   })
 
-  const teamStore = new TeamCollabStore(dataDir)
   teamOrchestratorService = new TeamOrchestratorService({
     engine,
     store: teamStore,

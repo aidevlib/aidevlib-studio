@@ -108,6 +108,8 @@ describe('composer-token-nodes', () => {
     const cases = [
       '/do --plan 新增导出 CSV 功能 @src/App.tsx',
       '/fix --plan 修复列表白屏',
+      '/dev --by=impl --auto 重点兼容旧接口',
+      '/dev 补充约束',
       '/spec run --auto INT-1a',
       '/spec 开放平台架构设计',
       '/log 完成登录弹窗优化',
@@ -150,6 +152,24 @@ describe('composer-token-nodes', () => {
       command: 'fix',
       preflight: false,
       prompt: '列表闪烁报错'
+    })
+    // Studio MUST NEVER hijack native Agent `/plan`
+    expect(parseWorkbenchCommandInput('/plan 梳理订单导出需求')).toBeNull()
+    expect(parseWorkbenchCommandInput('/plan')).toBeNull()
+    expect(parseWorkbenchCommandInput('/dev')).toEqual({
+      command: 'dev',
+      supplement: ''
+    })
+    expect(parseWorkbenchCommandInput('/dev --by=impl --auto 重点兼容旧接口')).toEqual({
+      command: 'dev',
+      plannerRole: 'implementer',
+      executionMode: 'auto',
+      supplement: '重点兼容旧接口'
+    })
+    expect(parseWorkbenchCommandInput('/dev --by=lead 补充性能要求')).toEqual({
+      command: 'dev',
+      plannerRole: 'coordinator',
+      supplement: '补充性能要求'
     })
     expect(parseWorkbenchCommandInput('/spec run --auto INT-1a')).toEqual({
       command: 'spec',

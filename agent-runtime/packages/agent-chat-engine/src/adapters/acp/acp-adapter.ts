@@ -74,6 +74,14 @@ const ACP_LAUNCH_CONFIGS: Readonly<Record<AcpProviderLaunchConfig['providerId'],
         contextWindow: 1_000_000
       },
       {
+        id: 'gemini-4-hydrogen',
+        label: 'Gemini 4 Hydrogen',
+        provider: 'antigravity',
+        efforts: EFFORT_ORDER.map((v) => ({ value: v, label: EFFORT_LABELS[v] })),
+        defaultEffort: 'high',
+        contextWindow: 1_000_000
+      },
+      {
         id: 'claude-opus-5-5',
         label: 'Claude Opus 5.5',
         provider: 'antigravity',
@@ -525,6 +533,108 @@ function extractToolOutput(rawOutput: unknown, content: unknown): string | undef
   return undefined
 }
 
+export interface AcpModelEffortSessionState {
+  sessionId: string
+  hasModelConfigOption: boolean
+  hasThoughtLevelOption: boolean
+  lastAppliedModel: string | null
+  lastAppliedEffort: EffortLevel | null
+  peer: {
+    request(method: string, params: unknown, timeoutMs?: number | null): Promise<unknown>
+  }
+}
+
+export async function applyAcpModelAndEffort(args: {
+  providerId: ProviderId
+  session: AcpModelEffortSessionState
+  modelId: string | null
+  effort: EffortLevel | null
+  catalog: readonly ModelOption[]
+}): Promise<void> {
+  const { providerId, session, modelId, effort, catalog } = args
+  if (!modelId && !effort) return
+
+  const modelEntry = modelId ? catalog.find((m) => m.id === modelId) : undefined
+  const modelChanged = Boolean(modelId && session.lastAppliedModel !== modelId)
+  const effortChanged = Boolean(effort && session.lastAppliedEffort !== effort)
+  const wireModelChangedViaEffort = Boolean(
+    !session.hasModelConfigOption &&
+      modelId &&
+      effortChanged &&
+      effort &&
+      modelEntry?.wireModelByEffort?.[effort]
+  )
+
+  if (modelId && (modelChanged || wireModelChangedViaEffort)) {
+    let modelApplied = false
+    if (session.hasModelConfigOption) {
+      try {
+        await session.peer.request(
+          'session/set_config_option',
+          { sessionId: session.sessionId, configId: 'model', value: modelId },
+          10_000
+        )
+        modelApplied = true
+      } catch (configErr) {
+        const wireModelId = (effort && modelEntry?.wireModelByEffort?.[effort]) || modelId
+        try {
+          await session.peer.request(
+            'session/set_model',
+            { sessionId: session.sessionId, modelId: wireModelId },
+            10_000
+          )
+          modelApplied = true
+        } catch (fallbackErr) {
+          console.warn(
+            `[acp:${providerId}] Failed to switch model to "${modelId}" (fallback "${wireModelId}"):`,
+            fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+            '| set_config_option error:',
+            configErr instanceof Error ? configErr.message : String(configErr)
+          )
+        }
+      }
+    } else {
+      const wireModelId = (effort && modelEntry?.wireModelByEffort?.[effort]) || modelId
+      try {
+        await session.peer.request(
+          'session/set_model',
+          { sessionId: session.sessionId, modelId: wireModelId },
+          10_000
+        )
+        modelApplied = true
+      } catch (err) {
+        console.warn(
+          `[acp:${providerId}] Failed to set model "${wireModelId}":`,
+          err instanceof Error ? err.message : String(err)
+        )
+      }
+    }
+
+    if (modelApplied) {
+      session.lastAppliedModel = modelId
+      if (!session.hasThoughtLevelOption && effort) {
+        session.lastAppliedEffort = effort
+      }
+    }
+  }
+
+  if (session.hasThoughtLevelOption && effort && effortChanged) {
+    try {
+      await session.peer.request(
+        'session/set_config_option',
+        { sessionId: session.sessionId, configId: 'thought_level', value: effort },
+        10_000
+      )
+      session.lastAppliedEffort = effort
+    } catch (err) {
+      console.warn(
+        `[acp:${providerId}] Failed to set thought_level "${effort}":`,
+        err instanceof Error ? err.message : String(err)
+      )
+    }
+  }
+}
+
 export class AcpAgentAdapter implements StructuredAgentAdapter {
   readonly providerId: AcpProviderLaunchConfig['providerId']
   private readonly config: AcpProviderLaunchConfig
@@ -906,47 +1016,13 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     modelId: string | null,
     effort: EffortLevel | null
   ): Promise<void> {
-    if (!modelId && !effort) return
-    if (session.lastAppliedModel === modelId && session.lastAppliedEffort === effort) {
-      return
-    }
-
-    const catalog = this.cachedModels ?? this.config.fallbackModels
-    const modelEntry = modelId ? catalog.find((m) => m.id === modelId) : undefined
-
-    if (session.hasModelConfigOption && modelId) {
-      try {
-        await session.peer.request(
-          'session/set_config_option',
-          { sessionId: session.sessionId, configId: 'model', value: modelId },
-          10_000
-        )
-      } catch {
-        // Fallback to legacy session/set_model below
-        const wireModelId =
-          (effort && modelEntry?.wireModelByEffort?.[effort]) || modelId
-        await session.peer
-          .request('session/set_model', { sessionId: session.sessionId, modelId: wireModelId }, 10_000)
-          .catch(() => {})
-      }
-      if (session.hasThoughtLevelOption && effort) {
-        await session.peer
-          .request(
-            'session/set_config_option',
-            { sessionId: session.sessionId, configId: 'thought_level', value: effort },
-            10_000
-          )
-          .catch(() => {})
-      }
-    } else if (modelId) {
-      const wireModelId = (effort && modelEntry?.wireModelByEffort?.[effort]) || modelId
-      await session.peer
-        .request('session/set_model', { sessionId: session.sessionId, modelId: wireModelId }, 10_000)
-        .catch(() => {})
-    }
-
-    session.lastAppliedModel = modelId
-    session.lastAppliedEffort = effort
+    await applyAcpModelAndEffort({
+      providerId: this.providerId,
+      session,
+      modelId,
+      effort,
+      catalog: this.cachedModels ?? this.config.fallbackModels
+    })
   }
 
   private async applyExecutionMode(

@@ -1,7 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type {
+  GuidedPlannerRole,
   ProjectChangeLogRecord,
+  TeamPlanStorageMode,
   TeamProjectSettings,
   TeamRoleConfig,
   TeamRoleSlot,
@@ -72,6 +74,14 @@ export function normalizeLeadPostEditInstruction(raw: unknown): string | null {
   const trimmed = raw.trim()
   if (!trimmed) return null
   return trimmed.slice(0, MAX_LEAD_POST_EDIT_INSTRUCTION_CHARS)
+}
+
+export function normalizePlanStorageMode(raw: unknown): TeamPlanStorageMode {
+  return raw === 'db_only' ? 'db_only' : 'repo_and_db'
+}
+
+export function normalizeGuidedPlannerRole(raw: unknown): GuidedPlannerRole {
+  return raw === 'implementer' ? 'implementer' : 'coordinator'
 }
 
 const MAX_STORED_RUNS = 200
@@ -174,6 +184,8 @@ export class TeamCollabStore {
         finalGateCommands: normalizeFinalGateCommands(existing.finalGateCommands),
         mergeSameCapabilityInEco: existing.mergeSameCapabilityInEco ?? true,
         singleImplementer: existing.singleImplementer ?? true,
+        planStorageMode: normalizePlanStorageMode(existing.planStorageMode),
+        guidedPlannerRole: normalizeGuidedPlannerRole(existing.guidedPlannerRole),
         updatedAt: existing.updatedAt ?? 0
       }
     }
@@ -190,6 +202,8 @@ export class TeamCollabStore {
       finalGateCommands: [],
       mergeSameCapabilityInEco: true,
       singleImplementer: true,
+      planStorageMode: 'repo_and_db',
+      guidedPlannerRole: 'coordinator',
       updatedAt: 0
     }
   }
@@ -240,6 +254,14 @@ export class TeamCollabStore {
         input.singleImplementer !== undefined
           ? Boolean(input.singleImplementer)
           : existing.singleImplementer,
+      planStorageMode:
+        input.planStorageMode !== undefined
+          ? normalizePlanStorageMode(input.planStorageMode)
+          : existing.planStorageMode,
+      guidedPlannerRole:
+        input.guidedPlannerRole !== undefined
+          ? normalizeGuidedPlannerRole(input.guidedPlannerRole)
+          : existing.guidedPlannerRole,
       updatedAt: Date.now()
     }
     this.state.projectSettings = [
@@ -361,6 +383,15 @@ export class TeamCollabStore {
           ...run,
           status: run.status === 'planning' ? 'failed' : 'awaiting_run',
           pendingApproval: null,
+          ...(run.guidedTestCases?.status === 'writing'
+            ? {
+                guidedTestCases: {
+                  ...run.guidedTestCases,
+                  status: 'failed' as const,
+                  error: '应用重启导致测试用例编写中断，可重试或跳过'
+                }
+              }
+            : {}),
           error:
             run.status === 'planning'
               ? '应用重启导致规划中断，可重新发起 /team 规划'

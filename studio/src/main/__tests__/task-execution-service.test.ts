@@ -4,12 +4,17 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type {
+  AppSettings,
   ChangedFileStat,
   CreateEntityLinkInput,
+  EffortLevel,
   EngineStreamEvent,
   EntityLinkRecord,
+  PermissionMode,
   PlanRecord,
   ProjectRecord,
+  ProjectRoleRecord,
+  ProviderId,
   SendTurnInput,
   ThreadKind,
   ThreadRecord,
@@ -18,7 +23,12 @@ import type {
   WorkItemRecord,
   WorkItemStatus
 } from '@aidevlib/agent-chat-engine'
-import type { CandidatePlanFile, PlanSyncResult, WorkSyncEvent } from '../../shared/ipc-contract'
+import type {
+  CandidatePlanFile,
+  PlanSyncResult,
+  TeamRoleConfig,
+  WorkSyncEvent
+} from '../../shared/ipc-contract'
 import {
   commitProjectChanges,
   getHeadCommit,
@@ -38,6 +48,14 @@ class FakeExecutionEngine implements TaskExecutionEngine {
   plans = new Map<string, PlanRecord>()
   workItems = new Map<string, WorkItemRecord>()
   threads = new Map<string, ThreadRecord>()
+  roles = new Map<string, ProjectRoleRecord>()
+  projectPreference: {
+    provider: ProviderId
+    modelId: string | null
+    effort: EffortLevel | null
+    permissionMode?: PermissionMode
+  } | null = null
+  appSettings: AppSettings | null = null
   entityLinks: EntityLinkRecord[] = []
   runningThreads = new Set<string>()
   sentTurns: SendTurnInput[] = []
@@ -96,6 +114,7 @@ class FakeExecutionEngine implements TaskExecutionEngine {
       ...current,
       ...(patch.planId !== undefined ? { planId: patch.planId } : {}),
       ...(patch.parentId !== undefined ? { parentId: patch.parentId } : {}),
+      ...(patch.assigneeRoleId !== undefined ? { assigneeRoleId: patch.assigneeRoleId } : {}),
       ...(patch.code !== undefined ? { code: patch.code } : {}),
       ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
       ...(patch.title !== undefined ? { title: patch.title } : {}),
@@ -186,6 +205,47 @@ class FakeExecutionEngine implements TaskExecutionEngine {
       userTurnId: `user-turn-${this.seq}`,
       assistantTurnId: `asst-turn-${this.seq}`
     }
+  }
+
+  listProjectRoles(projectId: string): ProjectRoleRecord[] {
+    return Array.from(this.roles.values()).filter((r) => r.projectId === projectId)
+  }
+
+  getProjectRole(roleId: string): ProjectRoleRecord | null {
+    return this.roles.get(roleId) ?? null
+  }
+
+  getEffectiveProjectPreference(): {
+    provider: ProviderId
+    modelId: string | null
+    effort: EffortLevel | null
+    permissionMode?: PermissionMode
+  } {
+    return (
+      this.projectPreference ?? {
+        provider: 'antigravity',
+        modelId: null,
+        effort: 'high'
+      }
+    )
+  }
+
+  getAppSettings(): AppSettings {
+    return (
+      this.appSettings ?? {
+        defaultProvider: 'antigravity',
+        defaultModelId: null,
+        defaultEffort: 'high',
+        defaultPermissionMode: 'auto',
+        theme: 'system',
+        sendKey: 'enter',
+        fontSize: 'default',
+        chatWidth: 'standard',
+        showContextUsage: true,
+        showHiddenFiles: false,
+        codeWordWrap: true
+      }
+    )
   }
 
   createEntityLink(input: CreateEntityLinkInput): EntityLinkRecord {
@@ -1099,6 +1159,228 @@ describe('slash_spec_draft displayText & auto-import loop', () => {
       options: { activate: true, autoImported: false }
     })
     expect(engine.getWorkItem(specItem.id)?.status).toBe('done')
+
+    service.dispose()
+  })
+
+  it('routes /spec, plan_preflight, /do, /fix, Kanban launch, and rejectWorkItem via project role configs with fallback', async () => {
+    const root = makeTempDir('wb-role-routing-')
+    const engine = new FakeExecutionEngine()
+    const { project, taskItem, bugItem } = seedBaseFixtures(engine, root)
+    engine.projectPreference = {
+      provider: 'antigravity',
+      modelId: 'gemini-4-carbon',
+      effort: 'low'
+    }
+
+    const now = Date.now()
+    const roleLead: ProjectRoleRecord = {
+      id: 'role-lead',
+      projectId: project.id,
+      roleKey: 'lead',
+      name: '主控',
+      assigneeType: 'bot',
+      assigneeName: '主控',
+      botId: null,
+      provider: 'claude',
+      modelId: 'opus',
+      responsibilitiesMd: '',
+      stageGatesJson: '[]',
+      enabled: true,
+      sortOrder: 0,
+      createdAt: now,
+      updatedAt: now
+    }
+    const roleImpl: ProjectRoleRecord = {
+      id: 'role-impl',
+      projectId: project.id,
+      roleKey: 'implementer',
+      name: '实施',
+      assigneeType: 'bot',
+      assigneeName: '实施',
+      botId: null,
+      provider: 'codex',
+      modelId: 'gpt-5-codex',
+      responsibilitiesMd: '',
+      stageGatesJson: '[]',
+      enabled: true,
+      sortOrder: 1,
+      createdAt: now,
+      updatedAt: now
+    }
+    const roleCustom: ProjectRoleRecord = {
+      id: 'role-fe',
+      projectId: project.id,
+      roleKey: 'frontend',
+      name: '前端',
+      assigneeType: 'bot',
+      assigneeName: '前端',
+      botId: null,
+      provider: 'antigravity',
+      modelId: 'gemini-4-neon',
+      responsibilitiesMd: '',
+      stageGatesJson: '[]',
+      enabled: true,
+      sortOrder: 2,
+      createdAt: now,
+      updatedAt: now
+    }
+    engine.roles.set(roleLead.id, roleLead)
+    engine.roles.set(roleImpl.id, roleImpl)
+    engine.roles.set(roleCustom.id, roleCustom)
+
+    const roleConfigs: TeamRoleConfig[] = [
+      {
+        projectId: project.id,
+        roleKey: 'lead',
+        teamSlot: 'coordinator',
+        effort: 'xhigh',
+        writeScope: '',
+        approvalPolicy: 'gate_high_risk',
+        enabledForTeam: true,
+        updatedAt: now
+      },
+      {
+        projectId: project.id,
+        roleKey: 'implementer',
+        teamSlot: 'implementer',
+        effort: 'high',
+        writeScope: '',
+        approvalPolicy: 'gate_high_risk',
+        enabledForTeam: true,
+        updatedAt: now
+      },
+      {
+        projectId: project.id,
+        roleKey: 'frontend',
+        teamSlot: 'implementer',
+        effort: 'medium',
+        writeScope: '',
+        approvalPolicy: 'gate_high_risk',
+        enabledForTeam: true,
+        updatedAt: now
+      }
+    ]
+
+    const service = new TaskExecutionService({
+      engine,
+      gitService: {
+        getHeadCommit: vi.fn(async () => 'head-role'),
+        getWorkingDiffStats: vi.fn(async () => []),
+        commitProjectChanges: vi.fn(async () => ({ ok: true }))
+      },
+      planSyncService: {
+        writeWorkItemStatusToFile: vi.fn(async () => {})
+      },
+      listTeamRoleConfigs: () => roleConfigs,
+      onWorkEvent: () => {}
+    })
+
+    // 1. /spec (slash_spec_draft) uses coordinator role even when chat composer fallback differs
+    const specDraft: WorkItemRecord = {
+      ...taskItem,
+      id: 'wi-spec-role',
+      projectId: project.id,
+      code: 'F-ROLE-SPEC',
+      kind: 'feature',
+      title: 'OAuth 改造方案',
+      moduleTag: 'spec',
+      status: 'planning',
+      metaJson: JSON.stringify({ source: 'slash_spec_draft' }),
+      activeThreadId: null,
+      steps: []
+    }
+    engine.workItems.set(specDraft.id, specDraft)
+    await service.launchWorkItemExecution({
+      workItemId: specDraft.id,
+      mode: 'decompose_plan',
+      fallbackProvider: 'cursor',
+      fallbackModelId: 'gpt-5',
+      fallbackEffort: 'low'
+    })
+    expect(engine.sentTurns[0]).toMatchObject({
+      provider: 'claude',
+      modelId: 'opus',
+      effort: 'xhigh',
+      persistPreference: false
+    })
+
+    // 2. plan_preflight uses coordinator role
+    await service.launchWorkItemExecution({
+      workItemId: taskItem.id,
+      mode: 'plan_preflight'
+    })
+    expect(engine.sentTurns[1]).toMatchObject({
+      provider: 'claude',
+      modelId: 'opus',
+      effort: 'xhigh',
+      executionMode: 'plan',
+      persistPreference: false
+    })
+
+    // 3. /do or Kanban implement uses implementer role over fallbackProvider
+    const implLaunch = await service.launchWorkItemExecution({
+      workItemId: bugItem.id,
+      mode: 'fix_bug',
+      fallbackProvider: 'antigravity',
+      fallbackModelId: 'gemini-4-hydrogen',
+      fallbackEffort: 'low'
+    })
+    expect(engine.sentTurns[2]).toMatchObject({
+      provider: 'codex',
+      modelId: 'gpt-5-codex',
+      effort: 'high',
+      persistPreference: false
+    })
+
+    // 4. Explicit assigneeRoleId takes priority over default implementer role
+    engine.runningThreads.delete(implLaunch.thread.id)
+    engine.updateWorkItem(bugItem.id, { assigneeRoleId: roleCustom.id, status: 'in_review' })
+    const rejected = await service.rejectWorkItem({
+      workItemId: bugItem.id,
+      feedback: '按前端角色重修'
+    })
+    expect(engine.sentTurns[3]).toMatchObject({
+      threadId: implLaunch.thread.id,
+      provider: 'antigravity',
+      modelId: 'gemini-4-neon',
+      effort: 'medium',
+      persistPreference: false
+    })
+    expect(rejected.thread.id).toBe(implLaunch.thread.id)
+
+    // 5. Explicit provider override beats role config
+    engine.runningThreads.delete(implLaunch.thread.id)
+    await service.launchWorkItemExecution({
+      workItemId: bugItem.id,
+      mode: 'fix_bug',
+      reuseExistingThread: true,
+      provider: 'kimi',
+      modelId: 'kimi-k2',
+      effort: 'low'
+    })
+    expect(engine.sentTurns[4]).toMatchObject({
+      provider: 'kimi',
+      modelId: 'kimi-k2',
+      effort: 'low',
+      persistPreference: false
+    })
+
+    // 6. When no role matches, falls back cleanly to fallbackProvider / fallbackModelId / fallbackEffort
+    engine.roles.clear()
+    await service.launchWorkItemExecution({
+      workItemId: taskItem.id,
+      mode: 'implement',
+      fallbackProvider: 'cursor',
+      fallbackModelId: 'claude-4.5-sonnet',
+      fallbackEffort: 'medium'
+    })
+    expect(engine.sentTurns[5]).toMatchObject({
+      provider: 'cursor',
+      modelId: 'claude-4.5-sonnet',
+      effort: 'medium',
+      persistPreference: false
+    })
 
     service.dispose()
   })

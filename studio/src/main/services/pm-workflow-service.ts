@@ -1,9 +1,11 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type {
+  AppSettings,
   CreateWorkItemInput,
   CreateWorkItemStepInput,
   EffortLevel,
+  PermissionMode,
   ProjectMilestoneRecord,
   ProjectRecord,
   ProjectRoleRecord,
@@ -31,6 +33,8 @@ import type {
   PmGenerateSpecPackResult,
   PmSignoffSpecPackInput,
   PmSyncEvent,
+  TeamRoleConfig,
+  TeamRoleSlot,
   WorkSyncEvent
 } from '../../shared/ipc-contract'
 import {
@@ -39,6 +43,7 @@ import {
   parsePlanMarkdown,
   resolveInRepo
 } from './plan-importer'
+import { resolveEffectiveRolesForProject } from './role-selection-resolver'
 
 const MAX_AGENTS_MD_EXCERPT = 1800
 const EARLY_STAGES: ReadonlySet<SpecPackageStage> = new Set(['proposal', 'spec', 'plan'])
@@ -69,10 +74,18 @@ export interface PmWorkflowEngine {
     threadKind?: ThreadKind
   }): ThreadRecord
   sendTurn(input: SendTurnInput): Promise<{ userTurnId: string; assistantTurnId: string }>
+  getEffectiveProjectPreference?(projectId: string | null): {
+    provider: ProviderId
+    modelId: string | null
+    effort: EffortLevel | null
+    permissionMode?: PermissionMode
+  }
+  getAppSettings?(): AppSettings
 }
 
 export interface PmWorkflowServiceOptions {
   engine: PmWorkflowEngine
+  listTeamRoleConfigs?: (projectId: string) => TeamRoleConfig[]
   onPmEvent: (event: PmSyncEvent) => void
   onWorkEvent: (event: WorkSyncEvent) => void
 }
@@ -470,11 +483,13 @@ function buildArchiveMarkdown(params: {
 
 export class PmWorkflowService {
   private readonly engine: PmWorkflowEngine
+  private readonly listTeamRoleConfigs?: (projectId: string) => TeamRoleConfig[]
   private readonly onPmEvent: (event: PmSyncEvent) => void
   private readonly onWorkEvent: (event: WorkSyncEvent) => void
 
   constructor(options: PmWorkflowServiceOptions) {
     this.engine = options.engine
+    this.listTeamRoleConfigs = options.listTeamRoleConfigs
     this.onPmEvent = options.onPmEvent
     this.onWorkEvent = options.onWorkEvent
   }
@@ -539,14 +554,53 @@ export class PmWorkflowService {
 
     if (input.useAgent) {
       try {
+        let resolvedProvider = input.provider
+        let resolvedModelId = input.modelId
+        let resolvedEffort = input.effort
+        if (resolvedProvider === undefined) {
+          const pref = this.engine.getEffectiveProjectPreference?.(project.id) ?? null
+          const appSettings = this.engine.getAppSettings?.()
+          const defaultProvider = pref?.provider ?? appSettings?.defaultProvider
+          const targetSlot: TeamRoleSlot =
+            requestedTargets.length === 1 && requestedTargets[0] === 'test'
+              ? 'tester'
+              : 'coordinator'
+          const effectiveRoles = resolveEffectiveRolesForProject({
+            roles,
+            roleConfigs: this.listTeamRoleConfigs?.(project.id) ?? [],
+            defaultProvider,
+            projectPref: pref
+          })
+          const matchedRole =
+            effectiveRoles.find(
+              (r) =>
+                r.enabled &&
+                r.enabledForTeam &&
+                r.assigneeType === 'bot' &&
+                r.teamSlot === targetSlot
+            ) ??
+            effectiveRoles.find(
+              (r) => r.enabled && r.assigneeType === 'bot' && r.teamSlot === targetSlot
+            )
+          if (matchedRole) {
+            resolvedProvider = matchedRole.provider
+            resolvedModelId = matchedRole.modelId
+            resolvedEffort = matchedRole.effort
+          } else {
+            resolvedProvider = pref?.provider ?? appSettings?.defaultProvider
+            resolvedModelId = pref?.modelId ?? null
+            resolvedEffort = pref?.effort ?? null
+          }
+        }
+
         let thread = updated.activeThreadId ? this.engine.getThread(updated.activeThreadId) : null
         if (!thread) {
           thread = this.engine.createThread({
             projectId: project.id,
             title: `Spec · ${updated.code} ${updated.title}`,
-            provider: input.provider,
-            modelId: input.modelId ?? null,
-            effort: input.effort ?? null,
+            provider: resolvedProvider,
+            modelId: resolvedModelId ?? null,
+            effort: resolvedEffort ?? null,
             threadKind: 'spec'
           })
         }
@@ -570,9 +624,10 @@ export class PmWorkflowService {
         await this.engine.sendTurn({
           threadId: thread.id,
           text: promptLines.join('\n'),
-          provider: input.provider,
-          modelId: input.modelId,
-          effort: input.effort
+          provider: resolvedProvider,
+          modelId: resolvedModelId,
+          effort: resolvedEffort,
+          persistPreference: false
         })
 
         updated =

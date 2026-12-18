@@ -25,7 +25,7 @@ export const TEAM_COST_PROFILE_META: Readonly<
   balanced: {
     label: '均衡 Balanced',
     shortLabel: '均衡',
-    hint: '强脑出蓝图与契约 → 中档执行 → 本地 0-Token 门禁先验拦截报错，全绿后再做轻量 Diff 审查（推荐）',
+    hint: '按各角色配置的 CLI、模型与推理强度执行 → 本地 0-Token 门禁先验拦截报错，全绿后再做独立验收（推荐）',
     pillClass: 'bg-[var(--surface-pill)] text-[var(--text-secondary)]'
   },
   max: {

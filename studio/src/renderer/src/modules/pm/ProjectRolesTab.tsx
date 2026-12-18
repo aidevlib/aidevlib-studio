@@ -37,9 +37,11 @@ import type {
   SpecPackageStage
 } from '@aidevlib/agent-chat-engine'
 import type {
+  GuidedPlannerRole,
   TeamApprovalPolicy,
   TeamCostProfile,
   TeamExecutionMode,
+  TeamPlanStorageMode,
   TeamRoleConfig,
   TeamRoleSlot
 } from '@shared/ipc-contract'
@@ -313,7 +315,7 @@ const DEFAULT_TEAM_ROLE_KEYS: ReadonlySet<string> = new Set(['lead', 'implemente
 
 function inferLocalTeamSlot(roleKey: string, name: string): TeamRoleSlot {
   const hay = `${roleKey} ${name}`.toLowerCase()
-  if (/coord|architect|lead|pm|product|规划|架构|总控|产品/.test(hay)) return 'coordinator'
+  if (/coord|master|architect|lead|pm|product|主控|规划|架构|总控|产品/.test(hay)) return 'coordinator'
   if (/review|audit|审查|审核|安全/.test(hay)) return 'reviewer'
   if (/test|qa|verify|验收|测试/.test(hay)) return 'tester'
   return 'implementer'
@@ -789,6 +791,7 @@ function RoleDetailSheetContent({
                   triggerVariant="pill"
                   allowInheritDefault
                   isInherited={provider === null}
+                  showDefaultWhenModelNull={provider !== null}
                   onSelectInheritDefault={() => {
                     setProvider(null)
                     setModelId('')
@@ -1355,6 +1358,8 @@ export function ProjectRolesTab({
   const costProfileMeta = TEAM_COST_PROFILE_META[costProfile]
   const deterministicGateEnabled = teamProjectSettings?.enableDeterministicGate ?? true
   const tokenBudgetSoftLimit = teamProjectSettings?.tokenBudgetSoftLimit ?? null
+  const planStorageMode: TeamPlanStorageMode = teamProjectSettings?.planStorageMode ?? 'repo_and_db'
+  const guidedPlannerRole: GuidedPlannerRole = teamProjectSettings?.guidedPlannerRole ?? 'coordinator'
 
   const handleExecutionModeChange = async (nextMode: TeamExecutionMode): Promise<void> => {
     if (!scopeProjectId || nextMode === executionMode) return
@@ -1416,6 +1421,40 @@ export function ProjectRolesTab({
       )
     } catch (err) {
       feedback.triggerError(err instanceof Error ? err.message : '更新预算上限失败')
+    }
+  }
+
+  const handlePlanStorageModeChange = async (nextMode: TeamPlanStorageMode): Promise<void> => {
+    if (!scopeProjectId || nextMode === planStorageMode) return
+    try {
+      await updateTeamProjectSettings({
+        projectId: scopeProjectId,
+        planStorageMode: nextMode
+      })
+      feedback.triggerSuccess(
+        nextMode === 'repo_and_db'
+          ? '已设为「落盘 .coding/plans/ + 数据库」：/dev 产出的需求、计划、用例将同步写入工程目录与项目管理'
+          : '已设为「仅存项目管理数据库」：不再向工程 .coding/plans/ 目录写入计划文档'
+      )
+    } catch (err) {
+      feedback.triggerError(err instanceof Error ? err.message : '更新存储方式失败')
+    }
+  }
+
+  const handleGuidedPlannerRoleChange = async (nextRole: GuidedPlannerRole): Promise<void> => {
+    if (!scopeProjectId || nextRole === guidedPlannerRole) return
+    try {
+      await updateTeamProjectSettings({
+        projectId: scopeProjectId,
+        guidedPlannerRole: nextRole
+      })
+      feedback.triggerSuccess(
+        nextRole === 'implementer'
+          ? '已设为「实施端出 Plan」：/dev 将由实施角色先跑只读 Plan，核实后原会话直接开写代码'
+          : '已设为「主控出 Plan」：/dev 将由主控规划角色统一整理需求并生成实施计划'
+      )
+    } catch (err) {
+      feedback.triggerError(err instanceof Error ? err.message : '更新计划角色失败')
     }
   }
 
@@ -1630,7 +1669,66 @@ export function ProjectRolesTab({
               </div>
             </div>
 
-            {/* Row 3: Triad autoloop project adaptation (verify allowlist, timeout, lead post-edit step) */}
+            {/* Row 3: Guided /dev Planner Role + Plan & Test-Case Storage Mode */}
+            <div className="flex flex-wrap items-center justify-between gap-3 py-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[var(--text-primary)]">
+                  <span>
+                    <code className="font-mono">/dev</code> 计划生成角色
+                  </span>
+                  <span className="rounded bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10.5px] font-normal text-[var(--text-tertiary)]">
+                    单次可用 --by=lead / --by=impl 覆盖
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11.5px] text-[var(--text-tertiary)]">
+                  {guidedPlannerRole === 'implementer'
+                    ? '由实施角色在只读 Plan 模式下出计划，核实通过后直接复用同一会话接着写代码'
+                    : '由主控角色整理多轮讨论需求并产出实施计划，与后续并行编写测试用例保持上下文一致'}
+                </p>
+              </div>
+              <div className="-m-1 shrink-0 p-1">
+                <Tabs
+                  value={guidedPlannerRole}
+                  onValueChange={(val) =>
+                    void handleGuidedPlannerRoleChange(val as GuidedPlannerRole)
+                  }
+                >
+                  <TabsList size="sm" variant="pill">
+                    <TabsTab value="coordinator">主控出 Plan</TabsTab>
+                    <TabsTab value="implementer">实施端出 Plan</TabsTab>
+                  </TabsList>
+                </Tabs>
+              </div>
+            </div>
+
+            {/* Row 4: Plan & Test-Case Storage Mode (/dev) */}
+            <div className="flex flex-wrap items-center justify-between gap-3 py-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[var(--text-primary)]">
+                  <span>
+                    <code className="font-mono">/dev</code> 需求计划存储方式
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11.5px] text-[var(--text-tertiary)]">
+                  {planStorageMode === 'repo_and_db'
+                    ? '默认同时落盘到工程 .coding/plans/ 目录并同步至项目管理数据库（推荐，支持双向同步）'
+                    : '仅同步保存到工作室项目管理数据库（不向代码仓库写入 .coding/plans/ 文档）'}
+                </p>
+              </div>
+              <div className="-m-1 shrink-0 p-1">
+                <Tabs
+                  value={planStorageMode}
+                  onValueChange={(val) => void handlePlanStorageModeChange(val as TeamPlanStorageMode)}
+                >
+                  <TabsList size="sm" variant="pill">
+                    <TabsTab value="repo_and_db">落盘 .coding/plans/ + 数据库</TabsTab>
+                    <TabsTab value="db_only">仅存项目管理数据库</TabsTab>
+                  </TabsList>
+                </Tabs>
+              </div>
+            </div>
+
+            {/* Row 5: Triad autoloop project adaptation (verify allowlist, timeout, lead post-edit step) */}
             {scopeProjectId && (
               <TriadProjectAdaptRow
                 key={`${scopeProjectId}:${teamProjectSettings?.updatedAt ?? 0}`}
@@ -1766,6 +1864,7 @@ export function ProjectRolesTab({
                           showEffortBadge
                           allowInheritDefault
                           isInherited={role.provider === null}
+                          showDefaultWhenModelNull={role.provider !== null}
                           onSelectInheritDefault={() => void handleQuickResetInherit(role)}
                           onChange={(next) => void handleQuickModelChange(role, next)}
                         />

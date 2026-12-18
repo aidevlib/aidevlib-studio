@@ -343,7 +343,8 @@ export class AgentChatEngine {
       modelId: string | null
       effort: EffortLevel | null
       permissionMode?: PermissionMode
-    }
+    },
+    options?: { persistPreference?: boolean }
   ): ThreadRecord | null {
     const existing = this.db.getThread(threadId)
     if (!existing) return null
@@ -359,26 +360,29 @@ export class AgentChatEngine {
     })
 
     if (updated) {
-      // Never promote full_access to project/global default when switching in a thread
-      const persistPerm =
-        selection.permissionMode !== undefined && selection.permissionMode !== 'full_access'
-          ? selection.permissionMode
-          : undefined
-      if (updated.projectId !== null) {
-        this.setProjectPreference({
-          projectId: updated.projectId,
-          provider: selection.provider,
-          modelId: selection.modelId,
-          effort: selection.effort,
-          ...(persistPerm !== undefined ? { permissionMode: persistPerm } : {})
-        })
-      } else {
-        this.db.updateAppSettings({
-          defaultProvider: selection.provider,
-          defaultModelId: selection.modelId,
-          defaultEffort: selection.effort,
-          ...(persistPerm !== undefined ? { defaultPermissionMode: persistPerm } : {})
-        })
+      const shouldPersist = options?.persistPreference ?? updated.threadKind === 'chat'
+      if (shouldPersist) {
+        // Never promote full_access to project/global default when switching in a thread
+        const persistPerm =
+          selection.permissionMode !== undefined && selection.permissionMode !== 'full_access'
+            ? selection.permissionMode
+            : undefined
+        if (updated.projectId !== null) {
+          this.setProjectPreference({
+            projectId: updated.projectId,
+            provider: selection.provider,
+            modelId: selection.modelId,
+            effort: selection.effort,
+            ...(persistPerm !== undefined ? { permissionMode: persistPerm } : {})
+          })
+        } else {
+          this.db.updateAppSettings({
+            defaultProvider: selection.provider,
+            defaultModelId: selection.modelId,
+            defaultEffort: selection.effort,
+            ...(persistPerm !== undefined ? { defaultPermissionMode: persistPerm } : {})
+          })
+        }
       }
       this.emit({ type: 'thread.updated', thread: updated })
     }
@@ -786,25 +790,28 @@ export class AgentChatEngine {
         ...(shouldAutoTitle ? { title: deriveInitialThreadTitle(resolvedDisplayText) } : {})
       }) ?? thread
 
-    const persistPerm =
-      input.executionMode !== 'plan' && threadPermissionMode !== 'full_access'
-        ? threadPermissionMode
-        : undefined
-    if (project) {
-      this.setProjectPreference({
-        projectId: project.id,
-        provider,
-        modelId,
-        effort,
-        ...(persistPerm !== undefined ? { permissionMode: persistPerm } : {})
-      })
-    } else {
-      this.db.updateAppSettings({
-        defaultProvider: provider,
-        defaultModelId: modelId,
-        defaultEffort: effort,
-        ...(persistPerm !== undefined ? { defaultPermissionMode: persistPerm } : {})
-      })
+    const shouldPersist = input.persistPreference ?? updatedThread.threadKind === 'chat'
+    if (shouldPersist) {
+      const persistPerm =
+        input.executionMode !== 'plan' && threadPermissionMode !== 'full_access'
+          ? threadPermissionMode
+          : undefined
+      if (project) {
+        this.setProjectPreference({
+          projectId: project.id,
+          provider,
+          modelId,
+          effort,
+          ...(persistPerm !== undefined ? { permissionMode: persistPerm } : {})
+        })
+      } else {
+        this.db.updateAppSettings({
+          defaultProvider: provider,
+          defaultModelId: modelId,
+          defaultEffort: effort,
+          ...(persistPerm !== undefined ? { defaultPermissionMode: persistPerm } : {})
+        })
+      }
     }
     this.emit({ type: 'thread.updated', thread: updatedThread })
 

@@ -8,11 +8,13 @@ import type {
   ClearThreadContextResult,
   CreateEntityLinkInput,
   CreatePlanInput,
+  CreateSpecPackageInput,
   CreateWorkItemInput,
   CreateWorkItemStepInput,
   EffortLevel,
   EngineStreamEvent,
   EntityLinkRecord,
+  ModelOption,
   PermissionMode,
   PlanRecord,
   ProjectRecord,
@@ -22,12 +24,16 @@ import type {
   ResolveApprovalInput,
   ResolveQuestionInput,
   SendTurnInput,
+  SpecPackageRecord,
+  SpecPackageStage,
   ThreadKind,
   ThreadRecord,
   ThreadTranscript,
   TurnExecutionMode,
   TurnRecord,
   TurnUsage,
+  UpdatePlanPatch,
+  UpdateSpecPackagePatch,
   UpdateWorkItemPatch,
   UpdateWorkItemStepPatch,
   UpsertProjectRoleInput,
@@ -41,6 +47,8 @@ import type {
 import { buildSpawnEnv } from '@aidevlib/agent-chat-engine'
 import type {
   CompleteTeamManualStepInput,
+  GuidedPlannerRole,
+  GuidedTestCasesState,
   HandbackTeamStepInput,
   TakeoverTeamStepInput,
   TeamQueuedBlocker,
@@ -53,6 +61,10 @@ import type {
   RecordQuickDeliveryResult,
   ResolveTeamApprovalInput,
   ResolveTriadBlockerInput,
+  RespondGuidedTestCasesInput,
+  ReviseGuidedPlanInput,
+  StartGuidedDevInput,
+  StartGuidedPlanRunInput,
   StartTeamPlanningInput,
   StartTriadAutopilotInput,
   SwitchTeamStepModelInput,
@@ -63,6 +75,7 @@ import type {
   TeamGateCheckResult,
   TeamPendingApproval,
   TeamPlanStep,
+  TeamPlanStorageMode,
   TeamProjectSettings,
   TeamRoleConfig,
   TeamRoleSlot,
@@ -82,10 +95,27 @@ import type {
 } from '../../shared/ipc-contract'
 import { classifyBlockerTier, parsePlanBundle } from './plan-importer'
 import {
+  allocateGuidedPlanBundlePaths,
+  buildGuidedCoordinatorTestCasesPrompt,
+  buildGuidedDevPlanPrompt,
+  buildGuidedImplMarkdown,
+  buildGuidedPlanRevisionPrompt,
+  buildGuidedSpecMarkdown,
+  extractConversationRequirementsDigest,
+  extractGuidedPlanMetadata,
+  formatGuidedAcceptMarkdown,
+  inferPriorityFromPrompt,
+  inferWorkItemKindFromPrompt,
+  writeGuidedPlanFile
+} from './guided-plan-helper'
+import { resolveEffectiveRolesForProject } from './role-selection-resolver'
+import {
   TeamCollabStore,
   inferDefaultTeamRoleSlot,
   inferDefaultWriteScope
 } from './team-collab-store'
+
+export { inferPriorityFromPrompt, inferWorkItemKindFromPrompt }
 
 export interface TeamOrchestratorEngine {
   onEvent(listener: (event: EngineStreamEvent) => void): () => void
@@ -98,12 +128,21 @@ export interface TeamOrchestratorEngine {
   }
   getAppSettings(): AppSettings
   probeProviders?(forceRefresh?: boolean): Promise<ProviderProbeInfo[]>
+  listProviderModels?(providerId: ProviderId, cwd?: string): Promise<ModelOption[]>
   listProjectRoles(projectId: string): ProjectRoleRecord[]
   ensureDefaultProjectRoles(projectId: string): ProjectRoleRecord[]
   upsertProjectRole(input: UpsertProjectRoleInput): ProjectRoleRecord
   deleteProjectRole(roleId: string): void
   createPlan(input: CreatePlanInput): PlanRecord
   getPlan?(planId: string): PlanRecord | null
+  updatePlan?(planId: string, patch: UpdatePlanPatch): PlanRecord | null
+  listSpecPackages?(projectId: string): SpecPackageRecord[]
+  getSpecPackage?(specPackageId: string): SpecPackageRecord | null
+  createSpecPackage?(input: CreateSpecPackageInput): SpecPackageRecord
+  updateSpecPackage?(
+    specPackageId: string,
+    patch: UpdateSpecPackagePatch
+  ): SpecPackageRecord | null
   createWorkItem(input: CreateWorkItemInput): WorkItemRecord
   getWorkItem(workItemId: string): WorkItemRecord | null
   listWorkItems?(projectId: string, filter?: WorkItemFilter): WorkItemRecord[]
@@ -127,7 +166,8 @@ export interface TeamOrchestratorEngine {
   getThreadTranscript(threadId: string): ThreadTranscript | null
   updateThreadSelection?(
     threadId: string,
-    selection: { provider: ProviderId; modelId: string | null; effort: EffortLevel | null }
+    selection: { provider: ProviderId; modelId: string | null; effort: EffortLevel | null },
+    options?: { persistPreference?: boolean }
   ): ThreadRecord | null | Promise<ThreadRecord | null>
   sendTurn(input: SendTurnInput): Promise<{ userTurnId: string; assistantTurnId: string }>
   stopTurn(threadId: string): Promise<void>
@@ -348,6 +388,8 @@ interface ActiveThreadTrack {
     | 'lead_tier_c_brief'
     | 'lead_tier_c_revise'
     | 'lead_verify_triage'
+    | 'guided_planning'
+    | 'guided_test_cases'
   stepId?: string
   /** lead_verify_triage: implementer step that will receive the fix. */
   targetStepId?: string
@@ -617,16 +659,13 @@ export function resolveEffortForCostProfile(
   teamSlot: TeamRoleSlot,
   complexity: TeamTaskComplexity
 ): EffortLevel {
-  if (teamSlot === 'coordinator') return 'high'
-  if (costProfile === 'max') return configuredEffort ?? 'high'
+  if (teamSlot === 'coordinator') return configuredEffort ?? 'high'
   if (costProfile === 'eco') {
     if (teamSlot === 'reviewer' || teamSlot === 'tester') return 'low'
     return complexity === 'L' ? 'medium' : 'low'
   }
-  // balanced (recommended default): strong brain planned cleanly, workers execute crisply at medium
-  if (teamSlot === 'reviewer' || teamSlot === 'tester') return 'medium'
-  if (configuredEffort === 'low') return 'low'
-  return 'medium'
+  if (costProfile === 'balanced') return configuredEffort ?? 'medium'
+  return configuredEffort ?? 'high'
 }
 
 function sliceAgentsGuideForStep(agentsGuide: string | null, step: TeamPlanStep): string | null {
@@ -681,6 +720,13 @@ export function slugifyWorkerHandle(
   return candidate
 }
 
+const IMPLEMENTER_CAPABILITY_TAGS: ReadonlySet<TeamCapabilityTag> = new Set([
+  'frontend',
+  'backend',
+  'fullstack',
+  'docs'
+])
+
 export function inferCapabilityTag(args: {
   rawTag?: string
   roleKey?: string
@@ -689,17 +735,25 @@ export function inferCapabilityTag(args: {
   targetFiles?: readonly string[]
 }): TeamCapabilityTag {
   const normalized = (args.rawTag ?? '').trim().toLowerCase() as TeamCapabilityTag
-  if (VALID_CAPABILITY_TAGS.has(normalized)) return normalized
+  const isImplementer = args.teamSlot === 'implementer'
+  if (
+    VALID_CAPABILITY_TAGS.has(normalized) &&
+    (!isImplementer || IMPLEMENTER_CAPABILITY_TAGS.has(normalized))
+  ) {
+    return normalized
+  }
 
   if (args.teamSlot === 'tester') return 'testing'
   if (args.teamSlot === 'reviewer') return 'review'
   if (args.teamSlot === 'coordinator') return 'planning'
 
   const combined = `${args.roleKey ?? ''} ${args.roleName ?? ''}`.toLowerCase()
-  if (/test|qa|verify|verifier|测试|验收|质检/.test(combined)) return 'testing'
-  if (/review|audit|审查|评审/.test(combined)) return 'review'
-  if (/doc|readme|spec|文档/.test(combined)) return 'docs'
-  if (/research|investigat|explore|调研|分析/.test(combined)) return 'research'
+  if (!isImplementer) {
+    if (/test|qa|verify|verifier|测试|验收|质检/.test(combined)) return 'testing'
+    if (/review|audit|审查|评审/.test(combined)) return 'review'
+    if (/doc|readme|spec|文档/.test(combined)) return 'docs'
+    if (/research|investigat|explore|调研|分析/.test(combined)) return 'research'
+  }
   if (/front|web|ui|renderer|css|react|vue|前端|界面|组件/.test(combined)) return 'frontend'
   if (/back|server|api|main|db|sql|store|ipc|后端|服务|接口|数据/.test(combined)) return 'backend'
 
@@ -709,8 +763,10 @@ export function inferCapabilityTag(args: {
     const hasBe = /(?:src\/main|apps\/server|api\/|services\/|ipc|store|db|prisma)/.test(paths)
     if (hasFe && !hasBe) return 'frontend'
     if (hasBe && !hasFe) return 'backend'
-    if (/(?:__tests__|\.test\.|\.spec\.|e2e\/)/.test(paths)) return 'testing'
-    if (/(?:docs\/|\.md$)/.test(paths)) return 'docs'
+    if (!isImplementer) {
+      if (/(?:__tests__|\.test\.|\.spec\.|e2e\/)/.test(paths)) return 'testing'
+      if (/(?:docs\/|\.md$)/.test(paths)) return 'docs'
+    }
   }
   return 'fullstack'
 }
@@ -1250,32 +1306,6 @@ export function doFileScopesOverlap(filesA: readonly string[], filesB: readonly 
     }
   }
   return false
-}
-
-export function inferWorkItemKindFromPrompt(prompt: string): WorkItemKind {
-  const lower = prompt.toLowerCase()
-  if (
-    /bug|缺陷|报错|崩溃|异常|白屏|修复|故障|问题|闪退|卡死|不生效|失败|fix\b|hotfix|crash|error/.test(
-      lower
-    )
-  ) {
-    return 'bug'
-  }
-  if (/优化|重构|清理|升级|迁移|性能|refactor|perf|chore|upgrade|migrate/.test(lower)) {
-    return 'task'
-  }
-  return 'feature'
-}
-
-export function inferPriorityFromPrompt(prompt: string): WorkItemPriority {
-  const lower = prompt.toLowerCase()
-  if (/紧急|阻塞|严重|p0|crash|崩溃|白屏|线上故障|urgent|critical/.test(lower)) {
-    return 'p0'
-  }
-  if (/重要|尽快|优先|p1|high/.test(lower)) {
-    return 'p1'
-  }
-  return 'p2'
 }
 
 function normalizeWorkItemPriority(
@@ -1836,68 +1866,82 @@ function selectRoleFromEffectiveRoster(args: {
   const activeRoster = roster.filter((r) => r.enabledForTeam)
   const pool = activeRoster.length > 0 ? activeRoster : roster
 
+  // Hard constraint: when a step declares teamSlot, stay within that slot's pool whenever present
+  let matchPool = pool
+  if (teamSlot && pool.length > 0) {
+    let slotPool = pool.filter((r) => r.teamSlot === teamSlot)
+    if (slotPool.length === 0 && teamSlot === 'reviewer') {
+      slotPool = pool.filter((r) => r.teamSlot === 'tester')
+    } else if (slotPool.length === 0 && teamSlot === 'tester') {
+      slotPool = pool.filter((r) => r.teamSlot === 'reviewer')
+    }
+    if (slotPool.length > 0) {
+      matchPool = slotPool
+    }
+  }
+
   if (roleKey) {
-    const exact = pool.find((r) => r.roleKey.toLowerCase() === roleKey.toLowerCase())
+    const exact = matchPool.find((r) => r.roleKey.toLowerCase() === roleKey.toLowerCase())
     if (exact) return exact
   }
 
-  if (pool.length > 0) {
+  if (matchPool.length > 0) {
     if (capabilityTag === 'frontend') {
-      const fe = pool.find((r) => /front|web|ui|renderer|前端|界面/i.test(`${r.roleKey} ${r.name}`))
+      const fe = matchPool.find((r) => /front|web|ui|renderer|前端|界面/i.test(`${r.roleKey} ${r.name}`))
       if (fe) return fe
     }
     if (capabilityTag === 'backend') {
-      const be = pool.find((r) => /back|server|api|main|db|后端|服务/i.test(`${r.roleKey} ${r.name}`))
+      const be = matchPool.find((r) => /back|server|api|main|db|后端|服务/i.test(`${r.roleKey} ${r.name}`))
       if (be) return be
     }
     if (capabilityTag === 'testing') {
       const qa =
-        pool.find((r) => r.teamSlot === 'tester') ??
-        pool.find((r) => /test|qa|verify|测试|验收/i.test(`${r.roleKey} ${r.name}`)) ??
-        pool.find((r) => r.teamSlot === 'reviewer')
+        matchPool.find((r) => r.teamSlot === 'tester') ??
+        matchPool.find((r) => /test|qa|verify|测试|验收/i.test(`${r.roleKey} ${r.name}`)) ??
+        matchPool.find((r) => r.teamSlot === 'reviewer')
       if (qa) return qa
     }
     if (capabilityTag === 'review') {
       const rev =
-        pool.find((r) => r.teamSlot === 'reviewer') ??
-        pool.find((r) => /review|audit|审查|评审/i.test(`${r.roleKey} ${r.name}`)) ??
-        pool.find((r) => r.teamSlot === 'tester')
+        matchPool.find((r) => r.teamSlot === 'reviewer') ??
+        matchPool.find((r) => /review|audit|审查|评审/i.test(`${r.roleKey} ${r.name}`)) ??
+        matchPool.find((r) => r.teamSlot === 'tester')
       if (rev) return rev
     }
     if (capabilityTag === 'docs') {
-      const doc = pool.find((r) => /doc|write|spec|文档/i.test(`${r.roleKey} ${r.name}`))
+      const doc = matchPool.find((r) => /doc|write|spec|文档/i.test(`${r.roleKey} ${r.name}`))
       if (doc) return doc
     }
     if (capabilityTag === 'research' || capabilityTag === 'planning') {
-      const coord = pool.find((r) => r.teamSlot === 'coordinator')
+      const coord = matchPool.find((r) => r.teamSlot === 'coordinator')
       if (coord) return coord
     }
   }
 
-  if (teamSlot && pool.length > 0) {
+  if (teamSlot && matchPool.length > 0) {
     if (teamSlot === 'implementer' && targetFiles.length > 0) {
       const paths = targetFiles.join(' ').toLowerCase()
       if (/(?:renderer|web|components|ui|css|tsx)/.test(paths)) {
-        const fe = pool.find(
+        const fe = matchPool.find(
           (r) => r.teamSlot === 'implementer' && /front|web|ui|前端/i.test(`${r.roleKey} ${r.name}`)
         )
         if (fe) return fe
       }
       if (/(?:main|server|api|ipc|service|db|store)/.test(paths)) {
-        const be = pool.find(
+        const be = matchPool.find(
           (r) => r.teamSlot === 'implementer' && /back|server|api|后端/i.test(`${r.roleKey} ${r.name}`)
         )
         if (be) return be
       }
     }
-    const bySlot = pool.find((r) => r.teamSlot === teamSlot)
+    const bySlot = matchPool.find((r) => r.teamSlot === teamSlot)
     if (bySlot) return bySlot
     if (teamSlot === 'reviewer') {
-      const testerFallback = pool.find((r) => r.teamSlot === 'tester')
+      const testerFallback = matchPool.find((r) => r.teamSlot === 'tester')
       if (testerFallback) return testerFallback
     }
     if (teamSlot === 'tester') {
-      const reviewerFallback = pool.find((r) => r.teamSlot === 'reviewer')
+      const reviewerFallback = matchPool.find((r) => r.teamSlot === 'reviewer')
       if (reviewerFallback) return reviewerFallback
     }
   }
@@ -1914,8 +1958,8 @@ function selectRoleFromEffectiveRoster(args: {
   }
 
   return (
-    pool.find((r) => r.teamSlot === 'implementer') ??
-    pool[0] ?? {
+    matchPool.find((r) => r.teamSlot === 'implementer') ??
+    matchPool[0] ?? {
       roleKey: capabilityTag,
       name: fallbackNameMap[capabilityTag],
       teamSlot: teamSlot ?? 'implementer',
@@ -2204,7 +2248,7 @@ export function compileTriadBundleToSteps(args: {
       fallbackDefault
     })
     const implPath = parsed.bundle?.implPath ?? null
-    guardedImplSteps = collapseImplementSteps(guardedImplSteps, {
+    const collapsedResult = collapseImplementSteps(guardedImplSteps, {
       title: (group) => `一体实施：${group.length} 个任务包（前后端一体）`,
       description: (group) =>
         [
@@ -2222,7 +2266,22 @@ export function compileTriadBundleToSteps(args: {
         modelId: fullstackRole.modelId,
         effort: fullstackRole.effort
       }
-    }).steps.map((s, idx) => ({ ...s, order: steps.length + idx + 1 }))
+    })
+    const alignedSteps =
+      collapsedResult.mergedGroups.length > 0
+        ? collapsedResult.steps
+        : collapsedResult.steps.map((s) =>
+            isCollapsibleImplementStep(s)
+              ? {
+                  ...s,
+                  roleKey: fullstackRole.roleKey,
+                  provider: fullstackRole.provider,
+                  modelId: fullstackRole.modelId,
+                  effort: fullstackRole.effort
+                }
+              : s
+          )
+    guardedImplSteps = alignedSteps.map((s, idx) => ({ ...s, order: steps.length + idx + 1 }))
   }
   steps.push(...guardedImplSteps)
 
@@ -2487,6 +2546,23 @@ export class TeamOrchestratorService {
       this.onPmEvent?.({ type: 'role.deleted', projectId, roleId: role.id })
     }
 
+    const defaultModelByProvider = new Map<ProviderId, string | null>()
+    if (typeof this.engine.listProviderModels === 'function') {
+      const projectRoot = this.engine.getProject(projectId)?.rootPath
+      const uniqueProviders = Array.from(new Set(presetDefs.map((d) => d.provider)))
+      await Promise.all(
+        uniqueProviders.map(async (pid) => {
+          try {
+            const models = await this.engine.listProviderModels!(pid, projectRoot)
+            const concrete = models.find((m) => m.id && m.id !== 'default') ?? models[0] ?? null
+            defaultModelByProvider.set(pid, concrete?.id ?? null)
+          } catch {
+            defaultModelByProvider.set(pid, null)
+          }
+        })
+      )
+    }
+
     for (const def of presetDefs) {
       this.engine.upsertProjectRole({
         projectId,
@@ -2495,7 +2571,7 @@ export class TeamOrchestratorService {
         assigneeType: 'bot',
         assigneeName: def.name,
         provider: def.provider,
-        modelId: null,
+        modelId: defaultModelByProvider.get(def.provider) ?? null,
         responsibilitiesMd: def.responsibilitiesMd,
         stageGatesJson: def.stageGatesJson,
         enabled: true,
@@ -2835,7 +2911,8 @@ export class TeamOrchestratorService {
         text: planningPrompt,
         provider: coordinatorProvider,
         modelId: coordinatorModelId,
-        effort: coordinatorEffort
+        effort: coordinatorEffort,
+        persistPreference: false
       })
       const track = this.activeThreads.get(coordThread.id)
       if (track) track.turnId = turn.assistantTurnId
@@ -3070,6 +3147,8 @@ export class TeamOrchestratorService {
     if (!run) return null
     const updatedSteps = run.steps.map((step) => {
       if (step.id !== stepId) return step
+      const hasModelPatch =
+        patch.provider !== undefined || patch.modelId !== undefined || patch.effort !== undefined
       return {
         ...step,
         ...(patch.title !== undefined ? { title: patch.title.trim() || step.title } : {}),
@@ -3082,6 +3161,7 @@ export class TeamOrchestratorService {
         ...(patch.provider !== undefined ? { provider: patch.provider } : {}),
         ...(patch.modelId !== undefined ? { modelId: patch.modelId } : {}),
         ...(patch.effort !== undefined ? { effort: patch.effort } : {}),
+        ...(hasModelPatch ? { modelManuallyOverridden: true } : {}),
         ...(patch.targetFiles !== undefined ? { targetFiles: patch.targetFiles } : {}),
         ...(patch.manualAction !== undefined ? { manualAction: patch.manualAction } : {}),
         ...(patch.manualInstruction !== undefined
@@ -3131,11 +3211,15 @@ export class TeamOrchestratorService {
     }
 
     if (step.threadId && typeof this.engine.updateThreadSelection === 'function') {
-      await this.engine.updateThreadSelection(step.threadId, {
-        provider: input.provider,
-        modelId: input.modelId,
-        effort: nextEffort
-      })
+      await this.engine.updateThreadSelection(
+        step.threadId,
+        {
+          provider: input.provider,
+          modelId: input.modelId,
+          effort: nextEffort
+        },
+        { persistPreference: false }
+      )
     }
 
     const nextRound = input.resume ? (step.roundCount ?? 1) + 1 : (step.roundCount ?? 1)
@@ -3153,6 +3237,7 @@ export class TeamOrchestratorService {
               provider: input.provider,
               modelId: input.modelId,
               effort: nextEffort,
+              modelManuallyOverridden: true,
               roundCount: nextRound,
               ...(input.resume ? { status: 'pending' as const, error: null } : {})
             }
@@ -3280,21 +3365,164 @@ export class TeamOrchestratorService {
       existing.baseCommit ?? (await this.gitService.getHeadCommit(project.rootPath))
     const now = Date.now()
 
-    const resetSteps = existing.steps.map((s) =>
-      !s.enabled
-        ? { ...s, status: 'skipped' as const }
-        : s.status === 'failed'
-          ? { ...s, status: 'pending' as const, error: null }
-          : s
-    )
+    const roster = this.resolveEffectiveTeamRoster(existing.projectId)
+    const activeRoster = roster.filter((r) => r.enabledForTeam)
+    const rosterPool = activeRoster.length > 0 ? activeRoster : roster
+    const projectPref = this.engine.getEffectiveProjectPreference(existing.projectId)
+    const fallbackDefault = {
+      provider: projectPref.provider ?? this.resolveProjectDefaultProvider(existing.projectId),
+      modelId: projectPref.modelId ?? null,
+      effort: projectPref.effort ?? ('high' as EffortLevel)
+    }
+
+    let nextCoordProvider = existing.coordinatorProvider
+    let nextCoordModelId = existing.coordinatorModelId
+    let nextCoordEffort = existing.coordinatorEffort
+    let nextCoordThreadId = existing.coordinatorThreadId
+    let nextRoleThreads = existing.roleThreads ? { ...existing.roleThreads } : undefined
+
+    const hasCoordinatorRole = rosterPool.some((r) => r.teamSlot === 'coordinator')
+    if (hasCoordinatorRole) {
+      const latestCoordinator = selectRoleFromEffectiveRoster({
+        roster,
+        capabilityTag: 'planning',
+        teamSlot: 'coordinator',
+        fallbackDefault
+      })
+      nextCoordProvider = latestCoordinator.provider
+      nextCoordModelId = latestCoordinator.modelId
+      nextCoordEffort = latestCoordinator.effort
+      if (nextCoordThreadId) {
+        const coordThread = this.engine.getThread(nextCoordThreadId)
+        if (coordThread && coordThread.provider !== nextCoordProvider) {
+          nextCoordThreadId = null
+          if (nextRoleThreads?.lead) {
+            delete nextRoleThreads.lead
+          }
+        }
+      }
+    }
+
+    const isTriadRun = Boolean(existing.triadBundle) || existing.flowKind === 'guided_plan'
+    const costProfile: TeamCostProfile = existing.costProfile ?? 'balanced'
+    const complexity: TeamTaskComplexity =
+      existing.complexity ??
+      (existing.steps.length <= 2 ? 'S' : existing.steps.length <= 3 ? 'M' : 'L')
+
+    const resetSteps = existing.steps.map((s) => {
+      if (!s.enabled) return { ...s, status: 'skipped' as const }
+      const baseStep = s.status === 'failed' ? { ...s, status: 'pending' as const, error: null } : s
+      if (
+        rosterPool.length > 0 &&
+        !baseStep.modelManuallyOverridden &&
+        !baseStep.manualAction &&
+        (baseStep.status === 'pending' || baseStep.status === 'failed')
+      ) {
+        const hasSlotRole =
+          baseStep.owner === 'lead' || baseStep.teamSlot === 'coordinator'
+            ? hasCoordinatorRole
+            : rosterPool.some(
+                (r) =>
+                  r.teamSlot === baseStep.teamSlot ||
+                  (baseStep.teamSlot === 'reviewer' && r.teamSlot === 'tester') ||
+                  (baseStep.teamSlot === 'tester' && r.teamSlot === 'reviewer') ||
+                  (baseStep.roleKey && r.roleKey.toLowerCase() === baseStep.roleKey.toLowerCase())
+              )
+        if (hasSlotRole) {
+          const freshRole =
+            baseStep.owner === 'lead' || baseStep.teamSlot === 'coordinator'
+              ? selectRoleFromEffectiveRoster({
+                  roster,
+                  capabilityTag: 'planning',
+                  teamSlot: 'coordinator',
+                  fallbackDefault
+                })
+              : selectRoleFromEffectiveRoster({
+                  roster,
+                  capabilityTag: baseStep.capabilityTag ?? 'fullstack',
+                  roleKey: baseStep.roleKey,
+                  teamSlot: baseStep.teamSlot,
+                  targetFiles: baseStep.targetFiles,
+                  fallbackDefault
+                })
+          const nextEffort = isTriadRun
+            ? freshRole.effort
+            : resolveEffortForCostProfile(costProfile, freshRole.effort, baseStep.teamSlot, complexity)
+          let nextThreadId = baseStep.threadId
+          if (nextThreadId) {
+            const stepThread = this.engine.getThread(nextThreadId)
+            if (stepThread && stepThread.provider !== freshRole.provider) {
+              nextThreadId = null
+            }
+          }
+          return {
+            ...baseStep,
+            provider: freshRole.provider,
+            modelId: freshRole.modelId,
+            effort: nextEffort,
+            threadId: nextThreadId
+          }
+        }
+      }
+      return baseStep
+    })
 
     const bumpedBudget =
       existing.budgetPaused && existing.tokenBudgetSoftLimit
         ? Math.round(existing.tokenBudgetSoftLimit * 1.5)
         : existing.tokenBudgetSoftLimit
 
+    const shouldAskGuidedCases =
+      existing.flowKind === 'guided_plan' &&
+      !existing.guidedTestCases &&
+      !existing.budgetPaused
+
+    const nextBoardMessages = [
+      ...existing.boardMessages,
+      this.makeBoardMessage(existing, {
+        fromRole: '用户',
+        toRole: '全体协同角色',
+        kind: 'brief',
+        content: existing.budgetPaused
+          ? `已放行预算上限并继续执行（新软预算阈值：${bumpedBudget?.toLocaleString() ?? '不限'} tokens）。`
+          : `已批准实施计划并启动执行（共 ${resetSteps.filter((s) => s.enabled).length} 个生效步骤）。`
+      }),
+      ...(shouldAskGuidedCases
+        ? [
+            this.makeBoardMessage(existing, {
+              fromRole: '主控规划',
+              toRole: '用户',
+              provider: nextCoordProvider,
+              modelId: nextCoordModelId,
+              kind: 'ask' as const,
+              content:
+                '实施端已按计划开始编码与冒烟验证。实施期间，是否需要我同步为您编写验收测试用例？'
+            })
+          ]
+        : [])
+    ]
+
     const run = this.store.saveRun({
       ...existing,
+      coordinatorProvider: nextCoordProvider,
+      coordinatorModelId: nextCoordModelId,
+      coordinatorEffort: nextCoordEffort,
+      coordinatorThreadId: nextCoordThreadId,
+      ...(nextRoleThreads ? { roleThreads: nextRoleThreads } : {}),
+      ...(shouldAskGuidedCases
+        ? {
+            guidedTestCases: {
+              status: 'pending' as const,
+              threadId: null,
+              acceptPath: null,
+              testCasesMd: null,
+              summary: '',
+              error: null,
+              decidedAt: null,
+              completedAt: null
+            }
+          }
+        : {}),
       status: 'running',
       baseCommit,
       budgetPaused: false,
@@ -3303,19 +3531,12 @@ export class TeamOrchestratorService {
       error: null,
       pendingApproval: null,
       steps: resetSteps,
-      boardMessages: [
-        ...existing.boardMessages,
-        this.makeBoardMessage(existing, {
-          fromRole: '用户',
-          toRole: '全体协同角色',
-          kind: 'brief',
-          content: existing.budgetPaused
-            ? `已放行预算上限并继续执行（新软预算阈值：${bumpedBudget?.toLocaleString() ?? '不限'} tokens）。`
-            : `已批准实施计划并启动执行（共 ${resetSteps.filter((s) => s.enabled).length} 个生效步骤）。`
-        })
-      ]
+      boardMessages: nextBoardMessages
     })
 
+    if (existing.flowKind === 'guided_plan') {
+      await this.syncLinkedSpecPackageStage(run, 'implementing')
+    }
     this.syncLinkedWorkItem(run, { baseCommit })
 
     this.emitRun(run)
@@ -3352,6 +3573,15 @@ export class TeamOrchestratorService {
       pendingApproval: null,
       approvalQueue: [],
       blockerQueue: [],
+      ...(run.guidedTestCases?.status === 'writing'
+        ? {
+            guidedTestCases: {
+              ...run.guidedTestCases,
+              status: 'failed' as const,
+              error: '协同任务已停止'
+            }
+          }
+        : {}),
       steps: run.steps.map((s) =>
         s.status === 'running' ||
         s.status === 'queued' ||
@@ -3395,6 +3625,16 @@ export class TeamOrchestratorService {
     }
 
     const approval = run.pendingApproval
+    if (approval.kind === 'test_cases_gate') {
+      const decision =
+        input.optionId === 'skip_test_cases' || input.optionId === 'skip' ? 'skip' : 'write'
+      const updated = await this.respondGuidedTestCases({
+        runId: run.id,
+        decision,
+        ...(input.note?.trim() ? { note: input.note.trim() } : {})
+      })
+      return Boolean(updated)
+    }
     if (approval.kind === 'verify_gate') {
       return this.resolveVerifyGate(run, approval, input)
     }
@@ -3508,6 +3748,7 @@ export class TeamOrchestratorService {
       .filter((s) => s.status !== 'completed')
       .map((s) => ({ stepId: s.id, title: s.title, status: s.status }))
     const ecoSkippable =
+      run.flowKind !== 'guided_plan' &&
       run.costProfile === 'eco' &&
       run.enableDeterministicGate !== false &&
       implSteps.length > 0 &&
@@ -3520,11 +3761,21 @@ export class TeamOrchestratorService {
     const totalTokens = run.totalUsage?.totalTokens ?? 0
     const round = step.roundCount ?? 1
 
+    const implSummaryLines = implSteps
+      .filter((s) => s.summary?.trim())
+      .map((s) => `实施汇报（${s.title}）：${s.summary.replace(/\s+/g, ' ').slice(0, 220)}`)
+
     const detailLines = [
       `本轮改动 ${changedFiles.length} 个文件：${changedFiles
         .slice(0, 12)
         .map((f) => `${f.path} (+${f.additions}/-${f.deletions})`)
         .join('，')}${changedFiles.length > 12 ? ` 等 +${changedFiles.length - 12}` : ''}`,
+      ...(run.flowKind === 'guided_plan' ? implSummaryLines : []),
+      ...(run.flowKind === 'guided_plan' && run.guidedTestCases?.summary
+        ? [
+            `测试用例：${run.guidedTestCases.summary}${run.guidedTestCases.acceptPath ? `（${run.guidedTestCases.acceptPath}）` : ''}`
+          ]
+        : []),
       gateResults.length > 0
         ? `本地门禁：${gateResults
             .map((g) => `${g.stepTitle} ${g.results.every((r) => r.passed) ? '通过' : '未通过'}`)
@@ -4312,7 +4563,7 @@ export class TeamOrchestratorService {
   /** D14: the triad verify step runs with command execution (only writes -accept.md). */
   private verifierRunsCommands(run: TeamRunRecord, step: TeamPlanStep): boolean {
     return (
-      Boolean(run.triadBundle) &&
+      (Boolean(run.triadBundle) || run.flowKind === 'guided_plan') &&
       step.stepKind === 'verify' &&
       step.executionMode !== 'plan' &&
       normalizeTriadAutopilotPolicy(run.autopilotPolicy).verifyAccess === 'run_commands'
@@ -4642,6 +4893,10 @@ export class TeamOrchestratorService {
       const fullText = this.readLatestAssistantText(event.threadId, event.turnId, track.accumulatedText)
       if (track.phase === 'planning') {
         await this.finalizePlanningTurn(track.runId, fullText, event.usage ?? null)
+      } else if (track.phase === 'guided_planning') {
+        await this.finalizeGuidedPlanningTurn(track.runId, fullText, event.usage ?? null)
+      } else if (track.phase === 'guided_test_cases') {
+        await this.finalizeGuidedTestCasesTurn(track.runId, fullText, event.usage ?? null)
       } else if (track.phase === 'lead_tier_a_heal' && track.stepId) {
         await this.finalizeLeadTierAHealTurn(track.runId, track.stepId, fullText, event.usage ?? null)
       } else if (track.phase === 'lead_tier_c_brief' && track.blockerId) {
@@ -4746,6 +5001,63 @@ export class TeamOrchestratorService {
           usage: null,
           failedMessage: event.message || '未知错误'
         })
+        return
+      }
+
+      if (track.phase === 'guided_planning') {
+        const failedMsg = event.message || '生成实施计划失败'
+        const hasPriorPlan = Boolean(run.guidedPlanMarkdown?.trim())
+        const saved = this.store.saveRun({
+          ...run,
+          status: hasPriorPlan ? 'awaiting_run' : 'failed',
+          error: failedMsg,
+          boardMessages: [
+            ...run.boardMessages,
+            this.makeBoardMessage(run, {
+              fromRole: run.guidedPlannerRole === 'implementer' ? '研发实施' : '主控规划',
+              toRole: '用户',
+              kind: 'error',
+              content: hasPriorPlan
+                ? `修订计划失败（已保留上一版有效计划）：${failedMsg}`
+                : `规划失败：${failedMsg}`
+            })
+          ]
+        })
+        this.syncLinkedWorkItem(saved)
+        this.emitRun(saved)
+        return
+      }
+
+      if (track.phase === 'guided_test_cases') {
+        const failedMsg = event.message || '主控编写测试用例失败'
+        const prevCases = run.guidedTestCases
+        const nextCases: GuidedTestCasesState = {
+          status: 'failed',
+          threadId: prevCases?.threadId ?? event.threadId,
+          acceptPath: prevCases?.acceptPath ?? null,
+          testCasesMd: prevCases?.testCasesMd ?? null,
+          summary: prevCases?.summary ?? '',
+          error: failedMsg,
+          decidedAt: prevCases?.decidedAt ?? Date.now(),
+          completedAt: prevCases?.completedAt ?? null
+        }
+        const saved = this.store.saveRun({
+          ...run,
+          guidedTestCases: nextCases,
+          boardMessages: [
+            ...run.boardMessages,
+            this.makeBoardMessage(run, {
+              fromRole: '主控规划',
+              toRole: '用户',
+              provider: run.coordinatorProvider,
+              modelId: run.coordinatorModelId,
+              kind: 'error',
+              content: `并行编写测试用例失败（可重试或跳过测试）：${failedMsg}`
+            })
+          ]
+        })
+        this.emitRun(saved)
+        await this.scheduleReadySteps(saved.id)
         return
       }
 
@@ -4988,21 +5300,38 @@ export class TeamOrchestratorService {
             fallbackDefault
           })
         : null
-      const merged = collapseImplementSteps(normalizedSteps, {
-        overrides: {
-          workerHandle: 'impl',
-          roleName: '一体实施',
-          ...(fullstackRole
+      const fullstackEffort = fullstackRole
+        ? resolveEffortForCostProfile(costProfile, fullstackRole.effort, 'implementer', complexity)
+        : undefined
+      const overrides = {
+        workerHandle: 'impl',
+        roleName: '一体实施',
+        ...(fullstackRole
+          ? {
+              roleKey: fullstackRole.roleKey,
+              provider: fullstackRole.provider,
+              modelId: fullstackRole.modelId,
+              effort: fullstackEffort!
+            }
+          : {})
+      }
+      const merged = collapseImplementSteps(normalizedSteps, { overrides })
+      if (merged.mergedGroups.length > 0) {
+        candidateSteps = merged.steps
+        mergedGroups = merged.mergedGroups
+      } else if (fullstackRole) {
+        candidateSteps = normalizedSteps.map((s) =>
+          isCollapsibleImplementStep(s)
             ? {
+                ...s,
                 roleKey: fullstackRole.roleKey,
                 provider: fullstackRole.provider,
-                modelId: fullstackRole.modelId
+                modelId: fullstackRole.modelId,
+                effort: fullstackEffort!
               }
-            : {})
-        }
-      })
-      candidateSteps = merged.steps
-      mergedGroups = merged.mergedGroups
+            : s
+        )
+      }
     } else if (costProfile === 'eco' && projectSettings.mergeSameCapabilityInEco !== false) {
       const merged = mergeSameCapabilityImplementSteps(normalizedSteps)
       candidateSteps = merged.steps
@@ -5106,6 +5435,36 @@ export class TeamOrchestratorService {
           ]
         : []
 
+    const ecoEffortMessages: TeamBoardMessage[] = []
+    if (costProfile === 'eco' && roster.length > 0) {
+      const effortOrder: Record<EffortLevel, number> = { low: 0, medium: 1, high: 2, xhigh: 3 }
+      const downgradedLabels: string[] = []
+      for (const s of safeSteps) {
+        if (!s.enabled || s.manualAction || s.teamSlot === 'coordinator' || !s.effort) continue
+        const rolePref = selectRoleFromEffectiveRoster({
+          roster,
+          capabilityTag: s.capabilityTag ?? 'fullstack',
+          roleKey: s.roleKey,
+          teamSlot: s.teamSlot,
+          targetFiles: s.targetFiles,
+          fallbackDefault
+        })
+        if (rolePref.effort && effortOrder[s.effort] < effortOrder[rolePref.effort]) {
+          downgradedLabels.push(`${this.formatStepActor(s)}（${rolePref.effort} → ${s.effort}）`)
+        }
+      }
+      if (downgradedLabels.length > 0) {
+        ecoEffortMessages.push(
+          this.makeBoardMessage(run, {
+            fromRole: '协同编排器',
+            toRole: '用户',
+            kind: 'gate',
+            content: `省流模式 (Eco)：已按省流策略调整推理强度 → ${downgradedLabels.join('、')}。`
+          })
+        )
+      }
+    }
+
     const updated = this.store.saveRun({
       ...this.withThreadContextStat(run, run.coordinatorThreadId, usage),
       title: parsed.title,
@@ -5123,6 +5482,7 @@ export class TeamOrchestratorService {
       boardMessages: [
         ...run.boardMessages,
         ...mergeMessages,
+        ...ecoEffortMessages,
         this.makeBoardMessage(run, {
           fromRole: roster.find((r) => r.teamSlot === 'coordinator')?.name ?? '架构规划总控',
           toRole: '用户',
@@ -5241,13 +5601,85 @@ export class TeamOrchestratorService {
         continue
       }
 
-      // Triad verify gate (D4): pause BEFORE any Eco skip so the user confirms before testing starts
-      if (
+      // Guided Plan Join Barrier: implement+smoke AND test cases (ready or skipped) must meet before verify runs
+      if (step.stepKind === 'verify' && latestRun.flowKind === 'guided_plan') {
+        const tcStatus = latestRun.guidedTestCases?.status ?? 'pending'
+        if (tcStatus === 'writing') {
+          const alreadyNoted = latestRun.boardMessages.some(
+            (m) => m.stepId === step.id && m.kind === 'gate' && m.content.includes('等待主控完成并行')
+          )
+          if (!alreadyNoted) {
+            latestRun = this.store.saveRun({
+              ...latestRun,
+              boardMessages: [
+                ...latestRun.boardMessages,
+                this.makeBoardMessage(latestRun, {
+                  stepId: step.id,
+                  fromRole: '协同编排器',
+                  toRole: '用户',
+                  kind: 'gate',
+                  content: '实施与冒烟已完成，正在等待主控完成并行的测试用例编写后交测试端验收…'
+                })
+              ]
+            })
+            this.emitRun(latestRun)
+          }
+          continue
+        }
+        if (tcStatus === 'pending' || tcStatus === 'failed') {
+          latestRun = await this.raiseGuidedTestCasesGate(latestRun, step)
+          continue
+        }
+        if (tcStatus === 'skipped') {
+          const now = this.now()
+          if (step.workItemStepId) {
+            this.engine.updateWorkItemStep(step.workItemStepId, { isDone: false })
+          }
+          latestRun = this.store.saveRun({
+            ...latestRun,
+            verifyOutcome: 'unverified',
+            steps: latestRun.steps.map((s) =>
+              s.id === step.id
+                ? {
+                    ...s,
+                    status: 'skipped' as const,
+                    summary: '已跳过独立测试用例，实施与冒烟完成后直接进入待验收。',
+                    completedAt: now
+                  }
+                : s
+            ),
+            boardMessages: [
+              ...latestRun.boardMessages,
+              this.makeBoardMessage(latestRun, {
+                stepId: step.id,
+                fromRole: '协同编排器',
+                toRole: '项目管理',
+                kind: 'gate',
+                content: '已跳过独立测试用例与测试端步骤，实施与冒烟结果直接进入看板「待验收」。'
+              })
+            ]
+          })
+          this.syncLinkedWorkItem(latestRun)
+          this.emitRun(latestRun)
+          await this.scheduleReadySteps(latestRun.id)
+          return
+        }
+        // tcStatus === 'ready'
+        await this.syncLinkedSpecPackageStage(latestRun, 'testing')
+        if (
+          normalizeTriadAutopilotPolicy(latestRun.autopilotPolicy).confirmBeforeVerify &&
+          step.verifyGate !== 'approved'
+        ) {
+          latestRun = await this.raiseVerifyGate(latestRun, step)
+          continue
+        }
+      } else if (
         step.stepKind === 'verify' &&
         latestRun.triadBundle &&
         normalizeTriadAutopilotPolicy(latestRun.autopilotPolicy).confirmBeforeVerify &&
         step.verifyGate !== 'approved'
       ) {
+        // Triad verify gate (D4): pause BEFORE any Eco skip so the user confirms before testing starts
         latestRun = await this.raiseVerifyGate(latestRun, step)
         continue
       }
@@ -5352,10 +5784,22 @@ export class TeamOrchestratorService {
     const step = run.steps.find((s) => s.id === stepId)
     if (!project || !step) return
 
+    const reusingGuidedPlannerThread =
+      run.flowKind === 'guided_plan' &&
+      step.stepKind === 'implement' &&
+      run.guidedPlannerRole === 'implementer' &&
+      Boolean(step.threadId) &&
+      step.threadId === run.guidedPlannerThreadId &&
+      (step.roundCount ?? 1) === 1 &&
+      !step.startedAt
     const isSameStepFollowUp = Boolean(step.threadId)
     const round0 = isSameStepFollowUp
       ? {
-          ...(await this.prepareStepThreadForRound(run, step, launchOptions.preserveContext)),
+          ...(await this.prepareStepThreadForRound(
+            run,
+            step,
+            launchOptions.preserveContext || reusingGuidedPlannerThread
+          )),
           isOverflow: false
         }
       : await this.prepareRoleThreadForNewStep(run, step)
@@ -5382,7 +5826,7 @@ export class TeamOrchestratorService {
     const actorLabel = this.formatStepActor(step)
     // T8.1: per-step diff baseline captured on first dispatch, so upstream changes are never charged here
     let diffBaseline = step.diffBaseline
-    if (diffBaseline == null && run.triadBundle && run.baseCommit) {
+    if (diffBaseline == null && (run.triadBundle || run.flowKind === 'guided_plan') && run.baseCommit) {
       const snapshot = await this.gitService
         .getWorkingDiffStats(project.rootPath, run.baseCommit)
         .catch(() => null)
@@ -5393,9 +5837,10 @@ export class TeamOrchestratorService {
       }
     }
     const baseBeforeLaunch = this.store.getRun(runId) ?? run
-    const latestBeforeLaunch = createdFreshThread
-      ? this.appendRoleThread(baseBeforeLaunch, roleKey, workerThreadId, round0.isOverflow)
-      : baseBeforeLaunch
+    const latestBeforeLaunch =
+      createdFreshThread || !baseBeforeLaunch.roleThreads?.[roleKey]
+        ? this.appendRoleThread(baseBeforeLaunch, roleKey, workerThreadId, round0.isOverflow)
+        : baseBeforeLaunch
     const updatedRun = this.store.saveRun({
       ...latestBeforeLaunch,
       status: latestBeforeLaunch.pendingApproval ? 'awaiting_approval' : 'running',
@@ -5440,7 +5885,9 @@ export class TeamOrchestratorService {
     const slicedAgentsGuide = sliceAgentsGuideForStep(agentsGuide, updatedStep)
     const verifierRunsCommands = this.verifierRunsCommands(updatedRun, updatedStep)
     const briefPrompt =
-      isSameStepFollowUp && contextCleared
+      reusingGuidedPlannerThread && reusingThread && !customFollowUpPrompt
+        ? this.buildGuidedPlannerThreadReusePrompt(updatedRun, updatedStep, slicedAgentsGuide)
+        : isSameStepFollowUp && contextCleared
         ? [
             this.buildWorkerStepPrompt(updatedRun, updatedStep, project.name, slicedAgentsGuide),
             `[本轮追加 · 第 ${round} 轮]`,
@@ -5485,6 +5932,7 @@ export class TeamOrchestratorService {
         provider: step.provider,
         modelId: step.modelId,
         effort: step.effort,
+        persistPreference: false,
         ...(updatedStep.executionMode ? { executionMode: updatedStep.executionMode } : {}),
         ...(verifierRunsCommands ? { permissionMode: 'auto' as PermissionMode } : {})
       })
@@ -5582,7 +6030,8 @@ export class TeamOrchestratorService {
         text: peerPrompt,
         provider: targetStep.provider,
         modelId: targetStep.modelId,
-        effort: targetStep.effort
+        effort: targetStep.effort,
+        persistPreference: false
       })
       const track = this.activeThreads.get(targetThreadId)
       if (track) track.turnId = turn.assistantTurnId
@@ -6504,11 +6953,15 @@ export class TeamOrchestratorService {
         (existingThread.modelId !== step.modelId || existingThread.effort !== step.effort)
       ) {
         try {
-          await this.engine.updateThreadSelection(candidateThreadId, {
-            provider: step.provider,
-            modelId: step.modelId,
-            effort: step.effort
-          })
+          await this.engine.updateThreadSelection(
+            candidateThreadId,
+            {
+              provider: step.provider,
+              modelId: step.modelId,
+              effort: step.effort
+            },
+            { persistPreference: false }
+          )
         } catch {
           // Ignore thread selection sync errors
         }
@@ -6555,6 +7008,10 @@ export class TeamOrchestratorService {
     preserveContext = false
   ): Promise<{ threadId: string | null; cleared: boolean }> {
     if (!step.threadId) return { threadId: null, cleared: false }
+    const existingThread = this.engine.getThread(step.threadId)
+    if (existingThread && existingThread.provider !== step.provider) {
+      return { threadId: null, cleared: false }
+    }
     if (preserveContext || !run.triadBundle) return { threadId: step.threadId, cleared: false }
     const policy = normalizeTriadAutopilotPolicy(run.autopilotPolicy)
     const last = this.getLastAssistantTurnSinceClear(step.threadId)
@@ -6688,6 +7145,12 @@ export class TeamOrchestratorService {
       }).id
 
     let threadId: string | null = unitKey ? (byUnit[unitKey] ?? null) : null
+    if (threadId) {
+      const existingThread = this.engine.getThread(threadId)
+      if (existingThread && existingThread.provider !== run.coordinatorProvider) {
+        threadId = null
+      }
+    }
     let note: string | null = null
 
     let clearedLeadStat = false
@@ -6714,8 +7177,10 @@ export class TeamOrchestratorService {
       }
     } else if (!threadId) {
       const usedThreads = new Set(Object.values(byUnit))
+      const coordThread = run.coordinatorThreadId ? this.engine.getThread(run.coordinatorThreadId) : null
       const coordinatorIdle =
         run.coordinatorThreadId &&
+        (!coordThread || coordThread.provider === run.coordinatorProvider) &&
         !usedThreads.has(run.coordinatorThreadId) &&
         !this.activeThreads.has(run.coordinatorThreadId)
       if (coordinatorIdle) threadId = run.coordinatorThreadId
@@ -6795,6 +7260,7 @@ export class TeamOrchestratorService {
         provider: run.coordinatorProvider,
         modelId: run.coordinatorModelId,
         effort: run.coordinatorEffort,
+        persistPreference: false,
         ...(options.executionMode ? { executionMode: options.executionMode } : {})
       })
       const track = this.activeThreads.get(coordThreadId)
@@ -7853,18 +8319,26 @@ export class TeamOrchestratorService {
       }
     }
 
+    const isGuidedSkipped =
+      run.flowKind === 'guided_plan' &&
+      (run.guidedTestCases?.status === 'skipped' || run.verifyOutcome === 'unverified')
+
     // Per user decision: automatically mark linked WorkItem as 'done' with real Git stats & timestamps
+    // (For guided_plan when user chose to skip independent testing, park in 'in_review' for manual sign-off)
     if (run.workItemId) {
       const updatedWi = this.engine.updateWorkItem(run.workItemId, {
-        status: 'done',
+        status: isGuidedSkipped ? 'in_review' : 'done',
         changedFilesJson: JSON.stringify(changedFiles),
         headCommit: finalCommit ?? run.baseCommit,
-        completedAt,
+        ...(isGuidedSkipped ? {} : { completedAt }),
         metaJson: JSON.stringify({
           teamRunId: run.id,
-          source: 'team_command',
+          source: run.flowKind === 'guided_plan' ? 'guided_plan' : 'team_command',
           rolesUsed,
-          durationMs: totalDurationMs
+          durationMs: totalDurationMs,
+          ...(run.flowKind === 'guided_plan' && run.planStorageMode
+            ? { planStorageMode: run.planStorageMode }
+            : {})
         })
       })
       if (updatedWi) {
@@ -7874,6 +8348,10 @@ export class TeamOrchestratorService {
           workItem: updatedWi
         })
       }
+    }
+
+    if (run.flowKind === 'guided_plan') {
+      await this.syncLinkedSpecPackageStage(run, isGuidedSkipped ? 'testing' : 'archived')
     }
 
     const changeLog: ProjectChangeLogRecord = {
@@ -7902,8 +8380,9 @@ export class TeamOrchestratorService {
     const verifyOutcome: TeamRunRecord['verifyOutcome'] =
       run.verifyOutcome ??
       (run.triadBundle && verifyStep ? (verifyStep.status === 'completed' ? 'verified' : 'unverified') : null)
-    const verifyNote =
-      verifyOutcome === 'unverified'
+    const verifyNote = isGuidedSkipped
+      ? '（已跳过独立测试，已移交看板「待验收」）'
+      : verifyOutcome === 'unverified'
         ? '（未经测试端验收）'
         : verifyOutcome === 'skipped_eco'
           ? '（按省流规则跳过 AI 验收）'
@@ -7925,7 +8404,9 @@ export class TeamOrchestratorService {
           fromRole: '协同编排器',
           toRole: '项目管理',
           kind: 'delivery',
-          content: `协同执行已完成并自动归档至项目管理${verifyNote}（${kindLabel} → 已完成）：改动 ${changedFiles.length} 个文件（+${totalAdds} / -${totalDels}）。`,
+          content: isGuidedSkipped
+            ? `实施与冒烟已完成并同步项目管理${verifyNote}（${kindLabel} → 待验收）：改动 ${changedFiles.length} 个文件（+${totalAdds} / -${totalDels}）。`
+            : `协同执行已完成并自动归档至项目管理${verifyNote}（${kindLabel} → 已完成）：改动 ${changedFiles.length} 个文件（+${totalAdds} / -${totalDels}）。`,
           artifactFiles: changedFiles.slice(0, 10).map((f) => f.path)
         })
       ]
@@ -8152,6 +8633,10 @@ export class TeamOrchestratorService {
                 : [])
             ]
 
+    if (run.flowKind === 'guided_plan') {
+      return this.buildGuidedWorkerStepPrompt(run, step, projectName, agentsGuide, protocolLines)
+    }
+
     if (run.triadBundle) {
       return this.buildTriadWorkerStepPrompt(run, step, projectName, agentsGuide, protocolLines, {
         actorLabel,
@@ -8364,7 +8849,7 @@ export class TeamOrchestratorService {
     const nextMeta: Record<string, unknown> = {
       ...existingMeta,
       teamRunId: run.id,
-      source: 'team_command',
+      source: run.flowKind === 'guided_plan' ? 'guided_dev' : 'team_command',
       costProfile: run.costProfile ?? 'balanced',
       executionMode: run.executionMode ?? 'confirm',
       totalTokens: run.totalUsage?.totalTokens ?? 0
@@ -8441,29 +8926,23 @@ export class TeamOrchestratorService {
     if (roles.length === 0) return []
     const defaultProvider = this.resolveProjectDefaultProvider(projectId)
     const pref = this.engine.getEffectiveProjectPreference(projectId)
-    const configs = new Map(this.store.listRoleConfigs(projectId).map((c) => [c.roleKey, c]))
-
-    // Roles with an explicit team config win over roles whose slot is only inferred from
-    // their name (e.g. a legacy「产品」role must not shadow a configured coordinator).
-    // Array.prototype.sort is stable, so sort_order is preserved within each group.
-    const ordered = [...roles].sort(
-      (a, b) => Number(!configs.has(a.roleKey)) - Number(!configs.has(b.roleKey))
-    )
-    return ordered.map((role) => {
-      const cfg = configs.get(role.roleKey)
-      return {
-        roleKey: role.roleKey,
-        name: role.name,
-        teamSlot: cfg?.teamSlot ?? inferDefaultTeamRoleSlot(role.roleKey, role.name),
-        provider: role.provider ?? defaultProvider,
-        modelId: role.modelId ?? (role.provider ? null : (pref?.modelId ?? null)),
-        effort: cfg?.effort ?? pref?.effort ?? 'high',
-        writeScope: cfg?.writeScope ?? inferDefaultWriteScope(role.roleKey, role.name),
-        approvalPolicy: cfg?.approvalPolicy ?? 'gate_high_risk',
-        responsibilitiesMd: role.responsibilitiesMd,
-        enabledForTeam: cfg ? cfg.enabledForTeam : role.enabled
-      }
-    })
+    return resolveEffectiveRolesForProject({
+      roles,
+      roleConfigs: this.store.listRoleConfigs(projectId),
+      defaultProvider,
+      projectPref: pref
+    }).map((r) => ({
+      roleKey: r.roleKey,
+      name: r.name,
+      teamSlot: r.teamSlot,
+      provider: r.provider ?? defaultProvider,
+      modelId: r.modelId,
+      effort: r.effort,
+      writeScope: r.writeScope,
+      approvalPolicy: r.approvalPolicy,
+      responsibilitiesMd: r.responsibilitiesMd,
+      enabledForTeam: r.enabledForTeam
+    }))
   }
 
   private matchRoleForStep(
@@ -8588,7 +9067,7 @@ export class TeamOrchestratorService {
       seen = new Set<string>()
       this.notifiedAttentionKeys.set(run.id, seen)
     }
-    for (const item of items) {
+      for (const item of items) {
       if (seen.has(item.key)) continue
       seen.add(item.key)
       try {
@@ -8597,6 +9076,1639 @@ export class TeamOrchestratorService {
         // Notification failures must never break orchestration
       }
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Guided Dev / Plan Flow (/dev -> Agent Plan -> Verify Plan & Revise -> Parallel Impl + Test Cases -> Join -> Verify)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Starts a `/dev` guided development run from an existing discussion thread (or fresh supplement):
+   * extracts verified conversation context, invokes the configured planner role (`coordinator` or
+   * `implementer`) strictly in read-only Agent Plan mode (`executionMode: 'plan'`), syncs to PM, and
+   * pauses in `awaiting_run` for user verification before implementation begins.
+   */
+  async startGuidedDev(input: StartGuidedDevInput): Promise<TeamRunRecord> {
+    const project = this.engine.getProject(input.projectId)
+    if (!project) {
+      throw new Error(`未找到目标工程（${input.projectId}）`)
+    }
+
+    const transcript = input.sourceThreadId
+      ? this.engine.getThreadTranscript(input.sourceThreadId)
+      : null
+    const conversationDigest = transcript
+      ? extractConversationRequirementsDigest(transcript.turns)
+      : ''
+    const supplement = input.supplement?.trim() ?? ''
+    if (!conversationDigest && !supplement) {
+      throw new Error('当前对话尚无需求讨论内容；请先在对话中讨论核对需求，或使用 /dev <需求描述> 发起')
+    }
+
+    const projectSettings = this.store.getProjectSettings(project.id)
+    const plannerRole: GuidedPlannerRole =
+      input.plannerRole ?? projectSettings.guidedPlannerRole ?? 'coordinator'
+    const planStorageMode: TeamPlanStorageMode = projectSettings.planStorageMode ?? 'repo_and_db'
+    const executionMode: TeamExecutionMode =
+      input.executionMode ?? projectSettings.defaultExecutionMode ?? 'confirm'
+    const costProfile: TeamCostProfile = input.costProfile ?? projectSettings.costProfile ?? 'balanced'
+
+    const roster = this.resolveEffectiveTeamRoster(project.id)
+    const projectPref = this.engine.getEffectiveProjectPreference(project.id)
+    const fallbackDefault = {
+      provider:
+        input.preferredProvider ??
+        projectPref.provider ??
+        this.resolveProjectDefaultProvider(project.id),
+      modelId:
+        input.preferredModelId !== undefined
+          ? input.preferredModelId
+          : (projectPref.modelId ?? null),
+      effort: (input.preferredEffort !== undefined
+        ? input.preferredEffort
+        : (projectPref.effort ?? 'high')) as EffortLevel | null
+    }
+
+    const coordinator = selectRoleFromEffectiveRoster({
+      roster,
+      capabilityTag: 'planning',
+      teamSlot: 'coordinator',
+      fallbackDefault
+    })
+    const implementer = selectRoleFromEffectiveRoster({
+      roster,
+      capabilityTag: 'fullstack',
+      teamSlot: 'implementer',
+      fallbackDefault
+    })
+    const planner = plannerRole === 'implementer' ? implementer : coordinator
+    const coordEffort = resolveEffortForCostProfile(
+      costProfile,
+      coordinator.effort,
+      'coordinator',
+      'M'
+    )
+    const plannerEffort = resolveEffortForCostProfile(
+      costProfile,
+      planner.effort,
+      plannerRole === 'implementer' ? 'implementer' : 'coordinator',
+      'M'
+    )
+
+    const combinedRequirements =
+      conversationDigest && supplement
+        ? `${conversationDigest}\n\n### /dev 补充说明\n${supplement}`
+        : conversationDigest || supplement
+
+    const firstUserTurn = transcript?.turns
+      .filter((t) => t.role === 'user' && t.userText?.trim() && !/^\/dev\b/i.test(t.userText.trim()))
+      .slice(-1)[0]?.userText
+    const titleSeed =
+      supplement || firstUserTurn?.trim() || transcript?.thread.title || '需求规划与多角色交付'
+    const initialTitle = summarizePromptAsTitle(titleSeed)
+    const initialKind = inferWorkItemKindFromPrompt(`${titleSeed}\n${combinedRequirements.slice(0, 400)}`)
+    const initialPriority = inferPriorityFromPrompt(`${titleSeed}\n${combinedRequirements.slice(0, 400)}`)
+
+    const now = this.now()
+    const runId = `team_${randomUUID().slice(0, 10)}`
+    const createdWi = this.engine.createWorkItem({
+      projectId: project.id,
+      kind: initialKind,
+      title: initialTitle,
+      descriptionMd: combinedRequirements.slice(0, 1200),
+      status: 'planning',
+      priority: initialPriority,
+      metaJson: JSON.stringify({
+        teamRunId: runId,
+        source: 'guided_dev',
+        plannerRole,
+        planStorageMode,
+        costProfile,
+        executionMode
+      })
+    })
+    this.onWorkEvent({
+      type: 'workItem.updated',
+      projectId: project.id,
+      workItem: createdWi
+    })
+
+    if (input.sourceThreadId) {
+      this.engine.createEntityLink({
+        projectId: project.id,
+        srcType: 'thread',
+        srcId: input.sourceThreadId,
+        dstType: 'work_item',
+        dstId: createdWi.id,
+        relation: 'planned_by_guided_dev'
+      })
+    }
+
+    const plannerLabel =
+      plannerRole === 'implementer'
+        ? implementer.name || '研发实施'
+        : coordinator.name || '主控规划'
+    const plannerThread = this.engine.createThread({
+      projectId: project.id,
+      title: `/dev Plan (${plannerLabel}) · ${initialTitle}`,
+      provider: planner.provider,
+      modelId: planner.modelId,
+      effort: plannerEffort,
+      workItemId: createdWi.id,
+      threadKind: 'task_exec'
+    })
+
+    const storageHint =
+      planStorageMode === 'repo_and_db' ? '落盘 .coding/plans/ + 数据库' : '仅存项目管理数据库'
+    const initialRun = this.store.saveRun({
+      id: runId,
+      projectId: project.id,
+      sourceThreadId: input.sourceThreadId ?? null,
+      coordinatorThreadId: plannerRole === 'coordinator' ? plannerThread.id : null,
+      coordinatorProvider: coordinator.provider,
+      coordinatorModelId: coordinator.modelId,
+      coordinatorEffort: coordEffort,
+      executionMode,
+      costProfile,
+      flowKind: 'guided_plan',
+      specPackageId: null,
+      planStorageMode,
+      guidedPlannerRole: plannerRole,
+      guidedPlannerThreadId: plannerThread.id,
+      guidedPlanMarkdown: null,
+      guidedPlanRevisionCount: 0,
+      guidedTestCases: null,
+      complexity: 'M',
+      enableDeterministicGate: projectSettings.enableDeterministicGate ?? true,
+      tokenBudgetSoftLimit: projectSettings.tokenBudgetSoftLimit ?? null,
+      maxReviewRounds: projectSettings.maxReviewRounds,
+      triadBundle: null,
+      autopilotPolicy: {
+        ...DEFAULT_TRIAD_AUTOPILOT_POLICY,
+        confirmBeforeVerify: executionMode !== 'auto',
+        strictDirectives: false,
+        enforceFileScopeGuard: false,
+        singleImplementer: true,
+        maxReviewRounds: projectSettings.maxReviewRounds,
+        tokenBudgetSoftLimit: projectSettings.tokenBudgetSoftLimit ?? null
+      },
+      userPrompt: combinedRequirements,
+      title: initialTitle,
+      summary: supplement || '基于主对话已核对需求生成实施计划',
+      kind: initialKind,
+      priority: initialPriority,
+      status: 'planning',
+      steps: [],
+      boardMessages: [
+        {
+          id: `tmsg_${randomUUID().slice(0, 8)}`,
+          runId,
+          seq: 1,
+          stepId: null,
+          fromRole: '用户',
+          toRole: plannerLabel,
+          provider: planner.provider,
+          modelId: planner.modelId,
+          kind: 'plan',
+          content: `[/dev 移交规划] 已提取主对话需求并派给「${plannerLabel}」（${planner.provider}${planner.modelId ? ` / ${planner.modelId}` : ''}）在原生 Plan 模式下制定实施计划（${storageHint}）。`,
+          artifactFiles: [],
+          createdAt: now
+        }
+      ],
+      pendingApproval: null,
+      planId: null,
+      workItemId: createdWi.id,
+      baseCommit: null,
+      finalCommit: null,
+      changedFiles: [],
+      error: null,
+      createdAt: now,
+      startedAt: null,
+      completedAt: null,
+      updatedAt: now
+    })
+    this.emitRun(initialRun)
+
+    const planPrompt = buildGuidedDevPlanPrompt({
+      conversationDigest,
+      supplement,
+      plannerRole
+    })
+    this.activeThreads.set(plannerThread.id, {
+      runId: initialRun.id,
+      phase: 'guided_planning',
+      unitKey: 'guided_planning',
+      accumulatedText: ''
+    })
+
+    try {
+      const turn = await this.engine.sendTurn({
+        threadId: plannerThread.id,
+        text: planPrompt,
+        displayText: supplement ? `/dev ${supplement}` : '/dev 依据主对话需求生成实施计划',
+        provider: planner.provider,
+        modelId: planner.modelId,
+        effort: plannerEffort,
+        executionMode: 'plan',
+        permissionMode: 'read_only',
+        persistPreference: false
+      })
+      const track = this.activeThreads.get(plannerThread.id)
+      if (track) track.turnId = turn.assistantTurnId
+    } catch (err) {
+      this.activeThreads.delete(plannerThread.id)
+      const errMsg = err instanceof Error ? err.message : '启动 Plan 规划失败'
+      const failedRun = this.store.saveRun({
+        ...initialRun,
+        status: 'failed',
+        error: errMsg,
+        boardMessages: [
+          ...initialRun.boardMessages,
+          this.makeBoardMessage(initialRun, {
+            fromRole: plannerLabel,
+            toRole: '用户',
+            provider: planner.provider,
+            modelId: planner.modelId,
+            kind: 'error',
+            content: `启动 Plan 规划失败：${errMsg}`
+          })
+        ]
+      })
+      this.syncLinkedWorkItem(failedRun)
+      this.emitRun(failedRun)
+      return failedRun
+    }
+
+    return this.store.getRun(initialRun.id) ?? initialRun
+  }
+
+  /**
+   * Requests an incremental revision to the generated implementation plan inside the planner's
+   * read-only Plan thread, refreshing PM & `.coding/plans/` in place when finished.
+   */
+  async reviseGuidedPlan(input: ReviseGuidedPlanInput): Promise<TeamRunRecord | null> {
+    const run = this.store.getRun(input.runId)
+    if (!run || run.flowKind !== 'guided_plan') return null
+    if (run.status !== 'awaiting_run' && run.status !== 'failed') {
+      throw new Error('仅能在「待核实计划」状态下提出修订意见')
+    }
+    const feedback = input.feedback.trim()
+    if (!feedback) {
+      throw new Error('请输入要修改或补充的计划意见')
+    }
+    const project = this.engine.getProject(run.projectId)
+    if (!project) return null
+
+    const plannerRole: GuidedPlannerRole = run.guidedPlannerRole ?? 'coordinator'
+    const costProfile: TeamCostProfile = run.costProfile ?? 'balanced'
+    const roster = this.resolveEffectiveTeamRoster(project.id)
+    const projectPref = this.engine.getEffectiveProjectPreference(project.id)
+    const fallbackDefault = {
+      provider: projectPref.provider ?? this.resolveProjectDefaultProvider(project.id),
+      modelId: projectPref.modelId ?? null,
+      effort: (projectPref.effort ?? 'high') as EffortLevel | null
+    }
+    const planner = selectRoleFromEffectiveRoster({
+      roster,
+      capabilityTag: plannerRole === 'implementer' ? 'fullstack' : 'planning',
+      teamSlot: plannerRole,
+      fallbackDefault
+    })
+    const plannerEffort = resolveEffortForCostProfile(
+      costProfile,
+      planner.effort,
+      plannerRole === 'implementer' ? 'implementer' : 'coordinator',
+      run.complexity ?? 'M'
+    )
+    const plannerLabel =
+      plannerRole === 'implementer' ? planner.name || '研发实施' : planner.name || '主控规划'
+
+    let threadId = run.guidedPlannerThreadId ?? null
+    let switchedThread = false
+    if (threadId) {
+      const existingThread = this.engine.getThread(threadId)
+      if (existingThread && existingThread.provider !== planner.provider) {
+        threadId = null
+        switchedThread = true
+      }
+    } else {
+      switchedThread = true
+    }
+
+    if (!threadId) {
+      threadId = this.engine.createThread({
+        projectId: project.id,
+        title: `/dev 修订计划 (${plannerLabel}) · ${run.title}`,
+        provider: planner.provider,
+        modelId: planner.modelId,
+        effort: plannerEffort,
+        workItemId: run.workItemId,
+        threadKind: 'task_exec'
+      }).id
+    }
+
+    const saved = this.store.saveRun({
+      ...run,
+      status: 'planning',
+      error: null,
+      guidedPlannerThreadId: threadId,
+      ...(plannerRole === 'coordinator' ? { coordinatorThreadId: threadId } : {}),
+      boardMessages: [
+        ...run.boardMessages,
+        this.makeBoardMessage(run, {
+          fromRole: '用户',
+          toRole: plannerLabel,
+          provider: planner.provider,
+          modelId: planner.modelId,
+          kind: 'brief',
+          content: `[计划修订意见] ${feedback}`
+        })
+      ]
+    })
+    this.syncLinkedWorkItem(saved)
+    this.emitRun(saved)
+
+    const revisionPrompt = buildGuidedPlanRevisionPrompt({
+      feedback,
+      ...(switchedThread ? { previousPlanMarkdown: run.guidedPlanMarkdown } : {})
+    })
+    this.activeThreads.set(threadId, {
+      runId: saved.id,
+      phase: 'guided_planning',
+      unitKey: 'guided_planning',
+      accumulatedText: ''
+    })
+
+    try {
+      const turn = await this.engine.sendTurn({
+        threadId,
+        text: revisionPrompt,
+        displayText: `修订计划：${feedback}`,
+        provider: planner.provider,
+        modelId: planner.modelId,
+        effort: plannerEffort,
+        executionMode: 'plan',
+        permissionMode: 'read_only',
+        persistPreference: false
+      })
+      const track = this.activeThreads.get(threadId)
+      if (track) track.turnId = turn.assistantTurnId
+    } catch (err) {
+      this.activeThreads.delete(threadId)
+      const errMsg = err instanceof Error ? err.message : '发起计划修订失败'
+      const restored = this.store.saveRun({
+        ...saved,
+        status: saved.guidedPlanMarkdown ? 'awaiting_run' : 'failed',
+        error: errMsg,
+        boardMessages: [
+          ...saved.boardMessages,
+          this.makeBoardMessage(saved, {
+            fromRole: plannerLabel,
+            toRole: '用户',
+            provider: planner.provider,
+            modelId: planner.modelId,
+            kind: 'error',
+            content: `发起计划修订失败：${errMsg}`
+          })
+        ]
+      })
+      this.syncLinkedWorkItem(restored)
+      this.emitRun(restored)
+      return restored
+    }
+
+    return this.store.getRun(saved.id) ?? saved
+  }
+
+  private async finalizeGuidedPlanningTurn(
+    runId: string,
+    fullText: string,
+    usage: TurnUsage | null
+  ): Promise<void> {
+    const run = this.store.getRun(runId)
+    if (!run || run.status !== 'planning') return
+    const project = this.engine.getProject(run.projectId)
+    if (!project) return
+
+    const planMarkdown = fullText.trim()
+    if (!planMarkdown) {
+      const failed = this.store.saveRun({
+        ...run,
+        status: run.guidedPlanMarkdown ? 'awaiting_run' : 'failed',
+        error: '规划角色未返回有效实施计划正文'
+      })
+      this.syncLinkedWorkItem(failed)
+      this.emitRun(failed)
+      return
+    }
+
+    const planStorageMode: TeamPlanStorageMode = run.planStorageMode ?? 'repo_and_db'
+    const costProfile: TeamCostProfile = run.costProfile ?? 'balanced'
+    const plannerRole: GuidedPlannerRole = run.guidedPlannerRole ?? 'coordinator'
+    const meta = extractGuidedPlanMetadata(planMarkdown, run.userPrompt)
+    const complexity: TeamTaskComplexity =
+      meta.checklistItems.length >= 6 ? 'L' : meta.checklistItems.length >= 3 ? 'M' : 'S'
+
+    const roster = this.resolveEffectiveTeamRoster(project.id)
+    const projectPref = this.engine.getEffectiveProjectPreference(project.id)
+    const fallbackDefault = {
+      provider: projectPref.provider ?? this.resolveProjectDefaultProvider(project.id),
+      modelId: projectPref.modelId ?? null,
+      effort: (projectPref.effort ?? 'high') as EffortLevel | null
+    }
+    const implementer = selectRoleFromEffectiveRoster({
+      roster,
+      capabilityTag: 'fullstack',
+      teamSlot: 'implementer',
+      targetFiles: meta.targetFiles,
+      fallbackDefault
+    })
+    const tester = selectRoleFromEffectiveRoster({
+      roster,
+      capabilityTag: 'testing',
+      teamSlot: 'tester',
+      fallbackDefault
+    })
+    const implEffort = resolveEffortForCostProfile(
+      costProfile,
+      implementer.effort,
+      'implementer',
+      complexity
+    )
+    const testerEffort = resolveEffortForCostProfile(costProfile, tester.effort, 'tester', complexity)
+
+    let activeSlug =
+      run.triadBundle?.implPath
+        ?.replace(/^\.coding\/plans\//, '')
+        .replace(/-impl\.md$/i, '') || meta.slug
+    let triadBundle: TeamRunRecord['triadBundle'] = run.triadBundle ?? null
+    let planSourcePath: string | null = triadBundle?.implPath ?? null
+    let specMd = buildGuidedSpecMarkdown({
+      title: meta.title,
+      summary: meta.summary,
+      requirementsMd: run.userPrompt,
+      slug: activeSlug
+    })
+    let implMd = buildGuidedImplMarkdown({
+      title: meta.title,
+      summary: meta.summary,
+      planMarkdown,
+      checklistItems: meta.checklistItems,
+      smokeChecks: meta.smokeChecks,
+      slug: activeSlug
+    })
+
+    if (planStorageMode === 'repo_and_db') {
+      if (!triadBundle?.specPath || !triadBundle?.implPath) {
+        const allocated = await allocateGuidedPlanBundlePaths(project.rootPath, meta.slug)
+        activeSlug = allocated.slug
+        triadBundle = { specPath: allocated.specPath, implPath: allocated.implPath }
+      }
+      specMd = buildGuidedSpecMarkdown({
+        title: meta.title,
+        summary: meta.summary,
+        requirementsMd: run.userPrompt,
+        slug: activeSlug
+      })
+      implMd = buildGuidedImplMarkdown({
+        title: meta.title,
+        summary: meta.summary,
+        planMarkdown,
+        checklistItems: meta.checklistItems,
+        smokeChecks: meta.smokeChecks,
+        slug: activeSlug
+      })
+      await writeGuidedPlanFile(project.rootPath, triadBundle.specPath!, specMd)
+      await writeGuidedPlanFile(project.rootPath, triadBundle.implPath!, implMd)
+      planSourcePath = triadBundle.implPath!
+    } else {
+      triadBundle = null
+      planSourcePath = null
+    }
+
+    const planRecord =
+      run.planId && this.engine.updatePlan
+        ? (this.engine.updatePlan(run.planId, {
+            title: meta.title,
+            goal: meta.summary,
+            status: 'active',
+            ...(planSourcePath ? { sourcePath: planSourcePath } : {})
+          }) ??
+          this.engine.getPlan?.(run.planId) ??
+          null)
+        : this.engine.createPlan({
+            projectId: project.id,
+            title: meta.title,
+            goal: meta.summary,
+            status: 'active',
+            ...(planSourcePath ? { sourcePath: planSourcePath } : {})
+          })
+    if (planRecord) {
+      this.onWorkEvent({ type: 'plan.updated', projectId: project.id, plan: planRecord })
+    }
+
+    let specPackage: SpecPackageRecord | null = null
+    const existingSpec = run.specPackageId
+      ? (this.engine.getSpecPackage?.(run.specPackageId) ?? null)
+      : null
+    if (existingSpec) {
+      specPackage =
+        this.engine.updateSpecPackage?.(existingSpec.id, {
+          planId: planRecord?.id ?? existingSpec.planId,
+          title: meta.title,
+          summary: meta.summary,
+          stage: 'plan',
+          specMd,
+          planMd: implMd
+        }) ?? existingSpec
+    } else if (this.engine.createSpecPackage) {
+      specPackage = this.engine.createSpecPackage({
+        projectId: project.id,
+        planId: planRecord?.id ?? null,
+        code: planRecord?.code,
+        title: meta.title,
+        summary: meta.summary,
+        stage: 'plan',
+        specMd,
+        planMd: implMd,
+        testMd: '',
+        activeThreadId: run.sourceThreadId ?? null
+      })
+    }
+    if (specPackage) {
+      this.onPmEvent?.({ type: 'spec.updated', projectId: project.id, specPackage })
+    }
+
+    const projectSettings = this.store.getProjectSettings(project.id)
+    let workItemId = run.workItemId
+    const existingWi = workItemId ? this.engine.getWorkItem(workItemId) : null
+    const workItemCode = existingWi?.code ?? planRecord?.code ?? 'DEV'
+    if (existingWi) {
+      this.engine.updateWorkItem(existingWi.id, {
+        planId: planRecord?.id ?? existingWi.planId,
+        ...(specPackage ? { specPackageId: specPackage.id } : {}),
+        title: meta.title,
+        kind: meta.kind,
+        priority: meta.priority,
+        descriptionMd: meta.summary,
+        acceptanceMd: meta.smokeChecks.join('\n'),
+        status: 'todo'
+      })
+    } else {
+      const created = this.engine.createWorkItem({
+        projectId: project.id,
+        planId: planRecord?.id ?? null,
+        ...(specPackage ? { specPackageId: specPackage.id } : {}),
+        kind: meta.kind,
+        title: meta.title,
+        descriptionMd: meta.summary,
+        acceptanceMd: meta.smokeChecks.join('\n'),
+        status: 'todo',
+        priority: meta.priority,
+        metaJson: JSON.stringify({
+          teamRunId: run.id,
+          source: 'guided_dev',
+          plannerRole,
+          planStorageMode
+        })
+      })
+      workItemId = created.id
+    }
+
+    const prevImplStep = run.steps.find((s) => s.id === 'step_impl')
+    const prevVerifyStep = run.steps.find((s) => s.id === 'step_verify')
+    const implWiStepId =
+      prevImplStep?.workItemStepId ??
+      (workItemId
+        ? this.engine.createWorkItemStep({
+            workItemId,
+            title: `[${implementer.name || '研发实施'}] 按实施计划开发并完成冒烟测试`,
+            sortOrder: 1
+          }).id
+        : null)
+    const verifyWiStepId =
+      prevVerifyStep?.workItemStepId ??
+      (workItemId
+        ? this.engine.createWorkItemStep({
+            workItemId,
+            title: `[${tester.name || '测试验收'}] 按主控测试用例独立验收`,
+            sortOrder: 2
+          }).id
+        : null)
+
+    let inheritedImplThreadId: string | null = prevImplStep?.threadId ?? null
+    if (!inheritedImplThreadId && plannerRole === 'implementer' && run.guidedPlannerThreadId) {
+      const plannerThread = this.engine.getThread(run.guidedPlannerThreadId)
+      if (!plannerThread || plannerThread.provider === implementer.provider) {
+        inheritedImplThreadId = run.guidedPlannerThreadId
+      }
+    }
+
+    const filteredVerifyCommands = meta.verifyCommands.filter((c) =>
+      isSafeVerifyCommand(c, projectSettings.verifyCommandAllowPrefixes)
+    )
+    const verifyRunsCommands = DEFAULT_TRIAD_AUTOPILOT_POLICY.verifyAccess === 'run_commands'
+    const implStep: TeamPlanStep = {
+      id: 'step_impl',
+      order: 1,
+      title: `实施与冒烟：${meta.title}`,
+      description: [
+        triadBundle?.implPath
+          ? `已核实实施计划（已落盘至 \`${triadBundle.implPath}\` 并同步到看板 [${workItemCode}]）：`
+          : `已核实实施计划（已同步到看板 [${workItemCode}]）：`,
+        planMarkdown,
+        meta.smokeChecks.length > 0
+          ? `冒烟验证清单：\n${meta.smokeChecks.map((c) => `- ${c}`).join('\n')}`
+          : '请在完成代码开发后执行核心冒烟测试与本地检查，确保主流程可编译可运行。'
+      ].join('\n\n'),
+      roleKey: implementer.roleKey,
+      roleName: implementer.name || '研发实施',
+      workerHandle: 'impl',
+      capabilityTag: 'fullstack',
+      teamSlot: 'implementer',
+      provider: implementer.provider,
+      modelId: implementer.modelId,
+      effort: implEffort,
+      dependsOn: [],
+      targetFiles: meta.targetFiles,
+      verifyCommands: filteredVerifyCommands,
+      acceptanceCriteria:
+        meta.smokeChecks.length > 0
+          ? meta.smokeChecks.join('；')
+          : '完成实施计划步骤并自测冒烟通过',
+      ...(meta.smokeAcs.length > 0 ? { smokeAcs: meta.smokeAcs } : {}),
+      stepKind: 'implement',
+      executionMode: 'default',
+      enabled: true,
+      status: 'pending',
+      threadId: inheritedImplThreadId,
+      workItemId: null,
+      workItemStepId: implWiStepId,
+      summary: '',
+      error: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null,
+      changedFiles: []
+    }
+
+    const verifyStep: TeamPlanStep = {
+      id: 'step_verify',
+      order: 2,
+      title: `独立验收：${meta.title}`,
+      description:
+        '等待实施端完成代码与冒烟测试，并等待主控（按需并行）编写的测试用例清单就绪后执行独立验收。',
+      roleKey: tester.roleKey,
+      roleName: tester.name || '测试验收',
+      workerHandle: 'tester',
+      capabilityTag: 'testing',
+      teamSlot: 'tester',
+      provider: tester.provider,
+      modelId: tester.modelId,
+      effort: testerEffort,
+      dependsOn: [implStep.id],
+      targetFiles: [],
+      verifyCommands: [],
+      acceptanceCriteria: '依据主控测试用例与实施端冒烟结果逐条验收',
+      stepKind: 'verify',
+      executionMode: verifyRunsCommands ? 'default' : 'plan',
+      enabled: true,
+      status: 'pending',
+      threadId: prevVerifyStep?.threadId ?? null,
+      workItemId: null,
+      workItemStepId: verifyWiStepId,
+      summary: '',
+      error: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null,
+      changedFiles: []
+    }
+
+    const sharedContextPack = [
+      run.userPrompt?.trim() ? `[需求整理]\n${run.userPrompt.trim().slice(0, 4000)}` : '',
+      `[已确认实施计划]\n${planMarkdown.slice(0, 8000)}`,
+      meta.smokeChecks.length > 0
+        ? `[冒烟测试清单]\n${meta.smokeChecks.map((c) => `- ${c}`).join('\n')}`
+        : ''
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+
+    const nextRevisionCount = (run.guidedPlanRevisionCount ?? 0) + 1
+    const plannerUsage = mergeTokenUsage(run.coordinatorUsage, usage)
+    const totalUsage = addTokenUsages([plannerUsage, ...run.steps.map((s) => s.usage)])
+    const storageDesc =
+      planStorageMode === 'repo_and_db' && triadBundle
+        ? `已同步至 ${triadBundle.specPath}、${triadBundle.implPath} 与项目管理`
+        : '已同步至项目管理数据库（按项目设置仅存数据库）'
+    const reuseNote =
+      plannerRole === 'implementer' && inheritedImplThreadId
+        ? '；批准后将直接复用此实施会话接着编码'
+        : ''
+
+    const saved = this.store.saveRun({
+      ...this.withThreadContextStat(run, run.guidedPlannerThreadId, usage),
+      title: meta.title,
+      summary: meta.summary,
+      kind: meta.kind,
+      priority: meta.priority,
+      complexity,
+      planId: planRecord?.id ?? run.planId,
+      workItemId,
+      specPackageId: specPackage?.id ?? run.specPackageId,
+      triadBundle,
+      sharedContextPack,
+      guidedPlanMarkdown: planMarkdown,
+      guidedPlanRevisionCount: nextRevisionCount,
+      coordinatorUsage: plannerUsage,
+      totalUsage,
+      status: 'awaiting_run',
+      error: null,
+      steps: [implStep, verifyStep],
+      boardMessages: [
+        ...run.boardMessages,
+        this.makeBoardMessage(run, {
+          fromRole: plannerRole === 'implementer' ? implementer.name || '研发实施' : '主控规划',
+          toRole: '用户',
+          kind: 'plan',
+          content: `[实施计划${nextRevisionCount > 1 ? ` · 第 ${nextRevisionCount} 版` : '已就绪'}] ${meta.title}（${storageDesc}${reuseNote}）。请核实计划：可直接「核实通过 · 启动实施」，或在下方输入意见继续修订。`,
+          artifactFiles: [triadBundle?.specPath, triadBundle?.implPath].filter((p): p is string =>
+            Boolean(p)
+          )
+        })
+      ]
+    })
+
+    this.syncLinkedWorkItem(saved, planRecord?.id ? { planId: planRecord.id } : undefined)
+    this.emitRun(saved)
+  }
+
+  private buildGuidedPlannerThreadReusePrompt(
+    run: TeamRunRecord,
+    step: TeamPlanStep,
+    agentsGuide: string | null
+  ): string {
+    const smokeHint = step.acceptanceCriteria ? `冒烟验证要求：${step.acceptanceCriteria}` : ''
+    const fileHint =
+      run.triadBundle?.implPath
+        ? `实施计划已归档到 \`${run.triadBundle.implPath}\` 并同步看板；请严格按上方你刚制定的计划实施（如遇必要偏差请说明）。`
+        : '实施计划已同步项目管理看板；请严格按上方你刚制定的计划实施（如遇必要偏差请说明）。'
+    return [
+      `[WORKBENCH /dev · 核实通过，立即开始实施]`,
+      '用户已核实通过你上方通过 Plan 模式制定的实施计划，现已解除只读限制，请直接在此会话延续上下文开始动手开发。',
+      fileHint,
+      smokeHint,
+      `实施与冒烟规范：
+- 改完代码后必须亲自运行本地检查与冒烟验证，确认主链路可编译可运行。
+- 完成后请在末尾单独一行输出：\`[done] <改动摘要、相对原计划的变更点与冒烟测试结果>\`。`,
+      agentsGuide ? `工程规范摘要：\n${agentsGuide}` : ''
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+  }
+
+  /**
+   * Commits a verified Plan-mode implementation plan to Project Management (`SpecPackage` + `PlanRecord`
+   * + `WorkItem`, optionally writing `.coding/plans/{slug}.md` & `-impl.md` per project `planStorageMode`),
+   * launches the implementer immediately, and exposes a non-blocking coordinator prompt asking whether
+   * to author test cases in parallel.
+   */
+  async startGuidedPlanRun(input: StartGuidedPlanRunInput): Promise<TeamRunRecord> {
+    const project = this.engine.getProject(input.projectId)
+    if (!project) {
+      throw new Error(`未找到目标工程（${input.projectId}）`)
+    }
+    const planMarkdown = input.planMarkdown.trim()
+    if (!planMarkdown) {
+      throw new Error('实施计划内容不能为空')
+    }
+
+    const projectSettings = this.store.getProjectSettings(project.id)
+    const planStorageMode: TeamPlanStorageMode = projectSettings.planStorageMode ?? 'repo_and_db'
+    const executionMode: TeamExecutionMode =
+      input.executionMode ?? projectSettings.defaultExecutionMode ?? 'confirm'
+    const costProfile: TeamCostProfile = input.costProfile ?? projectSettings.costProfile ?? 'balanced'
+    const meta = extractGuidedPlanMetadata(planMarkdown, input.requirementsMd, input.title)
+    const complexity: TeamTaskComplexity =
+      meta.checklistItems.length >= 6 ? 'L' : meta.checklistItems.length >= 3 ? 'M' : 'S'
+
+    const roster = this.resolveEffectiveTeamRoster(project.id)
+    const projectPref = this.engine.getEffectiveProjectPreference(project.id)
+    const fallbackDefault = {
+      provider:
+        input.preferredProvider ??
+        projectPref.provider ??
+        this.resolveProjectDefaultProvider(project.id),
+      modelId:
+        input.preferredModelId !== undefined
+          ? input.preferredModelId
+          : (projectPref.modelId ?? null),
+      effort: (input.preferredEffort !== undefined
+        ? input.preferredEffort
+        : (projectPref.effort ?? 'high')) as EffortLevel | null
+    }
+
+    const coordinator = selectRoleFromEffectiveRoster({
+      roster,
+      capabilityTag: 'planning',
+      teamSlot: 'coordinator',
+      fallbackDefault
+    })
+    const implementer = selectRoleFromEffectiveRoster({
+      roster,
+      capabilityTag: 'fullstack',
+      teamSlot: 'implementer',
+      targetFiles: meta.targetFiles,
+      fallbackDefault
+    })
+    const tester = selectRoleFromEffectiveRoster({
+      roster,
+      capabilityTag: 'testing',
+      teamSlot: 'tester',
+      fallbackDefault
+    })
+
+    const coordEffort = resolveEffortForCostProfile(
+      costProfile,
+      coordinator.effort,
+      'coordinator',
+      complexity
+    )
+    const implEffort = resolveEffortForCostProfile(
+      costProfile,
+      implementer.effort,
+      'implementer',
+      complexity
+    )
+    const testerEffort = resolveEffortForCostProfile(
+      costProfile,
+      tester.effort,
+      'tester',
+      complexity
+    )
+
+    let activeSlug = meta.slug
+    let triadBundle: TeamRunRecord['triadBundle'] = null
+    let planSourcePath: string | null = null
+    let specMd = buildGuidedSpecMarkdown({
+      title: meta.title,
+      summary: meta.summary,
+      requirementsMd: input.requirementsMd,
+      slug: activeSlug
+    })
+    let implMd = buildGuidedImplMarkdown({
+      title: meta.title,
+      summary: meta.summary,
+      planMarkdown,
+      checklistItems: meta.checklistItems,
+      smokeChecks: meta.smokeChecks,
+      slug: activeSlug
+    })
+
+    if (planStorageMode === 'repo_and_db') {
+      const paths = await allocateGuidedPlanBundlePaths(project.rootPath, meta.slug)
+      activeSlug = paths.slug
+      specMd = buildGuidedSpecMarkdown({
+        title: meta.title,
+        summary: meta.summary,
+        requirementsMd: input.requirementsMd,
+        slug: activeSlug
+      })
+      implMd = buildGuidedImplMarkdown({
+        title: meta.title,
+        summary: meta.summary,
+        planMarkdown,
+        checklistItems: meta.checklistItems,
+        smokeChecks: meta.smokeChecks,
+        slug: activeSlug
+      })
+      await writeGuidedPlanFile(project.rootPath, paths.specPath, specMd)
+      await writeGuidedPlanFile(project.rootPath, paths.implPath, implMd)
+      triadBundle = {
+        specPath: paths.specPath,
+        implPath: paths.implPath
+      }
+      planSourcePath = paths.implPath
+    }
+
+    const runId = `team_${randomUUID().slice(0, 10)}`
+    const now = Date.now()
+    const baseCommit = await this.gitService.getHeadCommit(project.rootPath).catch(() => null)
+
+    const planRecord = this.engine.createPlan({
+      projectId: project.id,
+      title: meta.title,
+      goal: meta.summary,
+      status: 'active',
+      ...(planSourcePath ? { sourcePath: planSourcePath } : {})
+    })
+    this.onWorkEvent({
+      type: 'plan.updated',
+      projectId: project.id,
+      plan: planRecord
+    })
+
+    let specPackage: SpecPackageRecord | null = null
+    const existingSpec = input.specPackageId
+      ? (this.engine.getSpecPackage?.(input.specPackageId) ?? null)
+      : null
+    if (existingSpec) {
+      specPackage =
+        this.engine.updateSpecPackage?.(existingSpec.id, {
+          planId: planRecord.id,
+          title: meta.title,
+          summary: meta.summary,
+          stage: 'implementing',
+          specMd,
+          planMd: implMd,
+          ...(input.sourceThreadId ? { activeThreadId: input.sourceThreadId } : {})
+        }) ?? existingSpec
+    } else if (this.engine.createSpecPackage) {
+      specPackage = this.engine.createSpecPackage({
+        projectId: project.id,
+        planId: planRecord.id,
+        code: planRecord.code,
+        title: meta.title,
+        summary: meta.summary,
+        stage: 'implementing',
+        specMd,
+        planMd: implMd,
+        testMd: '',
+        activeThreadId: input.sourceThreadId ?? null
+      })
+    }
+    if (specPackage) {
+      this.onPmEvent?.({ type: 'spec.updated', projectId: project.id, specPackage })
+    }
+
+    const workItem = this.engine.createWorkItem({
+      projectId: project.id,
+      planId: planRecord.id,
+      ...(specPackage ? { specPackageId: specPackage.id } : {}),
+      kind: meta.kind,
+      title: meta.title,
+      descriptionMd: meta.summary,
+      acceptanceMd: meta.smokeChecks.join('\n'),
+      status: 'in_progress',
+      priority: meta.priority,
+      metaJson: JSON.stringify({
+        teamRunId: runId,
+        source: 'guided_plan',
+        planStorageMode,
+        costProfile,
+        executionMode,
+        ...(meta.smokeAcs.length > 0 ? { smokeAcs: meta.smokeAcs } : {}),
+        ...(specPackage ? { specPath: specPackage.id } : {})
+      })
+    })
+
+    const implWiStep = this.engine.createWorkItemStep({
+      workItemId: workItem.id,
+      title: `[${implementer.name || '研发实施'}] 按实施计划开发并完成冒烟测试`,
+      sortOrder: 1
+    })
+    const verifyWiStep = this.engine.createWorkItemStep({
+      workItemId: workItem.id,
+      title: `[${tester.name || '测试验收'}] 按主控测试用例独立验收`,
+      sortOrder: 2
+    })
+
+    if (input.sourceThreadId) {
+      this.engine.createEntityLink({
+        projectId: project.id,
+        srcType: 'thread',
+        srcId: input.sourceThreadId,
+        dstType: 'work_item',
+        dstId: workItem.id,
+        relation: 'planned_by_guided_plan'
+      })
+    }
+
+    const filteredVerifyCommands = meta.verifyCommands.filter((c) =>
+      isSafeVerifyCommand(c, projectSettings.verifyCommandAllowPrefixes)
+    )
+    const verifyAccess = DEFAULT_TRIAD_AUTOPILOT_POLICY.verifyAccess
+    const verifyRunsCommands = verifyAccess === 'run_commands'
+    const implStep: TeamPlanStep = {
+      id: 'step_impl',
+      order: 1,
+      title: `实施与冒烟：${meta.title}`,
+      description: [
+        triadBundle?.implPath
+          ? `已确认实施计划（已落盘至 \`${triadBundle.implPath}\` 并同步到看板 [${workItem.code}]）：`
+          : `已确认实施计划（已同步到看板 [${workItem.code}]）：`,
+        planMarkdown,
+        meta.smokeChecks.length > 0
+          ? `冒烟验证清单：\n${meta.smokeChecks.map((c) => `- ${c}`).join('\n')}`
+          : '请在完成代码开发后执行核心冒烟测试与本地检查，确保主流程可编译可运行。'
+      ].join('\n\n'),
+      roleKey: implementer.roleKey,
+      roleName: implementer.name || '研发实施',
+      workerHandle: 'impl',
+      capabilityTag: 'fullstack',
+      teamSlot: 'implementer',
+      provider: implementer.provider,
+      modelId: implementer.modelId,
+      effort: implEffort,
+      dependsOn: [],
+      targetFiles: meta.targetFiles,
+      verifyCommands: filteredVerifyCommands,
+      acceptanceCriteria:
+        meta.smokeChecks.length > 0
+          ? meta.smokeChecks.join('；')
+          : '完成实施计划步骤并自测冒烟通过',
+      ...(meta.smokeAcs.length > 0 ? { smokeAcs: meta.smokeAcs } : {}),
+      stepKind: 'implement',
+      executionMode: 'default',
+      enabled: true,
+      status: 'pending',
+      threadId: null,
+      workItemId: null,
+      workItemStepId: implWiStep.id,
+      summary: '',
+      error: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null,
+      changedFiles: []
+    }
+
+    const verifyStep: TeamPlanStep = {
+      id: 'step_verify',
+      order: 2,
+      title: `独立验收：${meta.title}`,
+      description:
+        '等待实施端完成代码与冒烟测试，并等待主控（按需并行）编写的测试用例清单就绪后执行独立验收。',
+      roleKey: tester.roleKey,
+      roleName: tester.name || '测试验收',
+      workerHandle: 'tester',
+      capabilityTag: 'testing',
+      teamSlot: 'tester',
+      provider: tester.provider,
+      modelId: tester.modelId,
+      effort: testerEffort,
+      dependsOn: [implStep.id],
+      targetFiles: [],
+      verifyCommands: [],
+      acceptanceCriteria: '依据主控测试用例与实施端冒烟结果逐条验收',
+      stepKind: 'verify',
+      executionMode: verifyRunsCommands ? 'default' : 'plan',
+      enabled: true,
+      status: 'pending',
+      threadId: null,
+      workItemId: null,
+      workItemStepId: verifyWiStep.id,
+      summary: '',
+      error: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null,
+      changedFiles: []
+    }
+
+    const sharedContextPack = [
+      input.requirementsMd?.trim() ? `[需求整理]\n${input.requirementsMd.trim().slice(0, 4000)}` : '',
+      `[已确认实施计划]\n${planMarkdown.slice(0, 8000)}`,
+      meta.smokeChecks.length > 0
+        ? `[冒烟测试清单]\n${meta.smokeChecks.map((c) => `- ${c}`).join('\n')}`
+        : ''
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+
+    const storageDesc =
+      planStorageMode === 'repo_and_db' && triadBundle
+        ? `已落盘至 ${triadBundle.specPath}、${triadBundle.implPath} 并同步项目管理数据库`
+        : '已同步至项目管理数据库（按项目设置仅存数据库）'
+
+    const saved = this.store.saveRun({
+      id: runId,
+      projectId: project.id,
+      sourceThreadId: input.sourceThreadId ?? null,
+      coordinatorThreadId: input.sourceThreadId ?? null,
+      coordinatorProvider: coordinator.provider,
+      coordinatorModelId: coordinator.modelId,
+      coordinatorEffort: coordEffort,
+      executionMode,
+      costProfile,
+      flowKind: 'guided_plan',
+      specPackageId: specPackage?.id ?? null,
+      planStorageMode,
+      complexity,
+      sharedContextPack,
+      enableDeterministicGate: projectSettings.enableDeterministicGate ?? true,
+      tokenBudgetSoftLimit: projectSettings.tokenBudgetSoftLimit ?? null,
+      maxReviewRounds: projectSettings.maxReviewRounds,
+      triadBundle,
+      autopilotPolicy: {
+        ...DEFAULT_TRIAD_AUTOPILOT_POLICY,
+        confirmBeforeVerify: executionMode !== 'auto',
+        strictDirectives: false,
+        enforceFileScopeGuard: false,
+        singleImplementer: true,
+        maxReviewRounds: projectSettings.maxReviewRounds,
+        tokenBudgetSoftLimit: projectSettings.tokenBudgetSoftLimit ?? null
+      },
+      guidedTestCases: {
+        status: 'pending',
+        threadId: null,
+        acceptPath: null,
+        testCasesMd: null,
+        summary: '',
+        error: null,
+        decidedAt: null,
+        completedAt: null
+      },
+      userPrompt: input.requirementsMd?.trim() || meta.title,
+      title: meta.title,
+      summary: meta.summary,
+      kind: meta.kind,
+      priority: meta.priority,
+      status: 'running',
+      steps: [implStep, verifyStep],
+      boardMessages: [
+        {
+          id: `tmsg_${randomUUID().slice(0, 8)}`,
+          runId,
+          seq: 1,
+          stepId: null,
+          fromRole: '用户',
+          toRole: '全体协同角色',
+          provider: null,
+          modelId: null,
+          kind: 'brief',
+          content: `已核实实施计划并启动执行（${storageDesc}；看板 [${workItem.code}]）。`,
+          artifactFiles: [triadBundle?.specPath, triadBundle?.implPath].filter((p): p is string =>
+            Boolean(p)
+          ),
+          createdAt: now
+        },
+        {
+          id: `tmsg_${randomUUID().slice(0, 8)}`,
+          runId,
+          seq: 2,
+          stepId: null,
+          fromRole: coordinator.name || '主控规划',
+          toRole: '用户',
+          provider: coordinator.provider,
+          modelId: coordinator.modelId,
+          kind: 'ask',
+          content:
+            '实施端已按计划开始编码与冒烟验证。实施期间，是否需要我同步为您编写验收测试用例？',
+          artifactFiles: [],
+          createdAt: now
+        }
+      ],
+      pendingApproval: null,
+      planId: planRecord.id,
+      workItemId: workItem.id,
+      baseCommit,
+      finalCommit: null,
+      changedFiles: [],
+      error: null,
+      createdAt: now,
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now
+    })
+
+    this.syncLinkedWorkItem(saved, { planId: planRecord.id })
+    this.emitRun(saved)
+    await this.scheduleReadySteps(saved.id)
+    return this.store.getRun(saved.id) ?? saved
+  }
+
+  /**
+   * Handles the user's decision on whether the coordinator should author acceptance test cases in parallel
+   * (`'write'`) or skip independent testing (`'skip'`). Safe to call either while implementer is running
+   * or from the Join Barrier gate after implementer finished.
+   */
+  async respondGuidedTestCases(input: RespondGuidedTestCasesInput): Promise<TeamRunRecord | null> {
+    const run = this.store.getRun(input.runId)
+    if (!run || run.flowKind !== 'guided_plan') return null
+    if (run.status === 'cancelled' || run.status === 'completed') return run
+
+    const now = this.now()
+    const note = input.note?.trim()
+    const verifyStep = run.steps.find((s) => s.stepKind === 'verify')
+    const baseWithoutGate =
+      run.pendingApproval?.kind === 'test_cases_gate'
+        ? this.promoteNextApproval({
+            ...run,
+            pendingApproval: null,
+            steps: run.steps.map((s) =>
+              s.stepKind === 'verify' && s.status === 'awaiting_approval'
+                ? { ...s, status: 'pending' as const }
+                : s
+            )
+          })
+        : run
+
+    if (input.decision === 'skip') {
+      const nextCases: GuidedTestCasesState = {
+        status: 'skipped',
+        threadId: baseWithoutGate.guidedTestCases?.threadId ?? null,
+        acceptPath: null,
+        testCasesMd: null,
+        summary: '已跳过独立测试用例',
+        error: null,
+        decidedAt: now,
+        completedAt: now
+      }
+      const nextStatus = computeRunStatusFromSteps(
+        baseWithoutGate.steps,
+        baseWithoutGate.pendingApproval
+      )
+      const saved = this.store.saveRun({
+        ...baseWithoutGate,
+        status: nextStatus,
+        guidedTestCases: nextCases,
+        boardMessages: [
+          ...baseWithoutGate.boardMessages,
+          this.makeBoardMessage(baseWithoutGate, {
+            stepId: verifyStep?.id ?? null,
+            fromRole: '用户',
+            toRole: '主控规划',
+            kind: 'approval',
+            content: `确认不编写独立测试用例${note ? `：${note}` : ''}（实施与冒烟完成后将直接进入「待验收」）。`
+          })
+        ]
+      })
+      this.syncLinkedWorkItem(saved)
+      this.emitRun(saved)
+      await this.scheduleReadySteps(saved.id)
+      return this.store.getRun(saved.id) ?? saved
+    }
+
+    if (baseWithoutGate.guidedTestCases?.status === 'writing') {
+      return baseWithoutGate
+    }
+
+    const storageMode = baseWithoutGate.planStorageMode ?? 'repo_and_db'
+    const candidateAcceptPath =
+      storageMode === 'repo_and_db'
+        ? (baseWithoutGate.triadBundle?.acceptPath ??
+          baseWithoutGate.triadBundle?.implPath?.replace(/-impl\.md$/i, '-accept.md') ??
+          baseWithoutGate.triadBundle?.specPath?.replace(/\.md$/i, '-accept.md') ??
+          null)
+        : null
+
+    const writingCases: GuidedTestCasesState = {
+      status: 'writing',
+      threadId: baseWithoutGate.guidedTestCases?.threadId ?? null,
+      acceptPath: candidateAcceptPath,
+      testCasesMd: baseWithoutGate.guidedTestCases?.testCasesMd ?? null,
+      summary: '主控正在并行编写验收测试用例…',
+      error: null,
+      decidedAt: now,
+      completedAt: null
+    }
+    const preparingRun = this.store.saveRun({
+      ...baseWithoutGate,
+      status: computeRunStatusFromSteps(baseWithoutGate.steps, baseWithoutGate.pendingApproval),
+      guidedTestCases: writingCases,
+      boardMessages: [
+        ...baseWithoutGate.boardMessages,
+        this.makeBoardMessage(baseWithoutGate, {
+          fromRole: '用户',
+          toRole: '主控规划',
+          provider: baseWithoutGate.coordinatorProvider,
+          modelId: baseWithoutGate.coordinatorModelId,
+          kind: 'approval',
+          content: `确认需要编写测试用例${note ? `（补充：${note}）` : ''} → 主控已开始并行编写。`
+        })
+      ]
+    })
+    this.syncLinkedWorkItem(preparingRun)
+    this.emitRun(preparingRun)
+
+    const coordThreadId = await this.resolveLeadThreadForUnit(
+      preparingRun,
+      'guided_test_cases',
+      `编写测试用例 · ${preparingRun.title}`
+    )
+    const latestAfterThread = this.store.getRun(preparingRun.id) ?? preparingRun
+    const runWithThread = this.store.saveRun({
+      ...latestAfterThread,
+      guidedTestCases: {
+        ...(latestAfterThread.guidedTestCases ?? writingCases),
+        threadId: coordThreadId
+      }
+    })
+    this.emitRun(runWithThread)
+
+    const implStep = runWithThread.steps.find((s) => s.stepKind === 'implement')
+    const specPkg =
+      runWithThread.specPackageId && this.engine.getSpecPackage
+        ? this.engine.getSpecPackage(runWithThread.specPackageId)
+        : null
+    const prompt = buildGuidedCoordinatorTestCasesPrompt({
+      title: runWithThread.title,
+      requirementsMd: specPkg?.specMd || runWithThread.userPrompt,
+      planMarkdown: specPkg?.planMd || implStep?.description || runWithThread.sharedContextPack || '',
+      userNote: note,
+      acceptPath: candidateAcceptPath
+    })
+
+    this.activeThreads.set(coordThreadId, {
+      runId: runWithThread.id,
+      phase: 'guided_test_cases',
+      unitKey: 'guided_test_cases',
+      accumulatedText: ''
+    })
+
+    try {
+      const turn = await this.engine.sendTurn({
+        threadId: coordThreadId,
+        text: prompt,
+        provider: runWithThread.coordinatorProvider,
+        modelId: runWithThread.coordinatorModelId,
+        effort: runWithThread.coordinatorEffort,
+        executionMode: 'plan',
+        permissionMode: 'read_only',
+        persistPreference: false
+      })
+      const track = this.activeThreads.get(coordThreadId)
+      if (track) track.turnId = turn.assistantTurnId
+    } catch (err) {
+      this.activeThreads.delete(coordThreadId)
+      const errMsg = err instanceof Error ? err.message : '启动主控编写测试用例失败'
+      const failedRun = this.store.saveRun({
+        ...runWithThread,
+        guidedTestCases: {
+          ...(runWithThread.guidedTestCases ?? writingCases),
+          status: 'failed',
+          error: errMsg
+        },
+        boardMessages: [
+          ...runWithThread.boardMessages,
+          this.makeBoardMessage(runWithThread, {
+            fromRole: '主控规划',
+            toRole: '用户',
+            provider: runWithThread.coordinatorProvider,
+            modelId: runWithThread.coordinatorModelId,
+            kind: 'error',
+            content: `启动测试用例编写失败：${errMsg}`
+          })
+        ]
+      })
+      this.emitRun(failedRun)
+      await this.scheduleReadySteps(failedRun.id)
+      return this.store.getRun(failedRun.id) ?? failedRun
+    }
+
+    return this.store.getRun(runWithThread.id) ?? runWithThread
+  }
+
+  private async finalizeGuidedTestCasesTurn(
+    runId: string,
+    fullText: string,
+    usage: TurnUsage | null
+  ): Promise<void> {
+    const run = this.store.getRun(runId)
+    if (!run || run.status === 'cancelled' || run.status === 'completed') return
+
+    const slug =
+      run.triadBundle?.implPath
+        ?.replace(/^\.coding\/plans\//, '')
+        .replace(/-impl\.md$/i, '') ||
+      extractGuidedPlanMetadata(run.title).slug
+    const formatted = formatGuidedAcceptMarkdown({
+      title: run.title,
+      slug,
+      rawTestCasesMd: fullText
+    })
+
+    const project = this.engine.getProject(run.projectId)
+    const storageMode = run.planStorageMode ?? 'repo_and_db'
+    let acceptPath: string | null =
+      storageMode === 'repo_and_db'
+        ? (run.guidedTestCases?.acceptPath ??
+          run.triadBundle?.implPath?.replace(/-impl\.md$/i, '-accept.md') ??
+          run.triadBundle?.specPath?.replace(/\.md$/i, '-accept.md') ??
+          `.coding/plans/${slug}-accept.md`)
+        : null
+
+    if (storageMode === 'repo_and_db' && project && acceptPath) {
+      try {
+        await writeGuidedPlanFile(project.rootPath, acceptPath, formatted.markdown)
+      } catch {
+        acceptPath = null
+      }
+    }
+
+    if (run.specPackageId && this.engine.updateSpecPackage) {
+      const updatedSpec = this.engine.updateSpecPackage(run.specPackageId, {
+        testMd: formatted.markdown
+      })
+      if (updatedSpec) {
+        this.onPmEvent?.({ type: 'spec.updated', projectId: run.projectId, specPackage: updatedSpec })
+      }
+    }
+
+    const now = this.now()
+    const nextCoordUsage = mergeTokenUsage(run.coordinatorUsage, usage)
+    const totalUsage = addTokenUsages([nextCoordUsage, ...run.steps.map((s) => s.usage)])
+    const nextTriadBundle =
+      acceptPath && run.triadBundle ? { ...run.triadBundle, acceptPath } : run.triadBundle
+    const nextSteps = run.steps.map((s) =>
+      s.stepKind === 'verify'
+        ? {
+            ...s,
+            targetFiles: acceptPath ? [acceptPath] : s.targetFiles,
+            acceptanceCriteria: `${formatted.summary}（同步自项目管理测试用例）`
+          }
+        : s
+    )
+    const readyCases: GuidedTestCasesState = {
+      status: 'ready',
+      threadId: run.guidedTestCases?.threadId ?? null,
+      acceptPath,
+      testCasesMd: formatted.markdown,
+      summary: formatted.summary,
+      error: null,
+      decidedAt: run.guidedTestCases?.decidedAt ?? now,
+      completedAt: now
+    }
+
+    const saved = this.store.saveRun({
+      ...this.withThreadContextStat(run, readyCases.threadId, usage),
+      coordinatorUsage: nextCoordUsage,
+      totalUsage,
+      triadBundle: nextTriadBundle,
+      guidedTestCases: readyCases,
+      steps: nextSteps,
+      status: computeRunStatusFromSteps(nextSteps, run.pendingApproval),
+      boardMessages: [
+        ...run.boardMessages,
+        this.makeBoardMessage(run, {
+          fromRole: '主控规划',
+          toRole: '测试验收',
+          provider: run.coordinatorProvider,
+          modelId: run.coordinatorModelId,
+          kind: 'done',
+          content: `[测试用例就绪] ${formatted.summary}${acceptPath ? `，已落盘至 ${acceptPath}` : ''} 并同步到「项目管理 → 需求规范」。`,
+          artifactFiles: acceptPath ? [acceptPath] : []
+        })
+      ]
+    })
+
+    this.syncLinkedWorkItem(saved)
+    this.emitRun(saved)
+    await this.scheduleReadySteps(saved.id)
+  }
+
+  private async raiseGuidedTestCasesGate(
+    run: TeamRunRecord,
+    verifyStep: TeamPlanStep
+  ): Promise<TeamRunRecord> {
+    const project = this.engine.getProject(run.projectId)
+    const changedFiles =
+      project && run.baseCommit !== undefined
+        ? await this.gitService
+            .getWorkingDiffStats(project.rootPath, run.baseCommit)
+            .catch(() => run.changedFiles)
+        : run.changedFiles
+    const implStep = run.steps.find((s) => s.stepKind === 'implement')
+    const failedReason =
+      run.guidedTestCases?.status === 'failed' && run.guidedTestCases.error
+        ? `上次编写测试用例失败：${run.guidedTestCases.error}`
+        : null
+
+    const detailLines = [
+      implStep?.summary?.trim()
+        ? `实施与冒烟摘要：${implStep.summary.replace(/\s+/g, ' ').slice(0, 260)}`
+        : '实施步骤已完成。',
+      changedFiles.length > 0
+        ? `本轮改动 ${changedFiles.length} 个文件：${changedFiles
+            .slice(0, 8)
+            .map((f) => f.path)
+            .join('，')}${changedFiles.length > 8 ? ` 等 +${changedFiles.length - 8}` : ''}`
+        : '',
+      failedReason ?? '你在实施期间尚未确认是否需要测试用例；确认后可立即让主控补写测试用例再开测，或跳过测试直接进入「待验收」。'
+    ].filter(Boolean)
+
+    const approval: TeamPendingApproval = {
+      requestId: `req_guided_cases_${verifyStep.id}_${run.guidedTestCases?.status ?? 'pending'}`,
+      threadId: '',
+      turnId: '',
+      stepId: verifyStep.id,
+      roleName: '主控规划',
+      provider: run.coordinatorProvider,
+      modelId: run.coordinatorModelId,
+      title: '实施与冒烟已完成，是否需要主控补写测试用例后再测？',
+      detail: detailLines.join('\n'),
+      kind: 'test_cases_gate',
+      options: [
+        {
+          id: 'write_test_cases',
+          label: failedReason ? '重试编写测试用例' : '由主控补写测试用例并开测',
+          kind: 'allow_once',
+          recommended: true
+        },
+        {
+          id: 'skip_test_cases',
+          label: '跳过测试，直接待验收',
+          kind: 'deny'
+        }
+      ],
+      createdAt: this.now()
+    }
+
+    const nextSteps = run.steps.map((s) =>
+      s.id === verifyStep.id ? { ...s, status: 'awaiting_approval' as const } : s
+    )
+    const queued = this.setOrQueueApproval({ ...run, steps: nextSteps }, approval)
+    const saved = this.store.saveRun({
+      ...queued,
+      status: computeRunStatusFromSteps(queued.steps, queued.pendingApproval),
+      boardMessages: [
+        ...queued.boardMessages,
+        this.makeBoardMessage(queued, {
+          stepId: verifyStep.id,
+          fromRole: '协同编排器',
+          toRole: '用户',
+          kind: 'approval',
+          content: `[汇合确认] 实施与冒烟已完成，等待确认是否由主控补写测试用例后交给测试端。`
+        })
+      ]
+    })
+    this.syncLinkedWorkItem(saved)
+    this.emitRun(saved)
+    return saved
+  }
+
+  private async syncLinkedSpecPackageStage(
+    run: TeamRunRecord,
+    stage: SpecPackageStage
+  ): Promise<void> {
+    if (!run.specPackageId || !this.engine.updateSpecPackage) return
+    const existing = this.engine.getSpecPackage?.(run.specPackageId)
+    if (existing && existing.stage === stage) return
+    const updated = this.engine.updateSpecPackage(run.specPackageId, { stage })
+    if (updated) {
+      this.onPmEvent?.({ type: 'spec.updated', projectId: run.projectId, specPackage: updated })
+    }
+  }
+
+  private buildGuidedWorkerStepPrompt(
+    run: TeamRunRecord,
+    step: TeamPlanStep,
+    projectName: string,
+    agentsGuide: string | null,
+    protocolLines: string[]
+  ): string {
+    const actorLabel = this.formatStepActor(step)
+    const isVerify = step.stepKind === 'verify'
+    const implStep = run.steps.find((s) => s.stepKind === 'implement')
+    const storageHint =
+      run.planStorageMode === 'db_only'
+        ? '计划与测试用例仅保存在工作台项目管理中，关键内容已直接附在下文（无需去 `.coding/plans/` 寻找文件）。'
+        : run.triadBundle
+          ? `[文件参考] spec=${run.triadBundle.specPath ?? '-'} | impl=${run.triadBundle.implPath ?? '-'} | accept=${run.guidedTestCases?.acceptPath ?? '-'}`
+          : ''
+
+    if (!isVerify) {
+      return [
+        `[WORKBENCH /dev 实施端] 工程="${projectName}" | 你的身份=${actorLabel}`,
+        `整体目标：${run.title} — ${run.summary}`,
+        storageHint,
+        run.sharedContextPack ? `已梳理并经用户核实的上下文：\n${run.sharedContextPack}` : '',
+        `具体实施指令：\n${step.description}`,
+        step.targetFiles.length > 0 ? `参考涉及文件：${step.targetFiles.join(', ')}` : '',
+        step.acceptanceCriteria ? `冒烟验证要求：${step.acceptanceCriteria}` : '',
+        `实施规范：
+- 严格按用户核实后的实施计划推进；如遇必要调整请在完成后明确列出「相对原计划的变更点」。
+- 改完后必须亲自运行本地检查与冒烟验证，确认可编译可运行。
+- 完成后在末尾单独一行输出：\`[done] <改动摘要、计划偏差说明与冒烟测试结果>\`。`,
+        agentsGuide ? `工程规范摘要：\n${agentsGuide}` : '',
+        protocolLines.join('\n')
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+    }
+
+    const testCasesBody = run.guidedTestCases?.testCasesMd?.trim()
+    return [
+      `[WORKBENCH /dev 测试验收端] 工程="${projectName}" | 你的身份=${actorLabel}`,
+      `整体目标：${run.title} — ${run.summary}`,
+      storageHint,
+      implStep?.summary?.trim()
+        ? `实施端交付与冒烟汇报：\n${implStep.summary.trim()}`
+        : '',
+      step.retestAcs && step.retestAcs.length > 0
+        ? `本轮复测焦点用例：${step.retestAcs.join(', ')}`
+        : '',
+      testCasesBody
+        ? `主控已编写好的验收测试用例清单（请逐条核验）：\n${testCasesBody.slice(0, 10000)}`
+        : '请依据实施计划与改动 Diff 进行全面验收。',
+      this.buildBoardDigestSection(run, step),
+      agentsGuide ? `工程规范摘要：\n${agentsGuide}` : '',
+      protocolLines.join('\n')
+    ]
+      .filter(Boolean)
+      .join('\n\n')
   }
 }
 
@@ -8642,11 +10754,13 @@ export function computeAttentionItems(
       key: `approval:${approval.requestId}`,
       title,
       body:
-        approval.kind === 'verify_gate'
-          ? '实施已完成，等待确认开测'
-          : approval.kind === 'tier_b_patch'
-            ? `Tier B 方案待审批：${approval.title.replace(/^Tier B 补丁审批：/, '').slice(0, 60)}`
-            : `等待授权：${approval.title.slice(0, 60)}`,
+        approval.kind === 'test_cases_gate'
+          ? '实施与冒烟已完成，待确认是否补写测试用例'
+          : approval.kind === 'verify_gate'
+            ? '实施已完成，等待确认开测'
+            : approval.kind === 'tier_b_patch'
+              ? `Tier B 方案待审批：${approval.title.replace(/^Tier B 补丁审批：/, '').slice(0, 60)}`
+              : `等待授权：${approval.title.slice(0, 60)}`,
       stepId: approval.stepId
     })
   }

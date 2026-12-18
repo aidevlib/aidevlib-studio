@@ -1,13 +1,16 @@
 import { access } from 'node:fs/promises'
 import { join } from 'node:path'
 import type {
+  AppSettings,
   ChangedFileStat,
   CreateEntityLinkInput,
   EffortLevel,
   EngineStreamEvent,
   EntityLinkRecord,
+  PermissionMode,
   PlanRecord,
   ProjectRecord,
+  ProjectRoleRecord,
   ProviderId,
   SendTurnInput,
   ThreadKind,
@@ -25,10 +28,12 @@ import type {
   LaunchWorkItemExecutionResult,
   PlanSyncResult,
   RejectWorkItemInput,
+  TeamRoleConfig,
   WorkExecutionMode,
   WorkSyncEvent
 } from '../../shared/ipc-contract'
 import { discoverCandidatePlanFiles } from './plan-importer'
+import { resolveWorkItemRoleSelection } from './role-selection-resolver'
 
 const MAX_ERROR_LOG_CHARS = 3000
 const MAX_TEXT_FIELD_CHARS = 4000
@@ -59,6 +64,15 @@ export interface TaskExecutionEngine {
   isThreadRunning(threadId: string): boolean
   sendTurn(input: SendTurnInput): Promise<{ userTurnId: string; assistantTurnId: string }>
   createEntityLink(input: CreateEntityLinkInput): EntityLinkRecord
+  listProjectRoles?(projectId: string): ProjectRoleRecord[]
+  getProjectRole?(roleId: string): ProjectRoleRecord | null
+  getEffectiveProjectPreference?(projectId: string | null): {
+    provider: ProviderId
+    modelId: string | null
+    effort: EffortLevel | null
+    permissionMode?: PermissionMode
+  }
+  getAppSettings?(): AppSettings
 }
 
 export interface TaskExecutionGitService {
@@ -83,6 +97,7 @@ export interface TaskExecutionServiceOptions {
   engine: TaskExecutionEngine
   gitService: TaskExecutionGitService
   planSyncService: TaskExecutionPlanSyncService
+  listTeamRoleConfigs?: (projectId: string) => TeamRoleConfig[]
   onWorkEvent: (event: WorkSyncEvent) => void
   onWorkItemAccepted?: (info: {
     workItem: WorkItemRecord
@@ -466,6 +481,7 @@ export class TaskExecutionService {
   private readonly engine: TaskExecutionEngine
   private readonly gitService: TaskExecutionGitService
   private readonly planSyncService: TaskExecutionPlanSyncService
+  private readonly listTeamRoleConfigs?: (projectId: string) => TeamRoleConfig[]
   private readonly onWorkEvent: (event: WorkSyncEvent) => void
   private readonly onWorkItemAccepted?: TaskExecutionServiceOptions['onWorkItemAccepted']
   private readonly importPlanFile?: TaskExecutionServiceOptions['importPlanFile']
@@ -479,6 +495,7 @@ export class TaskExecutionService {
     this.engine = options.engine
     this.gitService = options.gitService
     this.planSyncService = options.planSyncService
+    this.listTeamRoleConfigs = options.listTeamRoleConfigs
     this.onWorkEvent = options.onWorkEvent
     this.onWorkItemAccepted = options.onWorkItemAccepted
     this.importPlanFile = options.importPlanFile
@@ -701,6 +718,46 @@ export class TaskExecutionService {
     return null
   }
 
+  private resolveExecutionSelection(args: {
+    projectId: string
+    workItem: WorkItemRecord
+    mode: WorkExecutionMode
+    isSlashSpecDraft?: boolean
+    explicitProvider?: ProviderId
+    explicitModelId?: string | null
+    explicitEffort?: EffortLevel | null
+    fallbackProvider?: ProviderId
+    fallbackModelId?: string | null
+    fallbackEffort?: EffortLevel | null
+  }): { provider?: ProviderId; modelId?: string | null; effort?: EffortLevel | null } {
+    const projectPref = this.engine.getEffectiveProjectPreference?.(args.projectId) ?? null
+    const appSettings = this.engine.getAppSettings?.()
+    const defaultProvider = projectPref?.provider ?? appSettings?.defaultProvider
+    const roles = this.engine.listProjectRoles?.(args.projectId) ?? []
+    const roleConfigs = this.listTeamRoleConfigs?.(args.projectId) ?? []
+
+    const resolved = resolveWorkItemRoleSelection({
+      explicitProvider: args.explicitProvider,
+      explicitModelId: args.explicitModelId,
+      explicitEffort: args.explicitEffort,
+      fallbackProvider: args.fallbackProvider,
+      fallbackModelId: args.fallbackModelId,
+      fallbackEffort: args.fallbackEffort,
+      assigneeRoleId: args.workItem.assigneeRoleId,
+      mode: args.mode,
+      isSlashSpecDraft: args.isSlashSpecDraft,
+      roles,
+      roleConfigs,
+      defaultProvider,
+      projectPref
+    })
+    return {
+      ...(resolved.provider !== undefined ? { provider: resolved.provider } : {}),
+      ...(resolved.modelId !== undefined ? { modelId: resolved.modelId } : {}),
+      ...(resolved.effort !== undefined ? { effort: resolved.effort } : {})
+    }
+  }
+
   /**
    * Launches Agent execution for a work item: captures git baseline, compiles Context Packet,
    * creates or reuses a dedicated Thread, transitions status to `in_progress`, syncs `.md`,
@@ -725,6 +782,18 @@ export class TaskExecutionService {
 
     const meta = parseMetaObject(workItem.metaJson)
     const isSlashSpecDraft = getStringField(meta, 'source') === 'slash_spec_draft'
+    const resolvedSelection = this.resolveExecutionSelection({
+      projectId: project.id,
+      workItem,
+      mode,
+      isSlashSpecDraft,
+      explicitProvider: input.provider,
+      explicitModelId: input.modelId,
+      explicitEffort: input.effort,
+      fallbackProvider: input.fallbackProvider,
+      fallbackModelId: input.fallbackModelId,
+      fallbackEffort: input.fallbackEffort
+    })
     const [capturedBaseCommit, compiledPrompt, existingCandidates] = await Promise.all([
       workItem.baseCommit === null
         ? this.gitService.getHeadCommit(project.rootPath)
@@ -763,9 +832,9 @@ export class TaskExecutionService {
       thread = this.engine.createThread({
         projectId: project.id,
         title: `[${workItem.code}] ${workItem.title}`,
-        provider: input.provider,
-        modelId: input.modelId,
-        effort: input.effort,
+        provider: resolvedSelection.provider,
+        modelId: resolvedSelection.modelId,
+        effort: resolvedSelection.effort,
         workItemId: workItem.id,
         threadKind
       })
@@ -833,15 +902,16 @@ export class TaskExecutionService {
         threadId: thread.id,
         text: compiledPrompt,
         displayText,
-        provider: input.provider,
-        modelId: input.modelId,
-        effort: input.effort,
+        provider: resolvedSelection.provider,
+        modelId: resolvedSelection.modelId,
+        effort: resolvedSelection.effort,
+        persistPreference: false,
         ...(isPlanPreflight ? { executionMode: 'plan' } : {})
       })
 
       return {
         workItem: updatedWorkItem,
-        thread,
+        thread: this.engine.getThread(thread.id) ?? thread,
         turn
       }
     } catch (err) {
@@ -1009,6 +1079,18 @@ export class TaskExecutionService {
     }
 
     const threadKind = workItem.kind === 'bug' ? 'bug_fix' : 'task_exec'
+    const rejectMode = resolveExecutionMode(workItem)
+    const resolvedSelection = this.resolveExecutionSelection({
+      projectId: project.id,
+      workItem,
+      mode: rejectMode,
+      explicitProvider: input.provider,
+      explicitModelId: input.modelId,
+      explicitEffort: input.effort,
+      fallbackProvider: input.fallbackProvider,
+      fallbackModelId: input.fallbackModelId,
+      fallbackEffort: input.fallbackEffort
+    })
     let thread: ThreadRecord | null = null
 
     if (workItem.activeThreadId) {
@@ -1030,9 +1112,9 @@ export class TaskExecutionService {
       thread = this.engine.createThread({
         projectId: project.id,
         title: `[${workItem.code}] ${workItem.title}`,
-        provider: input.provider,
-        modelId: input.modelId,
-        effort: input.effort,
+        provider: resolvedSelection.provider,
+        modelId: resolvedSelection.modelId,
+        effort: resolvedSelection.effort,
         workItemId: workItem.id,
         threadKind
       })
@@ -1069,14 +1151,15 @@ export class TaskExecutionService {
         threadId: thread.id,
         text: feedbackPrompt,
         displayText: `审查打回 [${updatedWorkItem.code}]：${feedback}`,
-        provider: input.provider,
-        modelId: input.modelId,
-        effort: input.effort
+        provider: resolvedSelection.provider,
+        modelId: resolvedSelection.modelId,
+        effort: resolvedSelection.effort,
+        persistPreference: false
       })
 
       return {
         workItem: updatedWorkItem,
-        thread,
+        thread: this.engine.getThread(thread.id) ?? thread,
         turn
       }
     } catch (err) {

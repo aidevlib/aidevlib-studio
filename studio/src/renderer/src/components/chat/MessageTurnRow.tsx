@@ -6,6 +6,8 @@ import {
   ChevronDown,
   Copy,
   CornerUpLeft,
+  Loader2,
+  Play,
   Quote,
   RotateCcw
 } from 'lucide-react'
@@ -228,6 +230,17 @@ const GeneratedFilesStrip = memo(function GeneratedFilesStrip({
   )
 })
 
+function looksLikeImplementationPlan(markdown: string): boolean {
+  if (!markdown || markdown.trim().length < 40) return false
+  const hasPlanHeading =
+    /^#{1,4}\s+.*(?:实施计划|实施方案|实施步骤|修改计划|改造方案|目标与范围|冒烟测试)/im.test(
+      markdown
+    )
+  const hasChecklist = /^[-*+]\s+\[\s\]\s+/m.test(markdown)
+  const hasNumberedSteps = /^\d+[.)]\s+\S+/m.test(markdown) && /^#{1,4}\s+/m.test(markdown)
+  return hasPlanHeading || hasChecklist || hasNumberedSteps
+}
+
 export interface MessageTurnRowProps {
   turn: TurnShell
   isLatestAssistant: boolean
@@ -237,6 +250,8 @@ export interface MessageTurnRowProps {
   onRegenerate: (turnId: string) => void
   onResolveApproval: (threadId: string, requestId: string, optionId: string) => void
   onResolveQuestion: (input: ResolveQuestionInput) => void
+  onStartGuidedPlan?: (turnId: string, planText: string) => void
+  startingGuidedPlanTurnId?: string | null
   onStreamingResize?: () => void
 }
 
@@ -478,6 +493,8 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   onRegenerate,
   onResolveApproval,
   onResolveQuestion,
+  onStartGuidedPlan,
+  startingGuidedPlanTurnId,
   onStreamingResize
 }: MessageTurnRowProps): React.JSX.Element {
   const [copied, setCopied] = useState(false)
@@ -491,6 +508,15 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
 
   const isStreaming = turn.status === 'streaming'
   const { segments, childrenByParent } = layoutTurnItems(turn.itemIds, (id) => turnItemStore.get(id))
+  const finalAssistantMarkdown = isStreaming
+    ? ''
+    : turn.itemIds
+        .map((id) => turnItemStore.get(id))
+        .filter((item): item is TurnItemRecord => item?.kind === 'text' && item.text.length > 0)
+        .map((item) => item.text)
+        .join('\n\n')
+  const isPlanLikeReply = Boolean(finalAssistantMarkdown) && looksLikeImplementationPlan(finalAssistantMarkdown)
+  const isStartingGuidedPlan = startingGuidedPlanTurnId === turn.id
   const durationLabel = formatTurnDuration(turn.durationMs)
   const providerName = turn.provider ? PROVIDER_DISPLAY_NAMES[turn.provider] : null
   const turnSpeed = computeTurnSpeedMetrics(turn)
@@ -746,6 +772,23 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
               <RotateCcw className="size-3.5" />
             </button>
           </Tooltip>
+          {onStartGuidedPlan && isPlanLikeReply && (
+            <Tooltip content="直接按此计划入库项目管理，并派发给实施端开发（可与直接用 /dev 生成计划互补）">
+              <button
+                type="button"
+                disabled={Boolean(startingGuidedPlanTurnId)}
+                onClick={() => onStartGuidedPlan(turn.id, finalAssistantMarkdown)}
+                className="ml-1 inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg bg-[var(--surface-pill)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-active)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:cursor-not-allowed disabled:opacity-55"
+              >
+                {isStartingGuidedPlan ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <Play className="size-3 fill-current" />
+                )}
+                <span>按此计划启动实施</span>
+              </button>
+            </Tooltip>
+          )}
           {(providerName || turn.modelId || durationLabel || speedLabel) && (
             speedTooltip ? (
               <Tooltip content={speedTooltip}>

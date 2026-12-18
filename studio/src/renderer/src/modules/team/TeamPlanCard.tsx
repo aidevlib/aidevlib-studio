@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import {
   AlertTriangle,
+  BookOpen,
   Check,
   CheckCircle2,
   Circle,
@@ -12,6 +13,7 @@ import {
   Loader2,
   MessageSquareText,
   Play,
+  Send,
   ShieldAlert,
   SlidersHorizontal,
   Square,
@@ -21,6 +23,7 @@ import {
 } from 'lucide-react'
 import type { TeamPlanStep, TeamRunRecord } from '../../../../shared/ipc-contract'
 import { useTeamStore } from '@/store/team-store'
+import { usePmStore } from '@/store/pm-store'
 import { useWorkbenchStore } from '@/store/workbench-store'
 import { PROVIDER_DISPLAY_NAMES, ProviderIcon } from '@/components/icons/ProviderIcons'
 import { Button } from '@/components/ui/button'
@@ -65,12 +68,15 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
   const cancelTeamRun = useTeamStore((s) => s.cancelTeamRun)
   const resolveTeamApproval = useTeamStore((s) => s.resolveTeamApproval)
   const completeTeamManualStep = useTeamStore((s) => s.completeTeamManualStep)
+  const respondGuidedTestCases = useTeamStore((s) => s.respondGuidedTestCases)
+  const reviseGuidedPlan = useTeamStore((s) => s.reviseGuidedPlan)
   const openTeamRunDetail = useTeamStore((s) => s.openTeamRunDetail)
   const openCommandCenter = useWorkbenchStore((s) => s.openCommandCenter)
   const openProjectPlugin = useWorkbenchStore((s) => s.openProjectPlugin)
 
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [manualReplyDraft, setManualReplyDraft] = useState('')
+  const [planRevisionDraft, setPlanRevisionDraft] = useState('')
 
   const statusMeta = TEAM_RUN_STATUS_META[run.status]
   const kindMeta = WORK_ITEM_KIND_TEAM_META[run.kind]
@@ -86,12 +92,41 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
     setBusyAction('run')
     try {
       await approveAndRunTeamPlan(run.id)
-      showToast(`已启动 /team 协同执行（${enabledSteps.length} 个步骤）`, 'success')
+      showToast(
+        run.flowKind === 'guided_plan'
+          ? '计划已核实通过，实施端已启动编码与冒烟验证'
+          : `已启动 /team 协同执行（${enabledSteps.length} 个步骤）`,
+        'success'
+      )
     } catch (err) {
       showToast(err instanceof Error ? err.message : '启动失败', 'error')
     } finally {
       setBusyAction(null)
     }
+  }
+
+  const handleReviseGuidedPlan = async (): Promise<void> => {
+    const feedback = planRevisionDraft.trim()
+    if (!feedback || busyAction) return
+    setBusyAction('revise-plan')
+    try {
+      await reviseGuidedPlan({ runId: run.id, feedback })
+      setPlanRevisionDraft('')
+      showToast('已将修改意见发给规划角色，正在重新修订实施计划…', 'success')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '提交修订意见失败', 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleReadGuidedPlan = (): void => {
+    if (!run.guidedPlanMarkdown) return
+    useWorkbenchStore.getState().openArtifactPreview({
+      title: `实施计划 · ${run.title}`,
+      language: 'markdown',
+      content: run.guidedPlanMarkdown
+    })
   }
 
   const handleCancel = async (): Promise<void> => {
@@ -157,6 +192,31 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
     }
   }
 
+  const handleRespondGuidedTestCases = async (decision: 'write' | 'skip'): Promise<void> => {
+    if (busyAction) return
+    setBusyAction(`guided-cases:${decision}`)
+    try {
+      await respondGuidedTestCases({ runId: run.id, decision })
+      showToast(
+        decision === 'write'
+          ? '主控已开始并行编写测试用例，实施完成后自动汇合'
+          : '已确认跳过独立测试用例，实施与冒烟完成后将直接进入待验收',
+        'success'
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '操作失败', 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleOpenSpecPackage = (): void => {
+    if (run.specPackageId) {
+      usePmStore.getState().setSelectedSpecId(run.specPackageId)
+    }
+    openCommandCenter('specs', run.projectId)
+  }
+
   const handleOpenStepThread = async (threadId: string): Promise<void> => {
     try {
       const ws = useWorkbenchStore.getState()
@@ -186,7 +246,7 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)]">
               <Users className="size-3 text-[var(--text-secondary)]" />
-              /team
+              {run.flowKind === 'guided_plan' ? '/dev' : '/team'}
             </span>
             <span className={cn('rounded-md px-1.5 py-0.5 text-[11px] font-medium', kindMeta.pillClass)}>
               {kindMeta.label}
@@ -259,7 +319,13 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
             <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-amber-800 dark:text-amber-200">
-                <span>需要授权：{run.pendingApproval.roleName}</span>
+                <span>
+                  {run.pendingApproval.kind === 'test_cases_gate'
+                    ? '测试用例确认'
+                    : run.pendingApproval.kind === 'verify_gate'
+                      ? '开测确认'
+                      : `需要授权：${run.pendingApproval.roleName}`}
+                </span>
                 <span className="font-mono text-[11px] opacity-80">
                   ({PROVIDER_DISPLAY_NAMES[run.pendingApproval.provider]})
                 </span>
@@ -422,16 +488,226 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
         </div>
       )}
 
+      {/* Guided /dev Plan Verification & Inline Revision Band */}
+      {run.flowKind === 'guided_plan' &&
+        run.status === 'awaiting_run' &&
+        run.guidedPlanMarkdown && (
+          <div className="border-t border-[var(--border-whisper)] bg-sky-500/[0.06] px-4 py-3 dark:bg-sky-500/[0.11]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
+                <span>
+                  {run.guidedPlannerRole === 'implementer' ? '实施角色' : '主控角色'}已通过 Plan 模式生成实施计划
+                </span>
+                {(run.guidedPlanRevisionCount ?? 0) > 1 && (
+                  <span className="rounded bg-[var(--surface-pill)] px-1.5 py-0.5 text-[10.5px] font-normal text-[var(--text-secondary)]">
+                    第 {run.guidedPlanRevisionCount} 版
+                  </span>
+                )}
+                {run.guidedPlannerRole === 'implementer' && (
+                  <span className="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-normal text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
+                    核实后将复用原会话开工
+                  </span>
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button variant="ghost" size="sm" onClick={handleReadGuidedPlan}>
+                  <BookOpen className="size-3.5" />
+                  阅读完整计划
+                </Button>
+                {run.specPackageId && (
+                  <Button variant="ghost" size="sm" onClick={handleOpenSpecPackage}>
+                    查看需求规范
+                  </Button>
+                )}
+              </div>
+            </div>
+            <pre className="mt-2 max-h-32 overflow-y-auto rounded-lg bg-[var(--surface-canvas)]/75 px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)]">
+              {run.guidedPlanMarkdown.slice(0, 900)}
+              {run.guidedPlanMarkdown.length > 900 ? '\n…（点击右上角「阅读完整计划」查看全文）' : ''}
+            </pre>
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <div className="-m-1 min-w-0 flex-1 p-1">
+                <input
+                  type="text"
+                  value={planRevisionDraft}
+                  onChange={(e) => setPlanRevisionDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      void handleReviseGuidedPlan()
+                    }
+                  }}
+                  placeholder="核实有误或需微调？输入修改意见，按 Enter 让规划角色原会话修订…"
+                  className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+                />
+              </div>
+              <Button
+                variant="soft"
+                size="sm"
+                disabled={!planRevisionDraft.trim() || busyAction !== null}
+                onClick={() => void handleReviseGuidedPlan()}
+              >
+                {busyAction === 'revise-plan' ? (
+                  <Loader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <Send className="size-3.5" />
+                )}
+                按意见修订
+              </Button>
+            </div>
+          </div>
+        )}
+
+      {/* Non-blocking Coordinator Test-Cases Parallel Prompt (/dev guided flow) */}
+      {run.flowKind === 'guided_plan' &&
+        run.guidedTestCases &&
+        run.pendingApproval?.kind !== 'test_cases_gate' && (
+          <div
+            className={cn(
+              'border-t border-[var(--border-whisper)] px-4 py-3',
+              run.guidedTestCases.status === 'failed'
+                ? 'bg-rose-500/[0.08] dark:bg-rose-500/[0.14]'
+                : run.guidedTestCases.status === 'pending'
+                  ? 'bg-sky-500/[0.07] dark:bg-sky-500/[0.12]'
+                  : 'bg-[var(--surface-hover)]/60'
+            )}
+          >
+            {run.guidedTestCases.status === 'pending' && statusMeta.isActive && (
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="min-w-0 flex-1 text-xs">
+                  <div className="font-medium text-[var(--text-primary)]">
+                    主控询问：实施端已按计划开始开发，是否同步编写测试用例？
+                  </div>
+                  <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
+                    选「是」将在不中断编码的前提下由主控并行撰写测试用例，实施与冒烟完成后统一交测试端验收。
+                  </p>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleRespondGuidedTestCases('write')}
+                  >
+                    {busyAction === 'guided-cases:write' && (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    )}
+                    是，同步编写测试用例
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleRespondGuidedTestCases('skip')}
+                  >
+                    {busyAction === 'guided-cases:skip' && (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    )}
+                    否，跳过测试
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {run.guidedTestCases.status === 'writing' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex min-w-0 items-center gap-2 text-[var(--text-primary)]">
+                  <Loader2 className="size-3.5 shrink-0 animate-spin text-blue-500" />
+                  <span>主控正在与实施端并行编写验收测试用例…</span>
+                </div>
+                {run.guidedTestCases.threadId && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      const tid = run.guidedTestCases?.threadId
+                      if (tid) void handleOpenStepThread(tid)
+                    }}
+                  >
+                    查看编写对话
+                  </Button>
+                )}
+              </div>
+            )}
+
+            {run.guidedTestCases.status === 'ready' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex min-w-0 items-center gap-2 text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle2 className="size-3.5 shrink-0" />
+                  <span className="truncate">
+                    {run.guidedTestCases.summary || '测试用例已就绪'}
+                    {run.guidedTestCases.acceptPath ? ` · ${run.guidedTestCases.acceptPath}` : ' · 已同步到项目管理'}
+                  </span>
+                </div>
+                {run.specPackageId && (
+                  <Button variant="ghost" size="sm" onClick={handleOpenSpecPackage}>
+                    查看用例
+                  </Button>
+                )}
+              </div>
+            )}
+
+            {run.guidedTestCases.status === 'skipped' && (
+              <div className="text-xs text-[var(--text-secondary)]">
+                已跳过独立测试用例（实施与冒烟完成后将直接进入看板「待验收」）
+              </div>
+            )}
+
+            {run.guidedTestCases.status === 'failed' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300">
+                <span className="min-w-0 flex-1 truncate">
+                  编写测试用例失败：{run.guidedTestCases.error || '未知错误'}
+                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleRespondGuidedTestCases('write')}
+                  >
+                    重试编写
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleRespondGuidedTestCases('skip')}
+                  >
+                    跳过测试
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
       {/* Planning Progress or Step List */}
-      {run.status === 'planning' && run.steps.length === 0 ? (
-        <div className="flex items-center gap-2.5 border-t border-[var(--border-whisper)] px-4 py-3.5 text-xs text-[var(--text-secondary)]">
-          <Loader2 className="size-3.5 shrink-0 animate-spin text-blue-500" />
-          <span>
-            规划总控（{PROVIDER_DISPLAY_NAMES[run.coordinatorProvider]} ·{' '}
-            {formatShortModel(run.coordinatorModelId)}）正在只读分析仓库并拆解跨 CLI 实施步骤…
-          </span>
+      {run.status === 'planning' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-whisper)] px-4 py-3.5 text-xs text-[var(--text-secondary)]">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Loader2 className="size-3.5 shrink-0 animate-spin text-blue-500" />
+            <span>
+              {run.flowKind === 'guided_plan'
+                ? `${run.guidedPlannerRole === 'implementer' ? '实施角色' : '主控角色'}正在依据主对话需求执行原生 Plan 并生成实施计划…`
+                : `规划总控（${PROVIDER_DISPLAY_NAMES[run.coordinatorProvider]} · ${formatShortModel(run.coordinatorModelId)}）正在只读分析仓库并拆解跨 CLI 实施步骤…`}
+            </span>
+          </div>
+          {run.flowKind === 'guided_plan' && run.guidedPlannerThreadId && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                const tid = run.guidedPlannerThreadId
+                if (tid) void handleOpenStepThread(tid)
+              }}
+            >
+              查看 Plan 会话
+            </Button>
+          )}
         </div>
-      ) : run.steps.length > 0 ? (
+      )}
+      {run.status !== 'planning' && run.steps.length > 0 ? (
         <div className="divide-y divide-[var(--border-whisper)] border-t border-[var(--border-whisper)]">
           {run.steps.map((step) => (
             <div
@@ -535,6 +811,12 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
         </div>
 
         <div className="flex items-center gap-1.5">
+          {run.specPackageId && (
+            <Button variant="ghost" size="sm" onClick={handleOpenSpecPackage}>
+              <FolderKanban className="size-3.5" />
+              需求规范
+            </Button>
+          )}
           {run.workItemId && (
             <Button
               variant="ghost"
@@ -566,7 +848,11 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
                 ) : (
                   <Play className="size-3.5 fill-current" />
                 )}
-                {run.status === 'awaiting_run' ? '批准并启动 (Run)' : '重新启动'}
+                {run.status === 'awaiting_run'
+                  ? run.flowKind === 'guided_plan'
+                    ? '核实通过 · 启动实施'
+                    : '批准并启动 (Run)'
+                  : '重新启动'}
               </Button>
             </>
           )}

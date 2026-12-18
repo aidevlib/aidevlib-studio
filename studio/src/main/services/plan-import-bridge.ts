@@ -60,12 +60,17 @@ export async function importPlanFileWithSync(
       updatedAt: rawResult.plan.updatedAt ?? Date.now()
     } satisfies PlanRecord)
 
-  // Link & sync Triad Bundle (spec + impl + accept) with SpecPackage automatically
+  // Link & sync Triad Bundle (spec + impl + accept) or standalone plan with SpecPackage automatically
   if (options?.syncSpecPackage !== false && fullPlan.sourcePath) {
     const project = engine.getProject(projectId)
     if (project) {
       try {
         const bundleDoc = await parsePlanBundle(project.rootPath, fullPlan.sourcePath)
+        const existingSpecs = engine.listSpecPackages(projectId)
+        const matchedSpec = existingSpecs.find(
+          (sp) => sp.planId === fullPlan.id || sp.code === fullPlan.code
+        )
+
         if (bundleDoc.tier === 'triad' && bundleDoc.bundle) {
           const implRaw = bundleDoc.bundle.implPath
             ? await readFile(
@@ -90,10 +95,6 @@ export async function importPlanFileWithSync(
                   ? 'spec'
                   : 'implementing'
 
-          const existingSpecs = engine.listSpecPackages(projectId)
-          const matchedSpec = existingSpecs.find(
-            (sp) => sp.planId === fullPlan.id || sp.code === fullPlan.code
-          )
           const specPackage = matchedSpec
             ? engine.updateSpecPackage(matchedSpec.id, {
                 planId: fullPlan.id,
@@ -114,6 +115,34 @@ export async function importPlanFileWithSync(
                 specMd,
                 planMd: implRaw,
                 testMd: acceptRaw
+              })
+          if (specPackage) {
+            emitPmEvent({ type: 'spec.updated', projectId, specPackage })
+          }
+        } else {
+          const planRaw = await readFile(
+            resolveInRepo(project.rootPath, fullPlan.sourcePath),
+            'utf8'
+          ).catch(() => '')
+          const stage: SpecPackageStage = fullPlan.status === 'done' ? 'archived' : 'plan'
+          const specPackage = matchedSpec
+            ? engine.updateSpecPackage(matchedSpec.id, {
+                planId: fullPlan.id,
+                title: fullPlan.title,
+                summary: fullPlan.goal,
+                stage,
+                ...(planRaw ? { planMd: planRaw } : {})
+              })
+            : engine.createSpecPackage({
+                projectId,
+                planId: fullPlan.id,
+                code: fullPlan.code,
+                title: fullPlan.title,
+                summary: fullPlan.goal,
+                stage,
+                specMd: fullPlan.goal ? `# ${fullPlan.title}\n\n${fullPlan.goal}\n` : `# ${fullPlan.title}\n`,
+                planMd: planRaw,
+                testMd: ''
               })
           if (specPackage) {
             emitPmEvent({ type: 'spec.updated', projectId, specPackage })

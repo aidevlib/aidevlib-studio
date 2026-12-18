@@ -1057,6 +1057,8 @@ export interface SendTurnInput {
   effort?: EffortLevel | null
   permissionMode?: PermissionMode
   executionMode?: TurnExecutionMode
+  /** When false, never overwrite project/global default preferences (background/role threads default false). */
+  persistPreference?: boolean
 }
 
 export interface ResolveApprovalInput {

@@ -130,6 +130,7 @@ const BUILTIN_SLASH_CHIP_CATEGORIES: Readonly<Record<string, SlashCommandCategor
 export const WORKFLOW_COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   do: new Set(['--plan']),
   fix: new Set(['--plan']),
+  dev: new Set(['--by=lead', '--by=impl', '--auto', '--confirm']),
   team: new Set(['--auto', '--confirm', '--eco', '--balanced', '--max']),
   spec: new Set(['run', '--auto', '--confirm'])
 }
@@ -142,6 +143,12 @@ export function isAllowedCommandFlag(command: string, token: string): boolean {
 
 export type ParsedWorkbenchCommand =
   | { command: 'do' | 'fix'; preflight: boolean; prompt: string }
+  | {
+      command: 'dev'
+      plannerRole?: 'coordinator' | 'implementer'
+      executionMode?: 'auto' | 'confirm'
+      supplement: string
+    }
   | {
       command: 'team'
       executionMode?: 'auto' | 'confirm'
@@ -227,6 +234,30 @@ export function parseWorkbenchCommandInput(rawText: string): ParsedWorkbenchComm
       command: 'spec',
       subcommand: 'draft',
       prompt: rawBody
+    }
+  }
+
+  if (cmd === 'dev') {
+    let plannerRole: 'coordinator' | 'implementer' | undefined
+    let executionMode: 'auto' | 'confirm' | undefined
+    while (true) {
+      const flagMatch = /^(--by=(?:lead|impl)|--(?:auto|confirm))(?=\s|$)\s*/i.exec(remaining)
+      if (!flagMatch?.[1]) break
+      const flag = flagMatch[1].toLowerCase()
+      if (flag === '--by=lead') {
+        plannerRole = 'coordinator'
+      } else if (flag === '--by=impl') {
+        plannerRole = 'implementer'
+      } else {
+        executionMode = flag === '--auto' ? 'auto' : 'confirm'
+      }
+      remaining = remaining.slice(flagMatch[0].length).trim()
+    }
+    return {
+      command: 'dev',
+      ...(plannerRole ? { plannerRole } : {}),
+      ...(executionMode ? { executionMode } : {}),
+      supplement: remaining
     }
   }
 
@@ -439,7 +470,9 @@ function SlashCommandChipView({
           ? 'bg-violet-500/12 text-violet-700 hover:bg-violet-500/18 dark:bg-violet-500/20 dark:text-violet-300 dark:hover:bg-violet-500/28'
           : lowerName === 'spec'
             ? 'bg-amber-500/12 text-amber-800 hover:bg-amber-500/18 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/28'
-            : lowerName === 'log'
+            : lowerName === 'dev'
+              ? 'bg-sky-500/12 text-sky-700 hover:bg-sky-500/18 dark:bg-sky-500/20 dark:text-sky-300 dark:hover:bg-sky-500/28'
+              : lowerName === 'log'
               ? 'bg-teal-500/12 text-teal-700 hover:bg-teal-500/18 dark:bg-teal-500/20 dark:text-teal-300 dark:hover:bg-teal-500/28'
               : category === 'skill'
                 ? 'bg-sky-500/12 text-sky-700 hover:bg-sky-500/18 dark:bg-sky-500/20 dark:text-sky-300 dark:hover:bg-sky-500/28'
@@ -454,7 +487,9 @@ function SlashCommandChipView({
           ? '/team 2 档跨 CLI 智能协同（悬停点击 × 移除）'
           : lowerName === 'spec'
             ? '/spec 3 档三件套规划与三角色闭环（悬停点击 × 移除）'
-            : lowerName === 'log'
+            : lowerName === 'dev'
+              ? '/dev 承接主对话需求并触发角色原生 Plan 计划，核实后进入多角色实施与验收（悬停点击 × 移除）'
+              : lowerName === 'log'
               ? '/log 补录当前改动至看板（悬停点击 × 移除）'
               : `/${name} 指令（悬停点击 × 移除）`
 

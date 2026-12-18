@@ -95,6 +95,13 @@ const WORKBENCH_SLASH_COMMANDS: readonly SlashCommandItem[] = [
     source: 'workbench'
   },
   {
+    name: 'dev',
+    description: '需求定稿后转入多角色规划：角色用 Plan 模式出实施计划并同步项目管理，核实后启动实施',
+    inputHint: '[--by=lead|--by=impl] [--auto] [补充要求，留空则自动读取当前对话]',
+    category: 'workbench',
+    source: 'workbench'
+  },
+  {
     name: 'team',
     description: '2 档跨 CLI 协同：强脑出蓝图 + 省流执行 + 0-Token 门禁，实时同步看板',
     inputHint: '[--auto] [--eco] <任务或 Bug 描述>',
@@ -138,6 +145,7 @@ const PROTOTYPE_SLASH_COMMAND: SlashCommandItem = {
 const PROJECT_ONLY_WORKBENCH_COMMANDS = new Set([
   'do',
   'fix',
+  'dev',
   'team',
   'spec',
   'log',
@@ -146,13 +154,19 @@ const PROJECT_ONLY_WORKBENCH_COMMANDS = new Set([
   'term'
 ])
 
-const COMPOSER_CHIP_WORKBENCH_COMMANDS = new Set(['do', 'fix', 'team', 'spec', 'log'])
+const COMPOSER_CHIP_WORKBENCH_COMMANDS = new Set(['do', 'fix', 'dev', 'team', 'spec', 'log'])
 
 const QUICK_FLAG_OPTIONS: Readonly<
-  Record<'do' | 'fix' | 'team' | 'spec', readonly { flag: string; label: string }[]>
+  Record<'do' | 'fix' | 'dev' | 'team' | 'spec', readonly { flag: string; label: string }[]>
 > = {
   do: [{ flag: '--plan', label: '--plan 先只读预检' }],
   fix: [{ flag: '--plan', label: '--plan 先只读定位' }],
+  dev: [
+    { flag: '--by=lead', label: '--by=lead 主控出计划' },
+    { flag: '--by=impl', label: '--by=impl 实施出计划' },
+    { flag: '--auto', label: '--auto 测前自动开测' },
+    { flag: '--confirm', label: '--confirm 测前确认' }
+  ],
   team: [
     { flag: '--auto', label: '--auto 全自动' },
     { flag: '--eco', label: '--eco 省流' },
@@ -191,6 +205,9 @@ function toggleWorkflowFlagInPlainText(plain: string, command: string, flag: str
     nextFlags = [...activeFlags]
     if (flagLower === '--auto' || flagLower === '--confirm') {
       nextFlags = nextFlags.filter((f) => f !== '--auto' && f !== '--confirm')
+    }
+    if (flagLower === '--by=lead' || flagLower === '--by=impl') {
+      nextFlags = nextFlags.filter((f) => f !== '--by=lead' && f !== '--by=impl')
     }
     if (flagLower === '--eco' || flagLower === '--balanced' || flagLower === '--max') {
       nextFlags = nextFlags.filter((f) => f !== '--eco' && f !== '--balanced' && f !== '--max')
@@ -324,14 +341,18 @@ export function FloatingPillComposer({
   const draftText = currentDraft?.text ?? ''
   const hasText = draftText.trim().length > 0
   const activeWorkflowMeta = useMemo(() => {
-    const cmdMatch = /^\/(do|fix|team|spec)(?:\s+([\s\S]*))?$/i.exec(draftText.trimStart())
+    const cmdMatch = /^\/(do|fix|dev|team|spec)(?:\s+([\s\S]*))?$/i.exec(draftText.trimStart())
     if (!cmdMatch?.[1]) return null
-    const cmd = cmdMatch[1].toLowerCase() as 'do' | 'fix' | 'team' | 'spec'
+    const cmd = cmdMatch[1].toLowerCase() as 'do' | 'fix' | 'dev' | 'team' | 'spec'
     const parsed = parseWorkbenchCommandInput(draftText)
     const activeFlags = new Set<string>()
     if (parsed) {
       if ((parsed.command === 'do' || parsed.command === 'fix') && parsed.preflight) {
         activeFlags.add('--plan')
+      } else if (parsed.command === 'dev') {
+        if (parsed.plannerRole === 'coordinator') activeFlags.add('--by=lead')
+        if (parsed.plannerRole === 'implementer') activeFlags.add('--by=impl')
+        if (parsed.executionMode) activeFlags.add(`--${parsed.executionMode}`)
       } else if (parsed.command === 'team') {
         if (parsed.executionMode) activeFlags.add(`--${parsed.executionMode}`)
         if (parsed.costProfile) activeFlags.add(`--${parsed.costProfile}`)
@@ -1010,6 +1031,54 @@ export function FloatingPillComposer({
         setSlashQuery(null)
       }
 
+      if (parsedCommand.command === 'dev') {
+        if (!targetProjectId) {
+          showToast('请先选择或添加一个本地工程后再使用 /dev 多角色规划', 'info')
+          return
+        }
+        const hasHistory = Boolean(
+          activeThreadId && useWorkbenchStore.getState().activeTurns.length > 0
+        )
+        if (!parsedCommand.supplement && !hasHistory) {
+          showToast(
+            '请先在对话中讨论核对需求后再发 /dev，或直接输入 /dev <需求描述>',
+            'info'
+          )
+          editor.chain().focus('end').run()
+          return
+        }
+        resetEditorInput()
+        try {
+          let resolvedThreadId = activeThreadId
+          let currentTitle = activeThread?.title ?? ''
+          if (!resolvedThreadId) {
+            const created = await createThreadInProject(targetProjectId)
+            resolvedThreadId = created.id
+            currentTitle = created.title
+          }
+          if (parsedCommand.supplement && (currentTitle === '新对话' || !currentTitle.trim())) {
+            const shortTitle = `Dev · ${parsedCommand.supplement.split(/\r?\n/)[0]?.slice(0, 26) ?? '需求交付'}`
+            void renameThread(resolvedThreadId, shortTitle)
+          }
+          const run = await useTeamStore.getState().startGuidedDev({
+            projectId: targetProjectId,
+            sourceThreadId: resolvedThreadId,
+            supplement: parsedCommand.supplement,
+            ...(parsedCommand.plannerRole ? { plannerRole: parsedCommand.plannerRole } : {}),
+            ...(parsedCommand.executionMode ? { executionMode: parsedCommand.executionMode } : {}),
+            preferredProvider: provider,
+            preferredModelId: modelId,
+            preferredEffort: effort
+          })
+          const plannerLabel = run.guidedPlannerRole === 'implementer' ? '实施角色' : '主控角色'
+          showToast(`已由${plannerLabel}接管并在原生 Plan 模式下生成实施计划…`, 'success')
+          onAfterSend?.()
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : '启动 /dev 规划失败', 'error')
+        }
+        return
+      }
+
       if (parsedCommand.command === 'do' || parsedCommand.command === 'fix') {
         if (!parsedCommand.prompt) {
           showToast(
@@ -1056,9 +1125,9 @@ export function FloatingPillComposer({
                   : 'implement',
               executionMode: parsedCommand.preflight ? 'plan' : 'default',
               displayText: text,
-              provider,
-              modelId,
-              effort
+              fallbackProvider: provider,
+              fallbackModelId: modelId,
+              fallbackEffort: effort
             },
             { openIn: 'main_chat' }
           )
@@ -1222,9 +1291,9 @@ export function FloatingPillComposer({
               executionMode: 'default',
               extraInstruction: specPrompt,
               displayText: text,
-              provider,
-              modelId,
-              effort
+              fallbackProvider: provider,
+              fallbackModelId: modelId,
+              fallbackEffort: effort
             },
             { openIn: 'main_chat' }
           )

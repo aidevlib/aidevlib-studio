@@ -66,7 +66,11 @@ import type {
   ResolveBotEscalationInput,
   ResolveTeamApprovalInput,
   ResolveTriadBlockerInput,
+  RespondGuidedTestCasesInput,
+  ReviseGuidedPlanInput,
   SimulateBotInboundInput,
+  StartGuidedDevInput,
+  StartGuidedPlanRunInput,
   StartTeamPlanningInput,
   StartTriadAutopilotInput,
   SwitchTeamStepModelInput,
@@ -978,6 +982,18 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
   )
   ipcMain.handle('team:startTriadAutopilot', (_e, input: StartTriadAutopilotInput) =>
     teamOrchestratorService.startTriadAutopilot(input)
+  )
+  ipcMain.handle('team:startGuidedDev', (_e, input: StartGuidedDevInput) =>
+    teamOrchestratorService.startGuidedDev(input)
+  )
+  ipcMain.handle('team:reviseGuidedPlan', (_e, input: ReviseGuidedPlanInput) =>
+    teamOrchestratorService.reviseGuidedPlan(input)
+  )
+  ipcMain.handle('team:startGuidedPlanRun', (_e, input: StartGuidedPlanRunInput) =>
+    teamOrchestratorService.startGuidedPlanRun(input)
+  )
+  ipcMain.handle('team:respondGuidedTestCases', (_e, input: RespondGuidedTestCasesInput) =>
+    teamOrchestratorService.respondGuidedTestCases(input)
   )
   ipcMain.handle('team:resolveTriadBlocker', (_e, input: ResolveTriadBlockerInput) =>
     teamOrchestratorService.resolveTriadBlocker(input)

@@ -19,6 +19,7 @@ import {
   extractInlineExecutionMode,
   extractInlineTeamFlags,
   extractTeamPlanFromMarkdown,
+  inferCapabilityTag,
   isSafeVerifyCommand,
   mergeSameCapabilityImplementSteps,
   mergeTokenUsage,
@@ -923,7 +924,9 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
 
     expect(resolveEffortForCostProfile('eco', 'high', 'implementer', 'S')).toBe('low')
     expect(resolveEffortForCostProfile('eco', 'high', 'coordinator', 'S')).toBe('high')
-    expect(resolveEffortForCostProfile('balanced', 'high', 'implementer', 'M')).toBe('medium')
+    expect(resolveEffortForCostProfile('eco', 'xhigh', 'coordinator', 'S')).toBe('xhigh')
+    expect(resolveEffortForCostProfile('balanced', 'high', 'implementer', 'M')).toBe('high')
+    expect(resolveEffortForCostProfile('balanced', null, 'implementer', 'M')).toBe('medium')
     expect(resolveEffortForCostProfile('max', 'high', 'implementer', 'L')).toBe('high')
 
     const u1 = mergeTokenUsage(undefined, {
@@ -1231,6 +1234,11 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
 
 describe('P2-C Triad Autopilot & Tiered Blocker Triage Engine', () => {
   const createdTempDirs: string[] = []
+  const makeTempDir = (): string => {
+    const dir = mkdtempSync(join(tmpdir(), 'workbench-team-test-'))
+    createdTempDirs.push(dir)
+    return dir
+  }
   const makeTriadRepo = (): { root: string; implRelPath: string } => {
     const root = mkdtempSync(join(tmpdir(), 'wb-p2c-triad-'))
     createdTempDirs.push(root)
@@ -1756,5 +1764,360 @@ describe('P2-C Triad Autopilot & Tiered Blocker Triage Engine', () => {
       makeStep('v2', 4, 'testing', ['b1'], ['report.md'], 'tester', false)
     ]
     expect(mergeSameCapabilityImplementSteps(mixedSteps).steps).toHaveLength(4)
+  })
+
+  it('prevents implementer steps mentioning tests/research from leaking to tester/coordinator and preserves role effort', async () => {
+    expect(
+      inferCapabilityTag({
+        rawTag: 'testing',
+        roleName: '补充登录单元测试',
+        teamSlot: 'implementer',
+        targetFiles: ['src/__tests__/auth.test.ts']
+      })
+    ).toBe('fullstack')
+
+    const dataDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const store = new TeamCollabStore(dataDir)
+    const harness = createMockEngine(repoDir)
+    const service = new TeamOrchestratorService({
+      engine: harness.engine,
+      store,
+      gitService: {
+        getHeadCommit: vi.fn().mockResolvedValue('eee11111'),
+        getWorkingDiffStats: vi.fn().mockResolvedValue([])
+      },
+      onTeamEvent: () => {},
+      onWorkEvent: () => {}
+    })
+
+    harness.engine.upsertProjectRole({
+      projectId: 'proj_1',
+      roleKey: 'lead',
+      name: '主控',
+      provider: 'claude',
+      modelId: 'opus',
+      enabled: true
+    })
+    store.upsertRoleConfig({ projectId: 'proj_1', roleKey: 'lead', teamSlot: 'coordinator', effort: 'high' })
+
+    harness.engine.upsertProjectRole({
+      projectId: 'proj_1',
+      roleKey: 'implementer',
+      name: '实施',
+      provider: 'codex',
+      modelId: 'gpt-5-codex',
+      enabled: true
+    })
+    store.upsertRoleConfig({
+      projectId: 'proj_1',
+      roleKey: 'implementer',
+      teamSlot: 'implementer',
+      effort: 'high'
+    })
+
+    harness.engine.upsertProjectRole({
+      projectId: 'proj_1',
+      roleKey: 'tester',
+      name: '测试',
+      provider: 'antigravity',
+      modelId: 'gemini-4-hydrogen',
+      enabled: true
+    })
+    store.upsertRoleConfig({ projectId: 'proj_1', roleKey: 'tester', teamSlot: 'tester', effort: 'medium' })
+
+    // Case A: singleImplementer = true, single implementer step mentioning tests & research
+    const runSingle = await service.startTeamPlanning({
+      projectId: 'proj_1',
+      prompt: '补充认证测试并调研',
+      executionMode: 'auto'
+    })
+    expect(harness.sentTurns[0]?.persistPreference).toBe(false)
+    harness.setTranscriptReply(
+      runSingle.coordinatorThreadId!,
+      `\`\`\`workbench-team-plan
+{
+  "title": "补充认证测试",
+  "summary": "补齐单测",
+  "kind": "task",
+  "priority": "p2",
+  "complexity": "M",
+  "steps": [
+    {
+      "id": "s1",
+      "workerHandle": "qa-helper",
+      "roleKey": "tester",
+      "roleName": "补充单测与调研",
+      "capabilityTag": "testing",
+      "teamSlot": "implementer",
+      "title": "补充认证单元测试",
+      "description": "在 __tests__ 补齐用例",
+      "targetFiles": ["src/__tests__/auth.test.ts"],
+      "dependsOn": []
+    },
+    {
+      "id": "s2",
+      "workerHandle": "tester",
+      "roleKey": "tester",
+      "roleName": "测试",
+      "capabilityTag": "testing",
+      "teamSlot": "tester",
+      "title": "独立验收",
+      "description": "验收",
+      "targetFiles": [],
+      "dependsOn": ["s1"]
+    }
+  ]
+}
+\`\`\``
+    )
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: runSingle.coordinatorThreadId!,
+      turnId: harness.sentTurns[0]!.turnId,
+      status: 'completed',
+      durationMs: 50,
+      usage: null
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    const liveSingle = service.getTeamRun(runSingle.id)!
+    expect(liveSingle.steps[0]).toMatchObject({
+      teamSlot: 'implementer',
+      provider: 'codex',
+      modelId: 'gpt-5-codex',
+      effort: 'high'
+    })
+    expect(liveSingle.steps[1]).toMatchObject({
+      teamSlot: 'tester',
+      provider: 'antigravity',
+      modelId: 'gemini-4-hydrogen',
+      effort: 'medium'
+    })
+    expect(harness.sentTurns[1]?.persistPreference).toBe(false)
+
+    // Case B: 2 implement steps collapse under singleImplementer & preserve implementer's 'high' effort
+    const runMulti = await service.startTeamPlanning({
+      projectId: 'proj_1',
+      prompt: '前后端联调开发',
+      executionMode: 'confirm'
+    })
+    const coordTurnMulti = harness.sentTurns.find((t) => t.threadId === runMulti.coordinatorThreadId)!
+    harness.setTranscriptReply(
+      runMulti.coordinatorThreadId!,
+      `\`\`\`workbench-team-plan
+{
+  "title": "前后端联调",
+  "summary": "合并为一体实施",
+  "kind": "feature",
+  "priority": "p1",
+  "complexity": "M",
+  "steps": [
+    {
+      "id": "s1",
+      "capabilityTag": "backend",
+      "teamSlot": "implementer",
+      "title": "后端接口",
+      "description": "后端",
+      "targetFiles": ["src/main/api.ts"],
+      "dependsOn": []
+    },
+    {
+      "id": "s2",
+      "capabilityTag": "frontend",
+      "teamSlot": "implementer",
+      "title": "前端页面",
+      "description": "前端",
+      "targetFiles": ["src/renderer/Page.tsx"],
+      "dependsOn": ["s1"]
+    },
+    {
+      "id": "s3",
+      "capabilityTag": "testing",
+      "teamSlot": "tester",
+      "title": "测试验收",
+      "description": "测试",
+      "targetFiles": [],
+      "dependsOn": ["s2"]
+    }
+  ]
+}
+\`\`\``
+    )
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: runMulti.coordinatorThreadId!,
+      turnId: coordTurnMulti.turnId,
+      status: 'completed',
+      durationMs: 50,
+      usage: null
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    const liveMulti = service.getTeamRun(runMulti.id)!
+    expect(liveMulti.steps).toHaveLength(2)
+    expect(liveMulti.steps[0]).toMatchObject({
+      workerHandle: 'impl',
+      provider: 'codex',
+      modelId: 'gpt-5-codex',
+      effort: 'high'
+    })
+
+    service.dispose()
+  })
+
+  it('syncs latest project role settings on approveAndRunTeamPlan while keeping manual step overrides, and populates preset models', async () => {
+    const dataDir = makeTempDir()
+    const repoDir = makeTempDir()
+    const store = new TeamCollabStore(dataDir)
+    const harness = createMockEngine(repoDir)
+    harness.engine.listProviderModels = async (providerId) => {
+      if (providerId === 'claude') {
+        return [
+          { id: 'default', label: 'Default', provider: 'claude', efforts: [] },
+          { id: 'sonnet', label: 'Claude Sonnet', provider: 'claude', efforts: [] }
+        ]
+      }
+      if (providerId === 'codex') {
+        return [{ id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', provider: 'codex', efforts: [] }]
+      }
+      return [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', provider: 'antigravity', efforts: [] }]
+    }
+
+    const service = new TeamOrchestratorService({
+      engine: harness.engine,
+      store,
+      gitService: {
+        getHeadCommit: vi.fn().mockResolvedValue('fff22222'),
+        getWorkingDiffStats: vi.fn().mockResolvedValue([])
+      },
+      onTeamEvent: () => {},
+      onWorkEvent: () => {}
+    })
+
+    // 1. applyDefaultTeamPreset writes probed concrete modelId instead of null
+    const preset = await service.applyDefaultTeamPreset('proj_1')
+    expect(preset.roles.find((r) => r.roleKey === 'lead')?.modelId).toBe('sonnet')
+    expect(preset.roles.find((r) => r.roleKey === 'implementer')?.modelId).toBe('gpt-5.3-codex')
+    expect(preset.roles.find((r) => r.roleKey === 'tester')?.modelId).toBe('sonnet')
+
+    // 2. Plan in confirm mode
+    const planned = await service.startTeamPlanning({
+      projectId: 'proj_1',
+      prompt: '更新配置同步测试',
+      executionMode: 'confirm'
+    })
+    harness.setTranscriptReply(
+      planned.coordinatorThreadId!,
+      `\`\`\`workbench-team-plan
+{
+  "title": "同步测试",
+  "summary": "同步角色配置",
+  "kind": "task",
+  "priority": "p2",
+  "steps": [
+    {
+      "id": "s_impl",
+      "workerHandle": "impl",
+      "capabilityTag": "fullstack",
+      "teamSlot": "implementer",
+      "title": "实施改动",
+      "description": "改动",
+      "targetFiles": ["src/a.ts"],
+      "dependsOn": []
+    },
+    {
+      "id": "s_test",
+      "workerHandle": "tester",
+      "capabilityTag": "testing",
+      "teamSlot": "tester",
+      "title": "测试验收",
+      "description": "验收",
+      "targetFiles": [],
+      "dependsOn": ["s_impl"]
+    }
+  ]
+}
+\`\`\``
+    )
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: planned.coordinatorThreadId!,
+      turnId: harness.sentTurns[0]!.turnId,
+      status: 'completed',
+      durationMs: 40,
+      usage: null
+    })
+    await new Promise((r) => setTimeout(r, 30))
+
+    // User manually overrides tester step on the run card
+    service.updateTeamPlanStep(planned.id, 's_test', {
+      provider: 'antigravity',
+      modelId: 'gemini-4-hydrogen',
+      effort: 'low'
+    })
+
+    // User updates project roles AFTER planning (implementer -> antigravity / gemini-4-neon / xhigh; tester -> claude / opus / high; lead -> codex / gpt-5.3-codex / xhigh)
+    harness.engine.upsertProjectRole({
+      projectId: 'proj_1',
+      roleKey: 'lead',
+      name: '主控',
+      provider: 'codex',
+      modelId: 'gpt-5.3-codex',
+      enabled: true
+    })
+    store.upsertRoleConfig({ projectId: 'proj_1', roleKey: 'lead', teamSlot: 'coordinator', effort: 'xhigh' })
+
+    harness.engine.upsertProjectRole({
+      projectId: 'proj_1',
+      roleKey: 'implementer',
+      name: '实施',
+      provider: 'antigravity',
+      modelId: 'gemini-4-neon',
+      enabled: true
+    })
+    store.upsertRoleConfig({ projectId: 'proj_1', roleKey: 'implementer', teamSlot: 'implementer', effort: 'xhigh' })
+
+    harness.engine.upsertProjectRole({
+      projectId: 'proj_1',
+      roleKey: 'tester',
+      name: '测试',
+      provider: 'claude',
+      modelId: 'opus',
+      enabled: true
+    })
+    store.upsertRoleConfig({ projectId: 'proj_1', roleKey: 'tester', teamSlot: 'tester', effort: 'high' })
+
+    // Approve & Run -> non-overridden implementer & coordinator sync to latest role config; manually overridden tester keeps override
+    const started = await service.approveAndRunTeamPlan(planned.id)
+    expect(started).toBeTruthy()
+    expect(started?.coordinatorProvider).toBe('codex')
+    expect(started?.coordinatorModelId).toBe('gpt-5.3-codex')
+    expect(started?.coordinatorEffort).toBe('xhigh')
+    expect(started?.coordinatorThreadId).toBeNull()
+
+    const implStep = started!.steps.find((s) => s.id === 's_impl')
+    expect(implStep).toMatchObject({
+      provider: 'antigravity',
+      modelId: 'gemini-4-neon',
+      effort: 'xhigh'
+    })
+    const testStep = started!.steps.find((s) => s.id === 's_test')
+    expect(testStep).toMatchObject({
+      provider: 'antigravity',
+      modelId: 'gemini-4-hydrogen',
+      effort: 'low',
+      modelManuallyOverridden: true
+    })
+
+    const implTurn = harness.sentTurns.find((t) => t.threadId === implStep?.threadId)!
+    expect(implTurn).toMatchObject({
+      provider: 'antigravity',
+      modelId: 'gemini-4-neon',
+      effort: 'xhigh',
+      persistPreference: false
+    })
+
+    service.dispose()
   })
 })

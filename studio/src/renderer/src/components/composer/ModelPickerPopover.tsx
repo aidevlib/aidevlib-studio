@@ -26,6 +26,8 @@ interface ModelPickerPopoverProps {
   allowInheritDefault?: boolean
   isInherited?: boolean
   onSelectInheritDefault?: () => void
+  /** When true and modelId is null, display "<CLI> · CLI 默认" instead of pretending the first model is selected. */
+  showDefaultWhenModelNull?: boolean
 }
 
 const EFFORT_BADGE_LABELS: Readonly<Record<EffortLevel, string>> = {
@@ -51,7 +53,8 @@ export function ModelPickerPopover({
   showEffortBadge = false,
   allowInheritDefault = false,
   isInherited = false,
-  onSelectInheritDefault
+  onSelectInheritDefault,
+  showDefaultWhenModelNull = false
 }: ModelPickerPopoverProps): React.JSX.Element {
   const [internalOpen, setInternalOpen] = useState(false)
   const open = openExternal ?? internalOpen
@@ -138,7 +141,10 @@ export function ModelPickerPopover({
     })
   }
 
-  const triggerLabel = activeModelObj?.label || modelId || PROVIDER_DISPLAY_NAMES[provider]
+  const isUnpinnedDefault = Boolean(showDefaultWhenModelNull && !modelId)
+  const triggerLabel = isUnpinnedDefault
+    ? `${PROVIDER_DISPLAY_NAMES[provider]} · CLI 默认`
+    : activeModelObj?.label || modelId || PROVIDER_DISPLAY_NAMES[provider]
 
   const triggerClass =
     triggerVariant === 'pill'
@@ -305,7 +311,8 @@ export function ModelPickerPopover({
               {filteredModels.map((model) => {
                 const isSelected =
                   browsingProvider === provider &&
-                  (modelId === model.id || (!modelId && activeModelObj?.id === model.id))
+                  (modelId === model.id ||
+                    (!isUnpinnedDefault && !modelId && activeModelObj?.id === model.id))
                 return (
                   <button
                     key={model.id}

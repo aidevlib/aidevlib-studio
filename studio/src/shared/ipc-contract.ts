@@ -353,6 +353,10 @@ export interface LaunchWorkItemExecutionInput {
   provider?: ProviderId
   modelId?: string | null
   effort?: EffortLevel | null
+  /** Fallback selection (e.g. active composer CLI/model) used only when no project role matches. */
+  fallbackProvider?: ProviderId
+  fallbackModelId?: string | null
+  fallbackEffort?: EffortLevel | null
   extraInstruction?: string
   displayText?: string
   reuseExistingThread?: boolean
@@ -382,6 +386,10 @@ export interface RejectWorkItemInput {
   provider?: ProviderId
   modelId?: string | null
   effort?: EffortLevel | null
+  /** Fallback selection used only when no project role matches. */
+  fallbackProvider?: ProviderId
+  fallbackModelId?: string | null
+  fallbackEffort?: EffortLevel | null
 }
 
 export type WorkSyncEvent =
@@ -616,6 +624,10 @@ export interface TeamGateCheckResult {
   ranAt: number
 }
 
+export type TeamPlanStorageMode = 'repo_and_db' | 'db_only'
+
+export type GuidedPlannerRole = 'coordinator' | 'implementer'
+
 export interface TeamProjectSettings {
   projectId: string
   defaultExecutionMode: TeamExecutionMode
@@ -635,6 +647,10 @@ export interface TeamProjectSettings {
   mergeSameCapabilityInEco: boolean
   /** /team: collapse all implementer steps into ONE full-stack implementer (default true). */
   singleImplementer: boolean
+  /** Where /dev & guided multi-role plans/test-cases are persisted: `.coding/plans/` + PM DB (default) or PM DB only. */
+  planStorageMode: TeamPlanStorageMode
+  /** Which role runs read-only Agent Plan mode for `/dev`: coordinator (default) or implementer (reuses thread on approval). */
+  guidedPlannerRole: GuidedPlannerRole
   updatedAt: number
 }
 
@@ -651,6 +667,8 @@ export interface UpdateTeamProjectSettingsInput {
   finalGateCommands?: string[]
   mergeSameCapabilityInEco?: boolean
   singleImplementer?: boolean
+  planStorageMode?: TeamPlanStorageMode
+  guidedPlannerRole?: GuidedPlannerRole
 }
 
 export interface TeamRoleConfig {
@@ -705,7 +723,7 @@ export interface TeamPendingApproval {
   title: string
   command?: string
   detail: string
-  kind?: 'tool_approval' | 'tier_b_patch' | 'verify_gate'
+  kind?: 'tool_approval' | 'tier_b_patch' | 'verify_gate' | 'test_cases_gate'
   blockerId?: string
   affectedFiles?: string[]
   options: Array<{
@@ -836,6 +854,8 @@ export interface TeamPlanStep {
   provider: ProviderId
   modelId: string | null
   effort: EffortLevel | null
+  /** True when the user manually changed this step's CLI/model/effort on the TeamRun plan/board. */
+  modelManuallyOverridden?: boolean
   dependsOn: string[]
   targetFiles: string[]
   interfaceContract?: string
@@ -907,6 +927,19 @@ export interface TeamBoardMessage {
   createdAt: number
 }
 
+export type GuidedTestCasesStatus = 'pending' | 'writing' | 'ready' | 'skipped' | 'failed'
+
+export interface GuidedTestCasesState {
+  status: GuidedTestCasesStatus
+  threadId: string | null
+  acceptPath: string | null
+  testCasesMd: string | null
+  summary: string
+  error: string | null
+  decidedAt: number | null
+  completedAt: number | null
+}
+
 export interface TeamRunRecord {
   id: string
   projectId: string
@@ -917,6 +950,14 @@ export interface TeamRunRecord {
   coordinatorEffort: EffortLevel | null
   executionMode?: TeamExecutionMode
   costProfile?: TeamCostProfile
+  flowKind?: 'standard' | 'triad' | 'guided_plan'
+  specPackageId?: string | null
+  planStorageMode?: TeamPlanStorageMode
+  guidedPlannerRole?: GuidedPlannerRole
+  guidedPlannerThreadId?: string | null
+  guidedPlanMarkdown?: string | null
+  guidedPlanRevisionCount?: number
+  guidedTestCases?: GuidedTestCasesState | null
   complexity?: TeamTaskComplexity
   sharedContextPack?: string
   enableDeterministicGate?: boolean
@@ -1021,6 +1062,45 @@ export interface StartTeamPlanningInput {
   maxReviewRounds?: number
   /** Effective permission of the launching context; anything but `read_only` auto-approves the run. */
   permissionMode?: PermissionMode
+}
+
+export interface StartGuidedDevInput {
+  projectId: string
+  sourceThreadId?: string | null
+  supplement?: string
+  plannerRole?: GuidedPlannerRole
+  executionMode?: TeamExecutionMode
+  costProfile?: TeamCostProfile
+  preferredProvider?: ProviderId
+  preferredModelId?: string | null
+  preferredEffort?: EffortLevel | null
+}
+
+export interface ReviseGuidedPlanInput {
+  runId: string
+  feedback: string
+}
+
+export interface StartGuidedPlanRunInput {
+  projectId: string
+  sourceThreadId?: string | null
+  sourceTurnId?: string | null
+  title?: string
+  requirementsMd?: string
+  planMarkdown: string
+  specPackageId?: string | null
+  executionMode?: TeamExecutionMode
+  costProfile?: TeamCostProfile
+  permissionMode?: PermissionMode
+  preferredProvider?: ProviderId
+  preferredModelId?: string | null
+  preferredEffort?: EffortLevel | null
+}
+
+export interface RespondGuidedTestCasesInput {
+  runId: string
+  decision: 'write' | 'skip'
+  note?: string
 }
 
 export interface UpdateTeamStepPatch {
@@ -1325,6 +1405,10 @@ export interface WorkbenchApi {
   getTeamRun(runId: string): Promise<TeamRunRecord | null>
   startTeamPlanning(input: StartTeamPlanningInput): Promise<TeamRunRecord>
   startTriadAutopilot(input: StartTriadAutopilotInput): Promise<TeamRunRecord>
+  startGuidedDev(input: StartGuidedDevInput): Promise<TeamRunRecord>
+  reviseGuidedPlan(input: ReviseGuidedPlanInput): Promise<TeamRunRecord | null>
+  startGuidedPlanRun(input: StartGuidedPlanRunInput): Promise<TeamRunRecord>
+  respondGuidedTestCases(input: RespondGuidedTestCasesInput): Promise<TeamRunRecord | null>
   resolveTriadBlocker(input: ResolveTriadBlockerInput): Promise<TeamRunRecord | null>
   updateTeamPlanStep(
     runId: string,

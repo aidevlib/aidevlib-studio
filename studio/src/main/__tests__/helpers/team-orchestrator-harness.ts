@@ -7,6 +7,7 @@ import type {
   ClearThreadContextResult,
   CreateEntityLinkInput,
   CreatePlanInput,
+  CreateSpecPackageInput,
   CreateWorkItemInput,
   CreateWorkItemStepInput,
   EngineStreamEvent,
@@ -17,9 +18,12 @@ import type {
   ProviderProbeInfo,
   ResolveApprovalInput,
   SendTurnInput,
+  SpecPackageRecord,
   ThreadRecord,
   ThreadTranscript,
   TurnUsage,
+  UpdatePlanPatch,
+  UpdateSpecPackagePatch,
   UpdateWorkItemPatch,
   UpdateWorkItemStepPatch,
   UpsertProjectRoleInput,
@@ -39,12 +43,14 @@ export interface MockEngineHarness {
   sentTurns: Array<SendTurnInput & { turnId: string }>
   resolvedApprovals: ResolveApprovalInput[]
   plans: Map<string, PlanRecord>
+  specPackages: Map<string, SpecPackageRecord>
   workItems: Map<string, WorkItemRecord>
   workItemSteps: Map<string, WorkItemStepRecord>
   entityLinks: EntityLinkRecord[]
   threads: Map<string, ThreadRecord>
   roles: Map<string, ProjectRoleRecord>
   setTranscriptReply: (threadId: string, text: string) => void
+  setThreadTurns: (threadId: string, turns: ThreadTranscript['turns']) => void
   /** Sets usage / completion time reported for the last assistant turn of a thread. */
   setTranscriptTurnMeta: (
     threadId: string,
@@ -61,12 +67,14 @@ export function createMockEngine(projectRoot: string): MockEngineHarness {
   const sentTurns: Array<SendTurnInput & { turnId: string }> = []
   const resolvedApprovals: ResolveApprovalInput[] = []
   const plans = new Map<string, PlanRecord>()
+  const specPackages = new Map<string, SpecPackageRecord>()
   const workItems = new Map<string, WorkItemRecord>()
   const workItemSteps = new Map<string, WorkItemStepRecord>()
   const entityLinks: EntityLinkRecord[] = []
   const threads = new Map<string, ThreadRecord>()
   const roles = new Map<string, ProjectRoleRecord>()
   const transcriptTextByThread = new Map<string, string>()
+  const transcriptTurnsByThread = new Map<string, ThreadTranscript['turns']>()
   const transcriptMetaByThread = new Map<string, { usage?: TurnUsage | null; completedAt?: number }>()
   const clearedThreads: string[] = []
   const runningThreads = new Set<string>()
@@ -199,6 +207,48 @@ export function createMockEngine(projectRoot: string): MockEngineHarness {
       return plan
     },
     getPlan: (planId) => plans.get(planId) ?? null,
+    updatePlan: (planId, patch: UpdatePlanPatch) => {
+      const existing = plans.get(planId)
+      if (!existing) return null
+      const updated: PlanRecord = { ...existing, ...patch, updatedAt: Date.now() }
+      plans.set(planId, updated)
+      return updated
+    },
+    listSpecPackages: (projectId) =>
+      Array.from(specPackages.values()).filter((sp) => sp.projectId === projectId),
+    getSpecPackage: (specPackageId) => specPackages.get(specPackageId) ?? null,
+    createSpecPackage: (input: CreateSpecPackageInput) => {
+      const now = Date.now()
+      const spec: SpecPackageRecord = {
+        id: nextId('spec'),
+        projectId: input.projectId,
+        milestoneId: input.milestoneId ?? null,
+        planId: input.planId ?? null,
+        prototypeId: input.prototypeId ?? null,
+        activeThreadId: input.activeThreadId ?? null,
+        code: input.code ?? `SPEC-${specPackages.size + 1}`,
+        title: input.title,
+        summary: input.summary ?? '',
+        stage: input.stage ?? 'spec',
+        specMd: input.specMd ?? '',
+        planMd: input.planMd ?? '',
+        testMd: input.testMd ?? '',
+        roleSignoffsJson: input.roleSignoffsJson ?? '[]',
+        archiveMd: input.archiveMd ?? '',
+        archivedAt: input.archivedAt ?? null,
+        createdAt: now,
+        updatedAt: now
+      }
+      specPackages.set(spec.id, spec)
+      return spec
+    },
+    updateSpecPackage: (specPackageId, patch: UpdateSpecPackagePatch) => {
+      const existing = specPackages.get(specPackageId)
+      if (!existing) return null
+      const updated: SpecPackageRecord = { ...existing, ...patch, updatedAt: Date.now() }
+      specPackages.set(specPackageId, updated)
+      return updated
+    },
     listWorkItems: (projectId, filter) =>
       Array.from(workItems.values()).filter((wi) => {
         if (wi.projectId !== projectId) return false
@@ -326,6 +376,10 @@ export function createMockEngine(projectRoot: string): MockEngineHarness {
     getThreadTranscript: (threadId): ThreadTranscript | null => {
       const thread = threads.get(threadId)
       if (!thread) return null
+      const customTurns = transcriptTurnsByThread.get(threadId)
+      if (customTurns) {
+        return { thread, turns: customTurns }
+      }
       const text = transcriptTextByThread.get(threadId) ?? ''
       const meta = transcriptMetaByThread.get(threadId)
       return {
@@ -397,6 +451,7 @@ export function createMockEngine(projectRoot: string): MockEngineHarness {
     sentTurns,
     resolvedApprovals,
     plans,
+    specPackages,
     workItems,
     workItemSteps,
     entityLinks,
@@ -404,6 +459,9 @@ export function createMockEngine(projectRoot: string): MockEngineHarness {
     roles,
     setTranscriptReply: (threadId, text) => {
       transcriptTextByThread.set(threadId, text)
+    },
+    setThreadTurns: (threadId, nextTurns) => {
+      transcriptTurnsByThread.set(threadId, nextTurns)
     },
     setTranscriptTurnMeta: (threadId, meta) => {
       transcriptMetaByThread.set(threadId, meta)

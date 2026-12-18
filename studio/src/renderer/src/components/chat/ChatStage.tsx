@@ -4,6 +4,8 @@ import type { ResolveQuestionInput } from '@aidevlib/agent-chat-engine'
 import { useWorkbenchStore, type CopilotContext } from '@/store/workbench-store'
 import { hasPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { useTeamStore } from '@/store/team-store'
+import { useWorkStore } from '@/store/work-store'
+import { usePmStore } from '@/store/pm-store'
 import { useFollowScroll } from './useFollowScroll'
 import { MessageTurnRow } from './MessageTurnRow'
 import { ProjectScopePicker } from './ProjectScopePicker'
@@ -69,6 +71,7 @@ export function ChatStage({
   const refreshProviders = useWorkbenchStore((s) => s.refreshProviders)
   const teamRunsById = useTeamStore((s) => s.runsById)
   const [probingCli, setProbingCli] = useState(false)
+  const [startingGuidedPlanTurnId, setStartingGuidedPlanTurnId] = useState<string | null>(null)
   const prototypeExtEnabled = hasPrototypeExtension()
 
   const installedCliCount = useMemo(
@@ -162,6 +165,55 @@ export function ChatStage({
   const handleAfterSend = useCallback(() => {
     requestAnimationFrame(() => scrollToBottom('smooth'))
   }, [scrollToBottom])
+
+  const handleStartGuidedPlan = useCallback(
+    async (turnId: string, planText: string) => {
+      const ws = useWorkbenchStore.getState()
+      const currentThread = ws.activeThreadId
+        ? (ws.threads.find((t) => t.id === ws.activeThreadId) ?? null)
+        : null
+      const targetProjectId = currentThread?.projectId ?? ws.activeProjectId
+      if (!targetProjectId) {
+        showToast('请先为当前对话关联一个本地工程后再入库并启动实施', 'info')
+        return
+      }
+      if (startingGuidedPlanTurnId) return
+      setStartingGuidedPlanTurnId(turnId)
+      try {
+        const turnIdx = ws.activeTurns.findIndex((t) => t.id === turnId)
+        const priorUserTexts = (turnIdx >= 0 ? ws.activeTurns.slice(0, turnIdx) : ws.activeTurns)
+          .filter((t) => t.role === 'user' && t.userText?.trim())
+          .map((t) => t.userText!.trim().replace(/^\/plan\s+/i, ''))
+          .filter(Boolean)
+        const requirementsMd = priorUserTexts.join('\n\n')
+        const pref = ws.preferencesByProject[targetProjectId]
+
+        const run = await useTeamStore.getState().startGuidedPlanRun({
+          projectId: targetProjectId,
+          sourceThreadId: ws.activeThreadId,
+          sourceTurnId: turnId,
+          requirementsMd,
+          planMarkdown: planText,
+          preferredProvider: currentThread?.provider ?? pref?.provider ?? ws.settings.defaultProvider,
+          preferredModelId:
+            currentThread?.modelId ?? pref?.modelId ?? ws.settings.defaultModelId,
+          preferredEffort: currentThread?.effort ?? pref?.effort ?? ws.settings.defaultEffort
+        })
+        void useWorkStore.getState().loadProjectWork(targetProjectId)
+        void usePmStore.getState().loadProjectPmData(targetProjectId)
+        showToast(
+          `已同步至项目管理（${run.planStorageMode === 'db_only' ? '仅数据库' : '.coding/plans/ + 数据库'}）并启动实施端`,
+          'success'
+        )
+        requestAnimationFrame(() => scrollToBottom('smooth'))
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '入库并启动实施失败', 'error')
+      } finally {
+        setStartingGuidedPlanTurnId(null)
+      }
+    },
+    [scrollToBottom, startingGuidedPlanTurnId]
+  )
 
   const handleSelectProjectScope = useCallback(
     (nextProjectId: string | null) => {
@@ -441,6 +493,8 @@ export function ChatStage({
                 onRegenerate={handleRegenerate}
                 onResolveApproval={handleResolveApproval}
                 onResolveQuestion={handleResolveQuestion}
+                onStartGuidedPlan={(turnId, planText) => void handleStartGuidedPlan(turnId, planText)}
+                startingGuidedPlanTurnId={startingGuidedPlanTurnId}
                 onStreamingResize={handleStreamingResize}
               />
             )

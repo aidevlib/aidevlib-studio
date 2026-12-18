@@ -1470,7 +1470,8 @@ export class BotManagerService {
         text: prompt,
         provider: bot.provider,
         modelId: bot.modelId,
-        effort: bot.effort
+        effort: bot.effort,
+        persistPreference: false
       })
 
       // Subscribe for final assistant output so real Agent reply posts back to bot_messages & channel

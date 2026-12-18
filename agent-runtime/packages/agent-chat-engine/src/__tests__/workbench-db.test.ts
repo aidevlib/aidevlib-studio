@@ -1834,4 +1834,126 @@ describe('WorkbenchDb (node:sqlite WAL)', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('isolates non-chat threads and persistPreference=false from overwriting project/global preferences', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'workbench-pref-isolation-'))
+    const dbPath = join(dir, 'workbench.db')
+    const fakeAdapter: StructuredAgentAdapter = {
+      providerId: 'claude',
+      probe: async () => ({
+        id: 'claude',
+        name: 'Claude',
+        command: 'claude',
+        installed: true,
+        executablePath: '/usr/bin/claude',
+        installHint: '',
+        supportsImages: true,
+        probedAt: Date.now()
+      }),
+      listModels: async () => [],
+      runTurn: async (req) => {
+        req.callbacks.onTextDelta('ok')
+        return { stopped: false, nativeSessionId: null, usage: null }
+      },
+      disposeAll: async () => {}
+    }
+
+    try {
+      vi.spyOn(ProviderRegistry.prototype, 'get').mockReturnValue(fakeAdapter)
+      const engine = new AgentChatEngine({ dbPath })
+      const project = engine.addProject('/tmp/project-pref-iso', 'PrefIso')
+      engine.setProjectPreference({
+        projectId: project.id,
+        provider: 'antigravity',
+        modelId: 'gemini-4-neon',
+        effort: 'high'
+      })
+
+      const awaitTurnEnd = (threadId: string) =>
+        new Promise<void>((resolve, reject) => {
+          const off = engine.onEvent((ev) => {
+            if (ev.type === 'turn.completed' && ev.threadId === threadId) {
+              off()
+              resolve()
+            } else if (ev.type === 'turn.failed' && ev.threadId === threadId) {
+              off()
+              reject(new Error(ev.message))
+            }
+          })
+        })
+
+      // 1. Background task_exec thread: updateThreadSelection + sendTurn must NOT overwrite project preference
+      const taskThread = engine.createThread({
+        projectId: project.id,
+        provider: 'codex',
+        modelId: 'gpt-5-codex',
+        effort: 'medium',
+        threadKind: 'task_exec'
+      })
+      engine.updateThreadSelection(taskThread.id, {
+        provider: 'claude',
+        modelId: 'opus',
+        effort: 'low'
+      })
+      expect(engine.getEffectiveProjectPreference(project.id)).toMatchObject({
+        provider: 'antigravity',
+        modelId: 'gemini-4-neon',
+        effort: 'high'
+      })
+
+      const taskDone = awaitTurnEnd(taskThread.id)
+      await engine.sendTurn({
+        threadId: taskThread.id,
+        text: 'Run background team step',
+        provider: 'claude',
+        modelId: 'opus',
+        effort: 'low'
+      })
+      await taskDone
+      expect(engine.getEffectiveProjectPreference(project.id)).toMatchObject({
+        provider: 'antigravity',
+        modelId: 'gemini-4-neon',
+        effort: 'high'
+      })
+
+      // 2. Chat thread with persistPreference: false does NOT overwrite project preference
+      const chatThread = engine.createThread({ projectId: project.id, threadKind: 'chat' })
+      const silentDone = awaitTurnEnd(chatThread.id)
+      await engine.sendTurn({
+        threadId: chatThread.id,
+        text: 'Temporary override',
+        provider: 'codex',
+        modelId: 'gpt-5',
+        effort: 'low',
+        persistPreference: false
+      })
+      await silentDone
+      expect(engine.getEffectiveProjectPreference(project.id)).toMatchObject({
+        provider: 'antigravity',
+        modelId: 'gemini-4-neon',
+        effort: 'high'
+      })
+
+      // 3. Normal chat thread sendTurn DOES persist project preference
+      const normalDone = awaitTurnEnd(chatThread.id)
+      await engine.sendTurn({
+        threadId: chatThread.id,
+        text: 'User explicit chat selection',
+        provider: 'claude',
+        modelId: 'sonnet',
+        effort: 'medium'
+      })
+      await normalDone
+      expect(engine.getEffectiveProjectPreference(project.id)).toMatchObject({
+        provider: 'claude',
+        modelId: 'sonnet',
+        effort: 'medium'
+      })
+
+      await engine.dispose()
+    } finally {
+      vi.restoreAllMocks()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

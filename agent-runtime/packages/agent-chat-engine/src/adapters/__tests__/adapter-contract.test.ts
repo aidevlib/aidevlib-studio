@@ -1,5 +1,5 @@
 import { homedir } from 'node:os'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   isHighRiskShellCommand,
   needsWindowsCmdShell,
@@ -7,6 +7,7 @@ import {
   resolveSafeSpawnCwd
 } from '../adapter-contract.js'
 import {
+  applyAcpModelAndEffort,
   applyAcpPlanPromptPrefix,
   decideAcpPermissionRequest,
   parseAcpPromptResponseUsage,
@@ -501,5 +502,85 @@ describe('Adapter read-only Plan mode & 3-tier PermissionMode helpers', () => {
         url: 'data:image/png;base64,AQID'
       }
     ])
+  })
+
+  it('applies ACP thought_level even when modelId is null and avoids caching failed model switches', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const calls: Array<{ method: string; params: unknown }> = []
+      const session = {
+        sessionId: 'sess-1',
+        hasModelConfigOption: true,
+        hasThoughtLevelOption: true,
+        lastAppliedModel: null as string | null,
+        lastAppliedEffort: null as 'low' | 'medium' | 'high' | 'xhigh' | null,
+        peer: {
+          request: async (method: string, params: unknown) => {
+            calls.push({ method, params })
+            return {}
+          }
+        }
+      }
+
+      // 1. modelId=null still sets thought_level independently
+      await applyAcpModelAndEffort({
+        providerId: 'antigravity',
+        session,
+        modelId: null,
+        effort: 'medium',
+        catalog: []
+      })
+      expect(calls).toEqual([
+        {
+          method: 'session/set_config_option',
+          params: { sessionId: 'sess-1', configId: 'thought_level', value: 'medium' }
+        }
+      ])
+      expect(session.lastAppliedModel).toBeNull()
+      expect(session.lastAppliedEffort).toBe('medium')
+
+      // 2. When model switch fails in both config_option & set_model, lastAppliedModel stays null for retry
+      calls.length = 0
+      let shouldFailModel = true
+      session.peer.request = async (method: string, params: unknown) => {
+        calls.push({ method, params })
+        const rec = params as { configId?: string }
+        if (method === 'session/set_model' || (method === 'session/set_config_option' && rec.configId === 'model')) {
+          if (shouldFailModel) throw new Error('model switch rejected')
+        }
+        return {}
+      }
+
+      await applyAcpModelAndEffort({
+        providerId: 'antigravity',
+        session,
+        modelId: 'gemini-4-hydrogen',
+        effort: 'high',
+        catalog: []
+      })
+      expect(session.lastAppliedModel).toBeNull()
+      expect(session.lastAppliedEffort).toBe('high')
+      expect(warnSpy).toHaveBeenCalled()
+
+      // 3. Subsequent turn retries model switch when it recovers
+      shouldFailModel = false
+      calls.length = 0
+      await applyAcpModelAndEffort({
+        providerId: 'antigravity',
+        session,
+        modelId: 'gemini-4-hydrogen',
+        effort: 'high',
+        catalog: []
+      })
+      expect(calls).toEqual([
+        {
+          method: 'session/set_config_option',
+          params: { sessionId: 'sess-1', configId: 'model', value: 'gemini-4-hydrogen' }
+        }
+      ])
+      expect(session.lastAppliedModel).toBe('gemini-4-hydrogen')
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 })

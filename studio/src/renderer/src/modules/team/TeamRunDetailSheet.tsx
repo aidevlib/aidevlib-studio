@@ -30,9 +30,10 @@ import {
   XCircle,
   Zap
 } from 'lucide-react'
-import type { ProjectRoleRecord, ProviderId } from '@aidevlib/agent-chat-engine'
+import type { EffortLevel, ProjectRoleRecord, ProviderId } from '@aidevlib/agent-chat-engine'
 import type { TeamPlanStep, TeamRunRecord } from '../../../../shared/ipc-contract'
 import { useTeamStore, type TeamDetailTab } from '@/store/team-store'
+import { usePmStore } from '@/store/pm-store'
 import { useWorkbenchStore } from '@/store/workbench-store'
 import { useWorkStore } from '@/store/work-store'
 import { PROVIDER_DISPLAY_NAMES, ProviderIcon } from '@/components/icons/ProviderIcons'
@@ -110,6 +111,8 @@ function TeamRunDetailContent({
   onClose
 }: TeamRunDetailContentProps): React.JSX.Element {
   const ensureProviderModels = useWorkbenchStore((s) => s.ensureProviderModels)
+  const preferencesByProject = useWorkbenchStore((s) => s.preferencesByProject)
+  const settings = useWorkbenchStore((s) => s.settings)
   const openCommandCenter = useWorkbenchStore((s) => s.openCommandCenter)
   const openProjectPlugin = useWorkbenchStore((s) => s.openProjectPlugin)
   const openRightDrawerTab = useWorkbenchStore((s) => s.openRightDrawerTab)
@@ -117,6 +120,8 @@ function TeamRunDetailContent({
   const openWorkItemDetail = useWorkStore((s) => s.openWorkItemDetail)
   const workItems = useWorkStore((s) => s.workItems)
 
+  const roleConfigsByProject = useTeamStore((s) => s.roleConfigsByProject)
+  const loadProjectTeamData = useTeamStore((s) => s.loadProjectTeamData)
   const updateTeamPlanStep = useTeamStore((s) => s.updateTeamPlanStep)
   const switchTeamStepModel = useTeamStore((s) => s.switchTeamStepModel)
   const postTeamBoardMessage = useTeamStore((s) => s.postTeamBoardMessage)
@@ -126,6 +131,8 @@ function TeamRunDetailContent({
   const resolveTeamApproval = useTeamStore((s) => s.resolveTeamApproval)
   const completeTeamManualStep = useTeamStore((s) => s.completeTeamManualStep)
   const resolveTriadBlocker = useTeamStore((s) => s.resolveTriadBlocker)
+  const respondGuidedTestCases = useTeamStore((s) => s.respondGuidedTestCases)
+  const reviseGuidedPlan = useTeamStore((s) => s.reviseGuidedPlan)
 
   const [projectRoles, setProjectRoles] = useState<ProjectRoleRecord[]>([])
   const [busyAction, setBusyAction] = useState<string | null>(null)
@@ -134,6 +141,7 @@ function TeamRunDetailContent({
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({})
   const [boardDraft, setBoardDraft] = useState('')
   const [boardTargetHandle, setBoardTargetHandle] = useState<string | null>(null)
+  const [planRevisionDraft, setPlanRevisionDraft] = useState('')
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
   // Selections are keyed by the request / blocker they belong to, so they reset without effects
   const [approvalNoteState, setApprovalNoteState] = useState<{ key: string | null; value: string }>({
@@ -155,6 +163,7 @@ function TeamRunDetailContent({
 
   useEffect(() => {
     let cancelled = false
+    void loadProjectTeamData(run.projectId)
     void window.workbenchApi
       .listProjectRoles(run.projectId)
       .then((roles) => {
@@ -166,7 +175,13 @@ function TeamRunDetailContent({
     return () => {
       cancelled = true
     }
-  }, [run.projectId])
+  }, [run.projectId, loadProjectTeamData])
+
+  const projectPref = preferencesByProject[run.projectId]
+  const roleConfigByKey = useMemo(() => {
+    const configs = roleConfigsByProject[run.projectId] ?? []
+    return new Map(configs.map((c) => [c.roleKey, c]))
+  }, [roleConfigsByProject, run.projectId])
 
   // Preload models for any providers referenced in steps so model pickers are instant
   useEffect(() => {
@@ -411,6 +426,39 @@ function TeamRunDetailContent({
     }
   }
 
+  const handleRespondGuidedTestCases = async (decision: 'write' | 'skip'): Promise<void> => {
+    if (busyAction) return
+    setBusyAction(`guided-cases:${decision}`)
+    try {
+      await respondGuidedTestCases({ runId: run.id, decision })
+      showToast(
+        decision === 'write'
+          ? '主控已开始并行编写测试用例'
+          : '已跳过独立测试用例，实施与冒烟完成后将直接进入待验收',
+        'success'
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '操作失败', 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleReviseGuidedPlan = async (): Promise<void> => {
+    const feedback = planRevisionDraft.trim()
+    if (!feedback || busyAction) return
+    setBusyAction('revise-plan')
+    try {
+      await reviseGuidedPlan({ runId: run.id, feedback })
+      setPlanRevisionDraft('')
+      showToast('已提交修改意见，正在修订实施计划…', 'success')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '修订计划失败', 'error')
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
   const handleResolveApproval = async (optionId: string): Promise<void> => {
     if (!run.pendingApproval || busyAction) return
     setBusyAction(`approval:${optionId}`)
@@ -625,28 +673,37 @@ function TeamRunDetailContent({
                                   />
                                   <DropdownMenuContent side="bottom" align="start">
                                     <DropdownMenuLabel>按项目偏好切换角色</DropdownMenuLabel>
-                                    {projectRoles.map((role) => (
-                                      <DropdownMenuItem
-                                        key={role.id}
-                                        onClick={() => {
-                                          void handleStepPatch(step.id, {
-                                            roleKey: role.roleKey,
-                                            roleName: role.name,
-                                            ...(role.provider ? { provider: role.provider } : {}),
-                                            ...(role.modelId !== undefined
-                                              ? { modelId: role.modelId }
-                                              : {})
-                                          })
-                                        }}
-                                      >
-                                        <span className="flex-1 truncate">{role.name}</span>
-                                        {role.provider && (
+                                    {projectRoles.map((role) => {
+                                      const cfg = roleConfigByKey.get(role.roleKey)
+                                      const nextProvider: ProviderId =
+                                        role.provider ?? projectPref?.provider ?? settings.defaultProvider
+                                      const nextModelId: string | null =
+                                        role.provider !== null
+                                          ? role.modelId
+                                          : (projectPref?.modelId ?? settings.defaultModelId)
+                                      const nextEffort: EffortLevel =
+                                        cfg?.effort ?? projectPref?.effort ?? 'high'
+                                      return (
+                                        <DropdownMenuItem
+                                          key={role.id}
+                                          onClick={() => {
+                                            void handleStepPatch(step.id, {
+                                              roleKey: role.roleKey,
+                                              roleName: role.name,
+                                              provider: nextProvider,
+                                              modelId: nextModelId,
+                                              effort: nextEffort
+                                            })
+                                          }}
+                                        >
+                                          <span className="flex-1 truncate">{role.name}</span>
                                           <span className="text-[11px] text-[var(--text-tertiary)]">
-                                            {PROVIDER_DISPLAY_NAMES[role.provider]}
+                                            {PROVIDER_DISPLAY_NAMES[nextProvider]}
+                                            {nextModelId ? ` · ${formatShortModel(nextModelId)}` : ''}
                                           </span>
-                                        )}
-                                      </DropdownMenuItem>
-                                    ))}
+                                        </DropdownMenuItem>
+                                      )
+                                    })}
                                   </DropdownMenuContent>
                                 </DropdownMenu>
                               ) : (
@@ -837,7 +894,7 @@ function TeamRunDetailContent({
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)]">
             <Users className="size-3 text-[var(--text-secondary)]" />
-            /team
+            {run.flowKind === 'guided_plan' ? '/dev' : '/team'}
           </span>
           <span className={cn('rounded-md px-1.5 py-0.5 text-[11px] font-medium', kindMeta.pillClass)}>
             {kindMeta.label}
@@ -1079,11 +1136,13 @@ function TeamRunDetailContent({
                   <div className="min-w-0 flex-1 space-y-2">
                     <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
                       <span>
-                        {run.pendingApproval.kind === 'verify_gate'
-                          ? '开测确认'
-                          : run.pendingApproval.kind === 'tier_b_patch'
-                            ? 'Tier B 方案审批'
-                            : '待授权操作'}{' '}
+                        {run.pendingApproval.kind === 'test_cases_gate'
+                          ? '测试用例确认'
+                          : run.pendingApproval.kind === 'verify_gate'
+                            ? '开测确认'
+                            : run.pendingApproval.kind === 'tier_b_patch'
+                              ? 'Tier B 方案审批'
+                              : '待授权操作'}{' '}
                         · {run.pendingApproval.roleName}（
                         {PROVIDER_DISPLAY_NAMES[run.pendingApproval.provider]}）
                       </span>
@@ -1243,6 +1302,197 @@ function TeamRunDetailContent({
                 </div>
               </div>
             )}
+
+            {/* Guided /dev Plan Review & Inline Revision Band */}
+            {run.flowKind === 'guided_plan' &&
+              run.status === 'awaiting_run' &&
+              run.guidedPlanMarkdown && (
+                <div className="-mx-4 -mt-4 mb-4 border-b border-[var(--border-whisper)] bg-sky-500/[0.06] px-4 py-3 dark:bg-sky-500/[0.11]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
+                      <span>
+                        实施计划待核实（由
+                        {run.guidedPlannerRole === 'implementer' ? '实施角色' : '主控角色'}生成）
+                      </span>
+                      {(run.guidedPlanRevisionCount ?? 0) > 1 && (
+                        <span className="rounded bg-[var(--surface-pill)] px-1.5 py-0.5 text-[10.5px] font-normal text-[var(--text-secondary)]">
+                          第 {run.guidedPlanRevisionCount} 版
+                        </span>
+                      )}
+                    </div>
+                    {run.specPackageId && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          if (run.specPackageId) {
+                            usePmStore.getState().setSelectedSpecId(run.specPackageId)
+                          }
+                          openCommandCenter('specs', run.projectId)
+                          onClose()
+                        }}
+                      >
+                        查看需求规范
+                      </Button>
+                    )}
+                  </div>
+                  <pre className="mt-2 max-h-48 overflow-y-auto rounded-lg bg-[var(--surface-canvas)]/80 px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)]">
+                    {run.guidedPlanMarkdown}
+                  </pre>
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                    <div className="-m-1 min-w-0 flex-1 p-1">
+                      <input
+                        type="text"
+                        value={planRevisionDraft}
+                        onChange={(e) => setPlanRevisionDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            void handleReviseGuidedPlan()
+                          }
+                        }}
+                        placeholder="输入需要调整或补充的计划意见，按 Enter 交规划角色原会话修订…"
+                        className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+                      />
+                    </div>
+                    <Button
+                      variant="soft"
+                      size="sm"
+                      disabled={!planRevisionDraft.trim() || busyAction !== null}
+                      onClick={() => void handleReviseGuidedPlan()}
+                    >
+                      {busyAction === 'revise-plan' ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Send className="size-3.5" />
+                      )}
+                      按意见修订
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+            {/* Non-blocking Guided Plan Coordinator Test Cases Banner */}
+            {run.flowKind === 'guided_plan' &&
+              run.guidedTestCases &&
+              run.pendingApproval?.kind !== 'test_cases_gate' && (
+                <div
+                  className={cn(
+                    '-mx-4 -mt-4 mb-4 border-b border-[var(--border-whisper)] px-4 py-3',
+                    run.guidedTestCases.status === 'failed'
+                      ? 'bg-rose-500/[0.08] dark:bg-rose-500/[0.14]'
+                      : run.guidedTestCases.status === 'pending'
+                        ? 'bg-sky-500/[0.07] dark:bg-sky-500/[0.12]'
+                        : 'bg-[var(--surface-hover)]/60'
+                  )}
+                >
+                  {run.guidedTestCases.status === 'pending' && statusMeta.isActive && (
+                    <div className="flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="min-w-0 flex-1 text-xs">
+                        <div className="font-medium text-[var(--text-primary)]">
+                          主控询问：实施端已按计划开发，是否同步编写验收测试用例？
+                        </div>
+                        <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
+                          实施期间可同步撰写测试用例，待实施与冒烟完成后统一交测试端验收。
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleRespondGuidedTestCases('write')}
+                        >
+                          是，同步编写测试用例
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleRespondGuidedTestCases('skip')}
+                        >
+                          否，跳过测试
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                  {run.guidedTestCases.status === 'writing' && (
+                    <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-primary)]">
+                      <span className="inline-flex items-center gap-2">
+                        <Loader2 className="size-3.5 animate-spin text-blue-500" />
+                        主控正在并行编写验收测试用例…
+                      </span>
+                      {run.guidedTestCases.threadId && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => {
+                            const tid = run.guidedTestCases?.threadId
+                            if (tid) void handleOpenThread(tid)
+                          }}
+                        >
+                          查看对话
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                  {run.guidedTestCases.status === 'ready' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-300">
+                        <CheckCircle2 className="size-3.5" />
+                        {run.guidedTestCases.summary || '测试用例已就绪'}
+                        {run.guidedTestCases.acceptPath
+                          ? `（${run.guidedTestCases.acceptPath}）`
+                          : '（已同步项目管理）'}
+                      </span>
+                      {run.specPackageId && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => {
+                            if (run.specPackageId) {
+                              usePmStore.getState().setSelectedSpecId(run.specPackageId)
+                            }
+                            openCommandCenter('specs', run.projectId)
+                            onClose()
+                          }}
+                        >
+                          查看需求规范
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                  {run.guidedTestCases.status === 'skipped' && (
+                    <div className="text-xs text-[var(--text-secondary)]">
+                      已跳过独立测试用例（实施与冒烟完成后将直接进入看板「待验收」）
+                    </div>
+                  )}
+                  {run.guidedTestCases.status === 'failed' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300">
+                      <span>编写测试用例失败：{run.guidedTestCases.error || '未知错误'}</span>
+                      <div className="flex items-center gap-2">
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleRespondGuidedTestCases('write')}
+                        >
+                          重试编写
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleRespondGuidedTestCases('skip')}
+                        >
+                          跳过测试
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
             {/* Active Tier C Triad Blocker Decision Gate */}
             {!run.pendingApproval && run.activeBlocker && run.activeBlocker.tier === 'tier_c' && (
@@ -2007,7 +2257,11 @@ function TeamRunDetailContent({
               ) : (
                 <Play className="size-3.5 fill-current" />
               )}
-              {run.status === 'awaiting_run' ? '批准并启动 (Run)' : '重新启动'}
+              {run.status === 'awaiting_run'
+                ? run.flowKind === 'guided_plan'
+                  ? '核实通过 · 启动实施'
+                  : '批准并启动 (Run)'
+                : '重新启动'}
             </Button>
           )}
           <SheetClose render={<Button variant="soft" size="sm">关闭</Button>} />

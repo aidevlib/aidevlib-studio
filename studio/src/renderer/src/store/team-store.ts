@@ -8,6 +8,10 @@ import type {
   RecordQuickDeliveryResult,
   ResolveTeamApprovalInput,
   ResolveTriadBlockerInput,
+  RespondGuidedTestCasesInput,
+  ReviseGuidedPlanInput,
+  StartGuidedDevInput,
+  StartGuidedPlanRunInput,
   StartTeamPlanningInput,
   StartTriadAutopilotInput,
   SwitchTeamStepModelInput,
@@ -47,6 +51,10 @@ interface TeamState {
   }>
   startTeamPlanning: (input: StartTeamPlanningInput) => Promise<TeamRunRecord>
   startTriadAutopilot: (input: StartTriadAutopilotInput) => Promise<TeamRunRecord>
+  startGuidedDev: (input: StartGuidedDevInput) => Promise<TeamRunRecord>
+  reviseGuidedPlan: (input: ReviseGuidedPlanInput) => Promise<TeamRunRecord | null>
+  startGuidedPlanRun: (input: StartGuidedPlanRunInput) => Promise<TeamRunRecord>
+  respondGuidedTestCases: (input: RespondGuidedTestCasesInput) => Promise<TeamRunRecord | null>
   resolveTriadBlocker: (input: ResolveTriadBlockerInput) => Promise<TeamRunRecord | null>
   updateTeamPlanStep: (
     runId: string,
@@ -320,6 +328,34 @@ export const useTeamStore = create<TeamState>((set, get) => ({
     const run = await window.workbenchApi.startTriadAutopilot(input)
     set((state) => mergeRunIntoState(state, run))
     return run
+  },
+
+  startGuidedDev: async (input) => {
+    const run = await window.workbenchApi.startGuidedDev(input)
+    set((state) => mergeRunIntoState(state, run))
+    return run
+  },
+
+  reviseGuidedPlan: async (input) => {
+    const updated = await window.workbenchApi.reviseGuidedPlan(input)
+    if (updated) {
+      set((state) => mergeRunIntoState(state, updated))
+    }
+    return updated
+  },
+
+  startGuidedPlanRun: async (input) => {
+    const run = await window.workbenchApi.startGuidedPlanRun(input)
+    set((state) => mergeRunIntoState(state, run))
+    return run
+  },
+
+  respondGuidedTestCases: async (input) => {
+    const updated = await window.workbenchApi.respondGuidedTestCases(input)
+    if (updated) {
+      set((state) => mergeRunIntoState(state, updated))
+    }
+    return updated
   },
 
   resolveTriadBlocker: async (input) => {
