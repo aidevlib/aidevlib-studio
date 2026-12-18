@@ -12,6 +12,7 @@ import {
   getOverviewAutoShowMinWidth,
   useWorkbenchStore
 } from '../store/workbench-store'
+import { useToastStore } from '../components/ui/toast'
 
 describe('KeyedEntityStore', () => {
   it('only notifies subscribers for the mutated key and cleans up empty buckets', () => {
@@ -203,6 +204,7 @@ describe('useWorkbenchStore.createThreadInProject empty-chat deduplication', () 
       runningThreads: {},
       pendingApprovalThreads: {},
       pendingQuestionThreads: {},
+      unreadThreads: {},
       expandedProjects: {},
       projectsSectionOpen: false,
       prototypeStudioOpen: false,
@@ -715,5 +717,171 @@ describe('main-stage project plugins & command center routing', () => {
 
     useWorkbenchStore.getState().setOverviewPanelOpen(true)
     expect(useWorkbenchStore.getState().overviewPanelOpen).toBe(true)
+  })
+
+  it('marks background thread completed as unread and shows a 3s clickable toast that navigates and clears unread', async () => {
+    vi.useFakeTimers()
+    try {
+      useToastStore.setState({ items: [] })
+      const bgThread = makeThread({ id: 'thr_bg', projectId: 'proj_1', title: '后台编译排查' })
+      const activeThread = makeThread({ id: 'thr_fg', projectId: 'proj_1', title: '当前对话' })
+      useWorkbenchStore.setState({
+        threads: [activeThread, bgThread],
+        activeProjectId: 'proj_1',
+        activeThreadId: 'thr_fg',
+        commandCenterOpen: false,
+        prototypeStudioOpen: false,
+        runningThreads: { thr_bg: true },
+        unreadThreads: {}
+      })
+
+      useWorkbenchStore.getState().handleEngineEvent({
+        type: 'turn.completed',
+        threadId: 'thr_bg',
+        turnId: 'turn-bg-1',
+        status: 'completed',
+        durationMs: 4200,
+        usage: null
+      })
+
+      expect(useWorkbenchStore.getState().unreadThreads.thr_bg?.kind).toBe('completed')
+      const toasts = useToastStore.getState().items
+      expect(toasts).toHaveLength(1)
+      expect(toasts[0]?.kind).toBe('success')
+      expect(toasts[0]?.message).toBe('「后台编译排查」已处理完成')
+      expect(toasts[0]?.action?.label).toBe('查看')
+
+      // Clicking the toast action switches to the background thread and clears unread
+      toasts[0]?.action?.onClick()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(useWorkbenchStore.getState().activeThreadId).toBe('thr_bg')
+      expect(useWorkbenchStore.getState().unreadThreads.thr_bg).toBeUndefined()
+
+      // Auto-dismiss after 3s on another completion
+      useWorkbenchStore.setState({ activeThreadId: 'thr_fg' })
+      useToastStore.setState({ items: [] })
+      useWorkbenchStore.getState().handleEngineEvent({
+        type: 'turn.completed',
+        threadId: 'thr_bg',
+        turnId: 'turn-bg-2',
+        status: 'completed',
+        durationMs: 3100,
+        usage: null
+      })
+      expect(useToastStore.getState().items).toHaveLength(1)
+      vi.advanceTimersByTime(3000)
+      expect(useToastStore.getState().items).toHaveLength(0)
+
+      // Manual stop does NOT mark unread or show toast
+      useWorkbenchStore.setState({ unreadThreads: {} })
+      useWorkbenchStore.getState().handleEngineEvent({
+        type: 'turn.completed',
+        threadId: 'thr_bg',
+        turnId: 'turn-bg-3',
+        status: 'stopped',
+        durationMs: 500,
+        usage: null
+      })
+      expect(useWorkbenchStore.getState().unreadThreads.thr_bg).toBeUndefined()
+      expect(useToastStore.getState().items).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shows clickable warning/error toasts for background approval, question, and failure without spamming the active thread', () => {
+    useToastStore.setState({ items: [] })
+    const bgThread = makeThread({ id: 'thr_bg', projectId: 'proj_1', title: '部署任务' })
+    const fgThread = makeThread({ id: 'thr_fg', projectId: 'proj_1', title: '当前对话' })
+    useWorkbenchStore.setState({
+      threads: [fgThread, bgThread],
+      activeProjectId: 'proj_1',
+      activeThreadId: 'thr_fg',
+      commandCenterOpen: false,
+      prototypeStudioOpen: false,
+      unreadThreads: {},
+      pendingApprovalThreads: {},
+      pendingQuestionThreads: {}
+    })
+
+    // Active thread completing in foreground must NOT mark unread or pop toast
+    useWorkbenchStore.getState().handleEngineEvent({
+      type: 'turn.completed',
+      threadId: 'thr_fg',
+      turnId: 'turn-fg-1',
+      status: 'completed',
+      durationMs: 1200,
+      usage: null
+    })
+    expect(useWorkbenchStore.getState().unreadThreads.thr_fg).toBeUndefined()
+    expect(useToastStore.getState().items).toHaveLength(0)
+
+    // Background approval request pops warning toast
+    useWorkbenchStore.getState().handleEngineEvent({
+      type: 'approval.requested',
+      threadId: 'thr_bg',
+      turnId: 'turn-bg-1',
+      item: {
+        id: 'item-a1',
+        turnId: 'turn-bg-1',
+        seq: 1,
+        kind: 'approval',
+        status: 'waiting_approval',
+        text: '运行部署脚本',
+        meta: null,
+        updatedAt: 100
+      },
+      approval: {
+        requestId: 'req-a1',
+        title: '运行部署脚本',
+        options: [{ id: 'allow', label: '允许', kind: 'allow_once' }]
+      }
+    })
+    expect(useWorkbenchStore.getState().pendingApprovalThreads.thr_bg).toBe(1)
+    expect(useToastStore.getState().items.at(-1)).toMatchObject({
+      kind: 'warning',
+      message: '「部署任务」需要你的审批'
+    })
+
+    // Background question request pops warning toast
+    useWorkbenchStore.getState().handleEngineEvent({
+      type: 'question.requested',
+      threadId: 'thr_bg',
+      turnId: 'turn-bg-1',
+      item: {
+        id: 'item-q1',
+        turnId: 'turn-bg-1',
+        seq: 2,
+        kind: 'question',
+        status: 'waiting_question',
+        text: '请选择目标环境',
+        meta: null,
+        updatedAt: 200
+      },
+      question: {
+        requestId: 'req-q1',
+        title: '目标环境',
+        questions: [{ id: 'q1', prompt: '部署到 staging 还是 prod？', multiSelect: false, options: [] }]
+      }
+    })
+    expect(useWorkbenchStore.getState().pendingQuestionThreads.thr_bg).toBe(1)
+    expect(useToastStore.getState().items.at(-1)).toMatchObject({
+      kind: 'warning',
+      message: '「部署任务」等待你的回答'
+    })
+
+    // Background turn failure marks unread failed & pops error toast
+    useWorkbenchStore.getState().handleEngineEvent({
+      type: 'turn.failed',
+      threadId: 'thr_bg',
+      turnId: 'turn-bg-1',
+      message: '404 Not Found',
+      recoverable: true
+    })
+    expect(useWorkbenchStore.getState().unreadThreads.thr_bg?.kind).toBe('failed')
+    expect(useToastStore.getState().items.at(-1)).toMatchObject({
+      kind: 'error',
+      message: '「部署任务」执行失败'
+    })
   })
 })

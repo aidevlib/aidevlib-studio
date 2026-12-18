@@ -5,7 +5,8 @@ import {
   createTriadService,
   makeTriadRepoFixture,
   replyOnThread,
-  settle
+  settle,
+  LEGACY_TRIAD_POLICY
 } from './helpers/team-orchestrator-harness'
 
 const TASKS = [
@@ -32,7 +33,7 @@ describe('Manual handling semantics (AC-21)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, requireTierBApproval: true }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, requireTierBApproval: true }
     })
     await settle()
     const t2Thread = fx.service.getTeamRun(run.id)!.steps.find((s) => s.id === 'step-t2')!.threadId!

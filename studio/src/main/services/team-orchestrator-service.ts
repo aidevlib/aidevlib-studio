@@ -94,6 +94,7 @@ export interface TeamOrchestratorEngine {
     provider: ProviderId
     modelId: string | null
     effort: EffortLevel | null
+    permissionMode?: PermissionMode
   }
   getAppSettings(): AppSettings
   probeProviders?(forceRefresh?: boolean): Promise<ProviderProbeInfo[]>
@@ -246,7 +247,7 @@ export const DEFAULT_TRIAD_CONTEXT_REUSE: TriadContextReusePolicy = {
 export const DEFAULT_TRIAD_AUTOPILOT_POLICY: TriadAutopilotPolicy = {
   autoHealTierA: true,
   requireTierBApproval: true,
-  runPreflight: true,
+  runPreflight: false,
   maxAutoHealPerStep: 2,
   maxReviewRounds: 2,
   enforceFileScopeGuard: true,
@@ -255,7 +256,8 @@ export const DEFAULT_TRIAD_AUTOPILOT_POLICY: TriadAutopilotPolicy = {
   strictDirectives: true,
   maxDirectiveNudges: 1,
   leadBriefTierC: true,
-  verifyAccess: 'read_only',
+  verifyAccess: 'run_commands',
+  singleImplementer: true,
   contextReuse: DEFAULT_TRIAD_CONTEXT_REUSE
 }
 
@@ -306,7 +308,12 @@ export function normalizeTriadAutopilotPolicy(
       DEFAULT_TRIAD_AUTOPILOT_POLICY.maxDirectiveNudges
     ),
     leadBriefTierC: partial?.leadBriefTierC ?? DEFAULT_TRIAD_AUTOPILOT_POLICY.leadBriefTierC,
-    verifyAccess: partial?.verifyAccess === 'run_commands' ? 'run_commands' : 'read_only',
+    verifyAccess:
+      partial?.verifyAccess === 'run_commands' || partial?.verifyAccess === 'read_only'
+        ? partial.verifyAccess
+        : DEFAULT_TRIAD_AUTOPILOT_POLICY.verifyAccess,
+    singleImplementer:
+      partial?.singleImplementer ?? DEFAULT_TRIAD_AUTOPILOT_POLICY.singleImplementer,
     contextReuse: {
       cacheIdleTtlSec: clampInt(
         partial?.contextReuse?.cacheIdleTtlSec,
@@ -340,7 +347,10 @@ interface ActiveThreadTrack {
     | 'lead_tier_b_patch'
     | 'lead_tier_c_brief'
     | 'lead_tier_c_revise'
+    | 'lead_verify_triage'
   stepId?: string
+  /** lead_verify_triage: implementer step that will receive the fix. */
+  targetStepId?: string
   unitKey?: string
   turnId?: string
   mode?: 'work' | 'peer_reply'
@@ -909,6 +919,17 @@ export function parseAcceptanceOutcomeDirectives(text: string): TriadAcceptanceO
   return Array.from(outcomes.values())
 }
 
+/** Overlays newer AC outcomes onto earlier ones (by code), preserving first-seen order. */
+export function mergeAcceptanceOutcomes(
+  previous: readonly TriadAcceptanceOutcome[],
+  next: readonly TriadAcceptanceOutcome[]
+): TriadAcceptanceOutcome[] {
+  const merged = new Map<string, TriadAcceptanceOutcome>()
+  for (const o of previous) merged.set(o.code, o)
+  for (const o of next) merged.set(o.code, o)
+  return Array.from(merged.values())
+}
+
 const IMPLICIT_USER_INPUT_PATTERNS: readonly RegExp[] = [
   /(?:请|麻烦|需要(?:你|您)?)(?:先)?(?:提供|输入|告知|给出|补充|填写|回复|确认)[^\n]{0,100}(?:口令|密码|密钥|凭据|账号|验证码|token|cookie|api\s*key|登录|配置|环境变量|参数|后再继续|后我(?:将|会|再)|以便继续|才能继续|立即开始)/i,
   /(?:请|麻烦)(?:先)?(?:提供|输入|告知|给出|回复)[^\n]{2,120}(?:我将|我会|我再|即可|以便|再继续|才能继续|立即开始)/,
@@ -963,7 +984,26 @@ export interface LeadDecision {
   }>
   recommendedOptionId: string
   rationale: string
+  /** verify triage only: ACs to re-run after the fix (failed + affected). */
+  retestAcs?: string[]
 }
+
+/** Lead triage of tester failures (D-verify): same lead-decision block plus `retestAcs`. */
+export const VERIFY_TRIAGE_DECISION_TEMPLATE = [
+  '请在回复末尾输出且只输出一个 lead-decision 代码块（JSON，1–3 个修复方案，必须给出推荐）：',
+  '```lead-decision',
+  '{',
+  '  "rootCause": "一句话根因",',
+  '  "needsHumanDecision": false,',
+  '  "options": [',
+  '    { "id": "A", "label": "≤16 字方案名", "summary": "≤400 字：具体改哪些文件、怎么改、为什么", "affectedFiles": ["相对路径"], "risk": "low", "effort": "S" }',
+  '  ],',
+  '  "recommendedOptionId": "A",',
+  '  "rationale": "≤80 字推荐理由",',
+  '  "retestAcs": ["AC-01"]',
+  '}',
+  '```'
+].join('\n')
 
 export const LEAD_DECISION_TEMPLATE = [
   '请在回复末尾输出且只输出一个 lead-decision 代码块（JSON，1–3 个方案，必须给出推荐）：',
@@ -1031,12 +1071,23 @@ export function parseLeadDecisionBlock(text: string): LeadDecision | null {
   }
   const recommended = typeof obj.recommendedOptionId === 'string' ? obj.recommendedOptionId.trim() : ''
   if (!ids.has(recommended)) return null
+  const retestAcs = Array.isArray(obj.retestAcs)
+    ? Array.from(
+        new Set(
+          obj.retestAcs
+            .filter((c): c is string => typeof c === 'string')
+            .map((c) => c.trim().toUpperCase().replace('_', '-'))
+            .filter((c) => /^AC-?\d+$/.test(c))
+        )
+      ).slice(0, 30)
+    : []
   return {
     rootCause: typeof obj.rootCause === 'string' ? obj.rootCause.trim().slice(0, 300) : '',
     needsHumanDecision: obj.needsHumanDecision !== false,
     options,
     recommendedOptionId: recommended,
-    rationale: typeof obj.rationale === 'string' ? obj.rationale.trim().slice(0, 300) : ''
+    rationale: typeof obj.rationale === 'string' ? obj.rationale.trim().slice(0, 300) : '',
+    ...(retestAcs.length > 0 ? { retestAcs } : {})
   }
 }
 
@@ -1637,6 +1688,119 @@ export function enforceDisjointParallelFileOwnership(steps: TeamPlanStep[]): Tea
   return cloned
 }
 
+function isCollapsibleImplementStep(s: TeamPlanStep): boolean {
+  return (
+    s.enabled !== false &&
+    s.teamSlot === 'implementer' &&
+    s.owner !== 'lead' &&
+    !s.manualAction &&
+    s.stepKind !== 'preflight' &&
+    s.stepKind !== 'verify'
+  )
+}
+
+/**
+ * One full-stack implementer: collapses ALL implementer steps (regardless of capabilityTag) into a
+ * single step so front-end and back-end are delivered by the same session without hand-offs.
+ * Skips the merge when it would create a cycle through an external step (e.g. a lead-owned task
+ * sandwiched between two implementer tasks).
+ */
+export function collapseImplementSteps(
+  steps: readonly TeamPlanStep[],
+  options: {
+    title?: (group: TeamPlanStep[]) => string
+    description?: (group: TeamPlanStep[]) => string
+    overrides?: Partial<
+      Pick<TeamPlanStep, 'roleKey' | 'roleName' | 'workerHandle' | 'provider' | 'modelId' | 'effort'>
+    >
+  } = {}
+): MergeStepsResult {
+  const working: TeamPlanStep[] = steps.map((s) => ({
+    ...s,
+    dependsOn: [...s.dependsOn],
+    targetFiles: [...s.targetFiles],
+    verifyCommands: s.verifyCommands ? [...s.verifyCommands] : undefined
+  }))
+  const group = working.filter(isCollapsibleImplementStep).sort((a, b) => a.order - b.order)
+  if (group.length < 2) return { steps: working, mergedGroups: [] }
+  const groupIds = new Set(group.map((s) => s.id))
+  if (wouldMergeCreateCycle(working, groupIds)) return { steps: working, mergedGroups: [] }
+
+  const primary = group[0]!
+  const mergedId = primary.id
+  const tags = uniqueStringsInOrder([group.map((s) => s.capabilityTag ?? '')]).filter(Boolean)
+  const capabilityTag: TeamCapabilityTag | undefined =
+    tags.length === 1 ? (tags[0] as TeamCapabilityTag) : 'fullstack'
+  const contractParts = group
+    .filter((s) => s.interfaceContract?.trim())
+    .map((s) => `[${s.title}]\n${s.interfaceContract!.trim()}`)
+  const criteriaParts = group
+    .filter((s) => s.acceptanceCriteria?.trim())
+    .map((s) => `- ${s.title}：${s.acceptanceCriteria.trim()}`)
+  const smokeAcs = uniqueStringsInOrder(group.map((s) => s.smokeAcs ?? []))
+  const outOfScope = uniqueStringsInOrder([group.map((s) => s.outOfScope ?? '')])
+    .filter(Boolean)
+    .join('；')
+
+  const merged: TeamPlanStep = {
+    ...primary,
+    title:
+      options.title?.(group) ??
+      `一体实施：${group.map((s) => s.title).join('、').slice(0, 60)}${group.length > 1 ? `（共 ${group.length} 项）` : ''}`,
+    description:
+      options.description?.(group) ??
+      group.map((s, i) => `### 子任务 ${i + 1}：${s.title}\n${s.description}`).join('\n\n'),
+    capabilityTag,
+    dependsOn: uniqueStringsInOrder(group.map((s) => s.dependsOn.filter((dep) => !groupIds.has(dep)))),
+    targetFiles: uniqueStringsInOrder(group.map((s) => s.targetFiles)),
+    interfaceContract: contractParts.length > 0 ? contractParts.join('\n\n') : undefined,
+    verifyCommands: uniqueStringsInOrder(group.map((s) => s.verifyCommands ?? [])),
+    acceptanceCriteria: criteriaParts.join('\n'),
+    ...(smokeAcs.length > 0 ? { smokeAcs } : {}),
+    ...(outOfScope ? { outOfScope } : {}),
+    workItemId: null,
+    ...options.overrides
+  }
+
+  const collapsed = working
+    .filter((s) => s.id === mergedId || !groupIds.has(s.id))
+    .map((s) => {
+      if (s.id === mergedId) return merged
+      const rewrittenDeps = uniqueStringsInOrder([
+        s.dependsOn.map((dep) => (groupIds.has(dep) ? mergedId : dep))
+      ]).filter((dep) => dep !== s.id)
+      return { ...s, dependsOn: rewrittenDeps }
+    })
+    .map((s, idx) => ({ ...s, order: idx + 1 }))
+
+  return {
+    steps: collapsed,
+    mergedGroups: [
+      {
+        capabilityTag: capabilityTag ?? 'fullstack',
+        mergedStepId: mergedId,
+        sourceOrders: group.map((s) => s.order),
+        sourceTitles: group.map((s) => s.title)
+      }
+    ]
+  }
+}
+
+/**
+ * Effective team execution mode. An explicit choice (UI / `--auto` / `--confirm`) always wins;
+ * otherwise any permission other than `read_only` means the user already authorised the work, so
+ * the run auto-starts. Falls back to the project default when the permission is unknown.
+ */
+export function resolveTeamExecutionMode(args: {
+  explicit?: TeamExecutionMode | null
+  permissionMode?: PermissionMode | null
+  projectDefault?: TeamExecutionMode | null
+}): TeamExecutionMode {
+  if (args.explicit) return args.explicit
+  if (args.permissionMode) return args.permissionMode === 'read_only' ? 'confirm' : 'auto'
+  return args.projectDefault ?? 'confirm'
+}
+
 function parseMetaStringArray(meta: Record<string, unknown>, key: string): string[] {
   const val = meta[key]
   if (!Array.isArray(val)) return []
@@ -2029,7 +2193,37 @@ export function compileTriadBundleToSteps(args: {
   })
 
   // Apply disjoint file-ownership constraint ONLY among implement steps so parallel non-overlapping steps stay concurrent
-  const guardedImplSteps = enforceDisjointParallelFileOwnership(rawImplSteps)
+  let guardedImplSteps = enforceDisjointParallelFileOwnership(rawImplSteps)
+
+  // One full-stack implementer: the frozen -impl.md is handed over as-is, no per-capability split
+  if (policy.singleImplementer) {
+    const fullstackRole = selectRoleFromEffectiveRoster({
+      roster,
+      capabilityTag: 'fullstack',
+      teamSlot: 'implementer',
+      fallbackDefault
+    })
+    const implPath = parsed.bundle?.implPath ?? null
+    guardedImplSteps = collapseImplementSteps(guardedImplSteps, {
+      title: (group) => `一体实施：${group.length} 个任务包（前后端一体）`,
+      description: (group) =>
+        [
+          `按实施计划${implPath ? ` ${implPath}` : ''}一次性连续完成以下全部任务包（前后端一体，由你一人交付，无需等待其他实施端）：`,
+          group
+            .map((s) => `- ${s.title}${s.smokeAcs && s.smokeAcs.length > 0 ? `（冒烟 AC：${s.smokeAcs.join(', ')}）` : ''}`)
+            .join('\n'),
+          '按任务包依赖顺序实施；每完成一个任务包在 -impl.md 勾选对应项。各任务包的修改/新增文件、不做项与自查表以 -impl.md 为准，按需逐段阅读，不要全仓扫描。'
+        ].join('\n\n'),
+      overrides: {
+        roleKey: fullstackRole.roleKey,
+        roleName: fullstackRole.name || '一体实施',
+        workerHandle: 'impl',
+        provider: fullstackRole.provider,
+        modelId: fullstackRole.modelId,
+        effort: fullstackRole.effort
+      }
+    }).steps.map((s, idx) => ({ ...s, order: steps.length + idx + 1 }))
+  }
   steps.push(...guardedImplSteps)
 
   const verifyDeps =
@@ -2171,6 +2365,11 @@ export class TeamOrchestratorService {
   dispose(): void {
     this.unsubscribeEngine()
     this.activeThreads.clear()
+  }
+
+  /** Whether `threadId` is currently orchestrated by an active /team planning or step run. */
+  isTrackedThread(threadId: string): boolean {
+    return this.activeThreads.has(threadId)
   }
 
   getTeamProjectSettings(projectId: string): TeamProjectSettings {
@@ -2456,8 +2655,11 @@ export class TeamOrchestratorService {
     }
 
     const projectSettings = this.store.getProjectSettings(project.id)
-    const executionMode: TeamExecutionMode =
-      input.executionMode ?? inlineMode ?? projectSettings.defaultExecutionMode
+    const executionMode = resolveTeamExecutionMode({
+      explicit: input.executionMode ?? inlineMode,
+      permissionMode: this.resolveLaunchPermission(project.id, input.sourceThreadId, input.permissionMode),
+      projectDefault: projectSettings.defaultExecutionMode
+    })
     const costProfile: TeamCostProfile =
       input.costProfile ?? inlineProfile ?? projectSettings.costProfile ?? 'balanced'
     const enableDeterministicGate = projectSettings.enableDeterministicGate ?? true
@@ -2685,16 +2887,22 @@ export class TeamOrchestratorService {
       this.engine.listWorkItems?.(project.id, { planId: plan.id }) ?? []
 
     const projectSettings = this.store.getProjectSettings(project.id)
+    const executionMode = resolveTeamExecutionMode({
+      explicit: input.executionMode,
+      permissionMode: this.resolveLaunchPermission(project.id, null, input.permissionMode),
+      projectDefault: projectSettings.defaultExecutionMode
+    })
     const policy = normalizeTriadAutopilotPolicy({
       ...input.policy,
       maxReviewRounds: input.policy?.maxReviewRounds ?? projectSettings.maxReviewRounds,
       tokenBudgetSoftLimit:
         input.policy?.tokenBudgetSoftLimit !== undefined
           ? input.policy.tokenBudgetSoftLimit
-          : projectSettings.tokenBudgetSoftLimit
+          : projectSettings.tokenBudgetSoftLimit,
+      // Auto runs go straight from implementer smoke to tester verification (no extra click)
+      confirmBeforeVerify:
+        input.policy?.confirmBeforeVerify ?? (executionMode === 'auto' ? false : undefined)
     })
-    const executionMode: TeamExecutionMode =
-      input.executionMode ?? projectSettings.defaultExecutionMode ?? 'confirm'
 
     const roster = this.resolveEffectiveTeamRoster(project.id)
     const projectPref = this.engine.getEffectiveProjectPreference(project.id)
@@ -3927,6 +4135,51 @@ export class TeamOrchestratorService {
         ? (blocker.suggestedOptions.find((o) => o.id === input.selectedOptionId) ?? null)
         : null
 
+    // Verify triage sign-off: the user's choice goes straight to the implementer as the fix brief
+    if (
+      blocker.source === 'verify_triage' &&
+      blocker.targetStepId &&
+      (input.action === 'apply_decision' || input.action === 'approve_patch')
+    ) {
+      const decisionParts = [
+        selectedOption
+          ? `用户选定方案 ${selectedOption.id}「${selectedOption.label}」：${selectedOption.description ?? ''}${selectedOption.affectedFiles && selectedOption.affectedFiles.length > 0 ? `\n涉及文件：${selectedOption.affectedFiles.join(', ')}` : ''}`
+          : '',
+        input.decisionText?.trim() ? `用户结论：${input.decisionText.trim()}` : '',
+        note ? `用户附言：${note}` : ''
+      ].filter(Boolean)
+      if (decisionParts.length === 0) {
+        throw new Error('请选择一个修复方案或填写处理结论')
+      }
+      const cleared = clearOwnApproval({ ...run })
+      const updated = this.store.saveRun({
+        ...cleared,
+        boardMessages: [
+          ...cleared.boardMessages,
+          this.makeBoardMessage(cleared, {
+            stepId: blocker.stepId,
+            fromRole: '用户',
+            toRole: '主控规划',
+            kind: 'manual',
+            content: `已确认验收问题处理方案：${decisionParts.join('；').slice(0, 200)}`
+          })
+        ]
+      })
+      this.emitRun(updated)
+      await this.dispatchVerifyFix(updated.id, {
+        verifierStepId: blocker.stepId,
+        targetStepId: blocker.targetStepId,
+        summary: blocker.title.replace(/^验收问题待拍板：/, ''),
+        leadAdvice: [blocker.rootCause ? `主控研判根因：${blocker.rootCause}` : '', ...decisionParts]
+          .filter(Boolean)
+          .join('\n'),
+        testerFeedback: blocker.detail,
+        retestAcs: blocker.retestAcs ?? [],
+        clearBlockerId: blocker.id
+      })
+      return this.store.getRun(updated.id)
+    }
+
     if (input.action === 'approve_patch') {
       const approvedFiles =
         selectedOption?.affectedFiles && selectedOption.affectedFiles.length > 0
@@ -4393,6 +4646,21 @@ export class TeamOrchestratorService {
         await this.finalizeLeadTierAHealTurn(track.runId, track.stepId, fullText, event.usage ?? null)
       } else if (track.phase === 'lead_tier_c_brief' && track.blockerId) {
         await this.finalizeLeadTierCBriefTurn(track.runId, track.blockerId, fullText, event.usage ?? null)
+      } else if (
+        track.phase === 'lead_verify_triage' &&
+        track.stepId &&
+        track.targetStepId &&
+        track.blockerId
+      ) {
+        await this.finalizeLeadVerifyTriageTurn(track.runId, {
+          verifierStepId: track.stepId,
+          targetStepId: track.targetStepId,
+          triageId: track.blockerId,
+          summary: track.blockerSummary ?? '',
+          detail: track.blockerDetail ?? '',
+          fullText,
+          usage: event.usage ?? null
+        })
       } else if (track.phase === 'lead_tier_b_plan' && track.stepId) {
         await this.finalizeLeadTierBPlanTurn(
           track.runId,
@@ -4459,6 +4727,25 @@ export class TeamOrchestratorService {
           null,
           event.message || '未知错误'
         )
+        return
+      }
+
+      if (
+        track.phase === 'lead_verify_triage' &&
+        track.stepId &&
+        track.targetStepId &&
+        track.blockerId
+      ) {
+        await this.finalizeLeadVerifyTriageTurn(track.runId, {
+          verifierStepId: track.stepId,
+          targetStepId: track.targetStepId,
+          triageId: track.blockerId,
+          summary: track.blockerSummary ?? '',
+          detail: track.blockerDetail ?? '',
+          fullText: '',
+          usage: null,
+          failedMessage: event.message || '未知错误'
+        })
         return
       }
 
@@ -4688,9 +4975,35 @@ export class TeamOrchestratorService {
       step.dependsOn = step.dependsOn.filter((dep) => dep !== step.id && validIds.has(dep))
     }
     const projectSettings = this.store.getProjectSettings(run.projectId)
+    const singleImplementer = projectSettings.singleImplementer !== false
     let mergedGroups: MergedStepGroupSummary[] = []
     let candidateSteps = normalizedSteps
-    if (costProfile === 'eco' && projectSettings.mergeSameCapabilityInEco !== false) {
+    if (singleImplementer) {
+      // One full-stack implementer: front-end and back-end are delivered by the same session
+      const fullstackRole = roster.length > 0
+        ? selectRoleFromEffectiveRoster({
+            roster,
+            capabilityTag: 'fullstack',
+            teamSlot: 'implementer',
+            fallbackDefault
+          })
+        : null
+      const merged = collapseImplementSteps(normalizedSteps, {
+        overrides: {
+          workerHandle: 'impl',
+          roleName: '一体实施',
+          ...(fullstackRole
+            ? {
+                roleKey: fullstackRole.roleKey,
+                provider: fullstackRole.provider,
+                modelId: fullstackRole.modelId
+              }
+            : {})
+        }
+      })
+      candidateSteps = merged.steps
+      mergedGroups = merged.mergedGroups
+    } else if (costProfile === 'eco' && projectSettings.mergeSameCapabilityInEco !== false) {
       const merged = mergeSameCapabilityImplementSteps(normalizedSteps)
       candidateSteps = merged.steps
       mergedGroups = merged.mergedGroups
@@ -4783,9 +5096,10 @@ export class TeamOrchestratorService {
               toRole: '用户',
               kind: 'brief',
               content: mergedGroups
-                .map(
-                  (g) =>
-                    `省流 Eco 已自动合并同能力实施步（${g.capabilityTag}）：原 ${g.sourceOrders.map((o) => `#${o}`).join('/')} 合并为 1 步（减少冷启动 ×${g.sourceOrders.length - 1}）。`
+                .map((g) =>
+                  singleImplementer
+                    ? `已将 ${g.sourceOrders.length} 个实施步（${g.sourceOrders.map((o) => `#${o}`).join('/')}）合并为 1 个一体实施端，前后端由同一会话连续交付。`
+                    : `省流 Eco 已自动合并同能力实施步（${g.capabilityTag}）：原 ${g.sourceOrders.map((o) => `#${o}`).join('/')} 合并为 1 步（减少冷启动 ×${g.sourceOrders.length - 1}）。`
                 )
                 .join('\n')
             })
@@ -4939,12 +5253,13 @@ export class TeamOrchestratorService {
       }
 
       // Eco Mode 0-Token Savings: if all upstream implementers already passed local deterministic gates,
-      // skip launching an extra AI verifier turn to save tokens!
+      // skip launching an extra AI diff-review turn. Testers always run: acceptance against test cases
+      // is a required stage of the flow, not a duplicate of the local gates.
       const isVerifierSlot = step.teamSlot === 'reviewer' || step.teamSlot === 'tester'
       const isReadOnlyStep =
         isVerifierSlot || step.executionMode === 'plan' || step.stepKind === 'preflight'
       if (
-        isVerifierSlot &&
+        (step.teamSlot === 'reviewer' || this.isLegacyMultiStepRun(latestRun)) &&
         !step.forceAiVerify &&
         latestRun.costProfile === 'eco' &&
         latestRun.enableDeterministicGate !== false
@@ -5142,12 +5457,17 @@ export class TeamOrchestratorService {
           reusingThread &&
           (updatedStep.teamSlot === 'reviewer' || updatedStep.teamSlot === 'tester')
             ? [
-                `[复核唤醒 · 第 ${round} 轮] 你（${actorLabel}）此前打回的问题已由上游修复完成。`,
+                `[复核唤醒 · 第 ${round} 轮] 你（${actorLabel}）此前打回的问题已由实施端按主控研判修复完成。`,
                 this.buildBoardDigestSection(updatedRun, updatedStep),
+                updatedStep.retestAcs && updatedStep.retestAcs.length > 0
+                  ? `本轮只复测以下用例（失败项 + 主控标记的受影响项），其余已通过用例无需重跑：${updatedStep.retestAcs.join(', ')}`
+                  : '',
                 verifierRunsCommands
                   ? `请按 accept 中失败或受限的用例重新执行并追加本轮记录（只允许写 ${updatedStep.targetFiles.join(', ')}）：若仍有缺陷，请输出 \`@<handle> [reject] <问题细节>\`；若验证全部通过，请输出 \`[done] <验证通过摘要>\`。`
                   : `请仅复查最新改动与门禁结果（避免重读无关文件）：若仍有缺陷，请输出 \`@<handle> [reject] <问题细节>\`；若验证全部通过，请输出 \`[done] <验证通过摘要>\`。`
-              ].join('\n\n')
+              ]
+                .filter(Boolean)
+                .join('\n\n')
             : this.buildWorkerStepPrompt(updatedRun, updatedStep, project.name, slicedAgentsGuide))
 
     this.activeThreads.set(workerThreadId, {
@@ -5392,7 +5712,8 @@ export class TeamOrchestratorService {
       return
     }
 
-    // 1. Verifier / Reviewer [reject] -> bounce back to author's persistent thread + auto re-verify!
+    // 1. Verifier / Reviewer [reject] -> lead triages root cause + fix advice first; the fix then goes to
+    //    the implementer directly, or to the user first when the lead says a human decision is needed.
     const rejectDirective =
       isVerifier && conclusion?.kind === 'reject' ? conclusion : undefined
     if (rejectDirective) {
@@ -5416,70 +5737,11 @@ export class TeamOrchestratorService {
       const maxReviewRounds = run.maxReviewRounds ?? DEFAULT_MAX_REVIEW_ROUNDS
 
       if (targetStep && currentReviewRounds < maxReviewRounds) {
-        const nextReviewRound = currentReviewRounds + 1
-        const rejectMsg = this.makeBoardMessage(run, {
-          stepId: step.id,
-          fromRole: actorLabel,
-          toRole: this.formatStepActor(targetStep),
-          provider: step.provider,
-          modelId: step.modelId,
-          kind: 'reject',
-          content: `[打回第 ${nextReviewRound}/${maxReviewRounds} 轮] ${rejectDirective.message}`,
-          refs: rejectDirective.refs
-        })
-
-        if (targetStep.workItemStepId) {
-          this.engine.updateWorkItemStep(targetStep.workItemStepId, { isDone: false })
+        if (this.isLegacyMultiStepRun(run)) {
+          await this.bounceRejectDirectly(run, step, targetStep, rejectDirective, assistantText)
+        } else {
+          await this.startVerifyTriage(run, step, targetStep, rejectDirective, assistantText)
         }
-
-        const bouncedRun = this.store.saveRun({
-          ...run,
-          status: 'running',
-          reviewRoundCount: nextReviewRound,
-          steps: run.steps.map((s) => {
-            if (s.id === step.id) {
-              const nextDeps = s.dependsOn.includes(targetStep.id)
-                ? s.dependsOn
-                : [...s.dependsOn, targetStep.id]
-              return {
-                ...s,
-                status: 'pending' as const,
-                dependsOn: nextDeps,
-                roundCount: (s.roundCount ?? 1) + 1,
-                summary: `已打回 @${targetStep.workerHandle ?? targetStep.roleKey} 修复：${rejectDirective.message}`
-              }
-            }
-            if (s.id === targetStep.id) {
-              return {
-                ...s,
-                status: 'pending' as const,
-                error: null,
-                roundCount: (s.roundCount ?? 1) + 1
-              }
-            }
-            return s
-          }),
-          boardMessages: [...run.boardMessages, rejectMsg]
-        })
-        this.syncLinkedWorkItem(bouncedRun)
-        this.emitRun(bouncedRun)
-
-        const fixPrompt = [
-          `[验收打回 #${rejectMsg.seq} · 第 ${nextReviewRound}/${maxReviewRounds} 轮修复]`,
-          `审查/验收成员 ${actorLabel} 打回了你的步骤 #${targetStep.order}「${targetStep.title}」：`,
-          rejectDirective.message,
-          assistantText.trim() !== rejectDirective.message
-            ? `完整审查反馈：\n${summarizeAssistantOutput(assistantText)}`
-            : '',
-          targetStep.targetFiles.length > 0
-            ? `请仍在你的文件边界内修复：${targetStep.targetFiles.join(', ')}`
-            : '',
-          `修复并自测通过后，请汇报 \`[done] <修复说明>\`，系统将自动唤醒 ${actorLabel} 进行复核。`
-        ]
-          .filter(Boolean)
-          .join('\n\n')
-
-        await this.launchWorkerStep(bouncedRun.id, targetStep.id, fixPrompt)
         return
       }
 
@@ -5956,7 +6218,8 @@ export class TeamOrchestratorService {
     if (step.stepKind === 'verify') {
       const parsedOutcomes = parseAcceptanceOutcomeDirectives(assistantText)
       if (parsedOutcomes.length > 0) {
-        nextAcceptanceOutcomes = parsedOutcomes
+        // Partial re-verification rounds only report re-tested ACs: overlay onto earlier results
+        nextAcceptanceOutcomes = mergeAcceptanceOutcomes(nextAcceptanceOutcomes, parsedOutcomes)
         // D14: in run_commands mode the tester maintains -accept.md itself — never double-write
         if (!verifierRunsCommands && run.planId && this.planSyncService?.writeAcceptanceEvidenceToFile) {
           await this.planSyncService
@@ -6499,21 +6762,26 @@ export class TeamOrchestratorService {
       blockerId?: string
       blockerSummary?: string
       blockerDetail?: string
+      targetStepId?: string
+      /** Lead context unit; defaults to `blk:<blockerId>`. */
+      unitKey?: string
     }
   ): Promise<void> {
     const run = this.store.getRun(runId)
     if (!run) return
+    const unitKey = options.unitKey ?? (options.blockerId ? `blk:${options.blockerId}` : null)
     const coordThreadId = await this.resolveLeadThreadForUnit(
       run,
-      options.blockerId ? `blk:${options.blockerId}` : null,
+      unitKey,
       options.blockerSummary ?? run.title
     )
 
     this.activeThreads.set(coordThreadId, {
       runId,
       phase,
-      unitKey: options.blockerId ? `blk:${options.blockerId}` : undefined,
+      unitKey: unitKey ?? undefined,
       stepId: options.stepId,
+      targetStepId: options.targetStepId,
       blockerId: options.blockerId,
       blockerSummary: options.blockerSummary,
       blockerDetail: options.blockerDetail,
@@ -6570,6 +6838,376 @@ export class TeamOrchestratorService {
       this.emitRun(saved)
       await this.scheduleReadySteps(saved.id)
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Verify triage: tester [reject] -> lead root-cause + fix advice -> (user) -> implementer -> re-verify
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Legacy multi-step mode (per-capability implementers): opted out of the single full-stack
+   * implementer via triad policy or project setting. Keeps the old direct reject bounce and Eco
+   * tester skip.
+   */
+  private isLegacyMultiStepRun(run: TeamRunRecord): boolean {
+    return run.triadBundle
+      ? !normalizeTriadAutopilotPolicy(run.autopilotPolicy).singleImplementer
+      : this.store.getProjectSettings(run.projectId).singleImplementer === false
+  }
+
+  /** Legacy: verifier [reject] bounces straight back to the author's thread + auto re-verify. */
+  private async bounceRejectDirectly(
+    run: TeamRunRecord,
+    step: TeamPlanStep,
+    targetStep: TeamPlanStep,
+    rejectDirective: ParsedBoardDirective,
+    assistantText: string
+  ): Promise<void> {
+    const actorLabel = this.formatStepActor(step)
+    const maxReviewRounds = run.maxReviewRounds ?? DEFAULT_MAX_REVIEW_ROUNDS
+    const nextReviewRound = (run.reviewRoundCount ?? 0) + 1
+    const rejectMsg = this.makeBoardMessage(run, {
+      stepId: step.id,
+      fromRole: actorLabel,
+      toRole: this.formatStepActor(targetStep),
+      provider: step.provider,
+      modelId: step.modelId,
+      kind: 'reject',
+      content: `[打回第 ${nextReviewRound}/${maxReviewRounds} 轮] ${rejectDirective.message}`,
+      refs: rejectDirective.refs
+    })
+
+    if (targetStep.workItemStepId) {
+      this.engine.updateWorkItemStep(targetStep.workItemStepId, { isDone: false })
+    }
+
+    const bouncedRun = this.store.saveRun({
+      ...run,
+      status: 'running',
+      reviewRoundCount: nextReviewRound,
+      steps: run.steps.map((s) => {
+        if (s.id === step.id) {
+          const nextDeps = s.dependsOn.includes(targetStep.id)
+            ? s.dependsOn
+            : [...s.dependsOn, targetStep.id]
+          return {
+            ...s,
+            status: 'pending' as const,
+            dependsOn: nextDeps,
+            roundCount: (s.roundCount ?? 1) + 1,
+            summary: `已打回 @${targetStep.workerHandle ?? targetStep.roleKey} 修复：${rejectDirective.message}`
+          }
+        }
+        if (s.id === targetStep.id) {
+          return {
+            ...s,
+            status: 'pending' as const,
+            error: null,
+            roundCount: (s.roundCount ?? 1) + 1
+          }
+        }
+        return s
+      }),
+      boardMessages: [...run.boardMessages, rejectMsg]
+    })
+    this.syncLinkedWorkItem(bouncedRun)
+    this.emitRun(bouncedRun)
+
+    const fixPrompt = [
+      `[验收打回 #${rejectMsg.seq} · 第 ${nextReviewRound}/${maxReviewRounds} 轮修复]`,
+      `审查/验收成员 ${actorLabel} 打回了你的步骤 #${targetStep.order}「${targetStep.title}」：`,
+      rejectDirective.message,
+      assistantText.trim() !== rejectDirective.message
+        ? `完整审查反馈：\n${summarizeAssistantOutput(assistantText)}`
+        : '',
+      targetStep.targetFiles.length > 0
+        ? `请仍在你的文件边界内修复：${targetStep.targetFiles.join(', ')}`
+        : '',
+      `修复并自测通过后，请汇报 \`[done] <修复说明>\`，系统将自动唤醒 ${actorLabel} 进行复核。`
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+
+    await this.launchWorkerStep(bouncedRun.id, targetStep.id, fixPrompt)
+  }
+
+  private async startVerifyTriage(
+    run: TeamRunRecord,
+    verifierStep: TeamPlanStep,
+    targetStep: TeamPlanStep,
+    directive: ParsedBoardDirective,
+    assistantText: string
+  ): Promise<void> {
+    const actorLabel = this.formatStepActor(verifierStep)
+    const maxReviewRounds = run.maxReviewRounds ?? DEFAULT_MAX_REVIEW_ROUNDS
+    const nextRound = (run.reviewRoundCount ?? 0) + 1
+    const roundOutcomes = parseAcceptanceOutcomeDirectives(assistantText)
+    const acceptanceOutcomes = mergeAcceptanceOutcomes(run.acceptanceOutcomes ?? [], roundOutcomes)
+    const failedAcs = roundOutcomes.filter((o) => o.status !== 'passed')
+    const feedback = summarizeAssistantOutput(assistantText).slice(0, 4000)
+
+    // Lead already busy (another lead phase in flight): don't stall, send the raw feedback straight on
+    if (this.isLeadBusy(run.id)) {
+      const saved = this.store.saveRun({ ...run, acceptanceOutcomes })
+      await this.dispatchVerifyFix(saved.id, {
+        verifierStepId: verifierStep.id,
+        targetStepId: targetStep.id,
+        summary: directive.message,
+        leadAdvice: '（主控正忙，未经研判）请直接依据测试端反馈定位并修复。',
+        testerFeedback: feedback,
+        retestAcs: failedAcs.map((o) => o.code)
+      })
+      return
+    }
+
+    const triageId = `vtr_${randomUUID().slice(0, 8)}`
+    const nextSteps = run.steps.map((s) =>
+      s.id === verifierStep.id
+        ? { ...s, status: 'queued' as const, summary: `主控研判验收问题中：${directive.message.slice(0, 80)}` }
+        : s
+    )
+    const saved = this.store.saveRun({
+      ...run,
+      acceptanceOutcomes,
+      status: computeRunStatusFromSteps(nextSteps, run.pendingApproval),
+      steps: nextSteps,
+      boardMessages: [
+        ...run.boardMessages,
+        this.makeBoardMessage(run, {
+          stepId: verifierStep.id,
+          fromRole: actorLabel,
+          toRole: '主控规划',
+          provider: verifierStep.provider,
+          modelId: verifierStep.modelId,
+          kind: 'reject',
+          content: `[验收发现问题 · 第 ${nextRound}/${maxReviewRounds} 轮 → 主控研判] ${directive.message}`,
+          refs: directive.refs
+        })
+      ]
+    })
+    this.syncLinkedWorkItem(saved)
+    this.emitRun(saved)
+
+    const triagePrompt = [
+      `[验收问题研判 · PLAN MODE ONLY · 严禁修改任何文件]`,
+      `测试端 ${actorLabel} 第 ${nextRound}/${maxReviewRounds} 轮验收发现问题，实施端为 @${targetStep.workerHandle ?? targetStep.roleKey}（${targetStep.title}）。`,
+      `问题结论：${directive.message}`,
+      failedAcs.length > 0
+        ? `未通过用例：\n${failedAcs.map((o) => `- ${o.code} [${o.status}] ${o.evidence}`).join('\n')}`
+        : '',
+      `测试端反馈摘要：\n${feedback}`,
+      this.buildTriadPathsSection(saved),
+      [
+        `请按以下顺序处理：`,
+        `1. 只读核对相关代码、契约与用例，判断根因（区分：实现缺陷 / 用例或契约本身有误 / 环境问题）；`,
+        `2. 给出可直接执行的修复方案（具体到改哪些文件、怎么改），实施端会按你推荐的方案修改；`,
+        `3. 判断是否需要用户确认：仅当涉及需求或契约变更、超出原计划范围、验收用例本身有歧义或错误、或存在破坏性/不可逆操作时 needsHumanDecision=true；普通实现缺陷一律为 false，直接派给实施端；`,
+        `4. 在 retestAcs 中列出修复后需要复测的用例（未通过的 + 可能受影响的）。`
+      ].join('\n'),
+      VERIFY_TRIAGE_DECISION_TEMPLATE
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+
+    await this.dispatchLeadTurn(saved.id, 'lead_verify_triage', triagePrompt, {
+      stepId: verifierStep.id,
+      targetStepId: targetStep.id,
+      blockerId: triageId,
+      blockerSummary: directive.message.slice(0, 140),
+      blockerDetail: feedback,
+      unitKey: `verify:${verifierStep.id}`,
+      executionMode: 'plan'
+    })
+  }
+
+  private async finalizeLeadVerifyTriageTurn(
+    runId: string,
+    args: {
+      verifierStepId: string
+      targetStepId: string
+      triageId: string
+      summary: string
+      detail: string
+      fullText: string
+      usage: TurnUsage | null
+      failedMessage?: string
+    }
+  ): Promise<void> {
+    const run = this.store.getRun(runId)
+    if (!run || run.status === 'cancelled' || run.status === 'failed' || run.status === 'completed') return
+    const coordinatorUsage = mergeTokenUsage(run.coordinatorUsage, args.usage)
+    const totalUsage = addTokenUsages([coordinatorUsage, ...run.steps.map((s) => s.usage)])
+    const base: TeamRunRecord = {
+      ...this.withThreadContextStat(run, run.coordinatorThreadId, args.usage),
+      coordinatorUsage,
+      totalUsage
+    }
+    const verifierStep = base.steps.find((s) => s.id === args.verifierStepId)
+    const targetStep = base.steps.find((s) => s.id === args.targetStepId)
+    if (!verifierStep || !targetStep) {
+      this.emitRun(this.store.saveRun(base))
+      return
+    }
+
+    const decision = args.failedMessage ? null : parseLeadDecisionBlock(args.fullText)
+    const failedAcs = (base.acceptanceOutcomes ?? [])
+      .filter((o) => o.status !== 'passed')
+      .map((o) => o.code)
+    const retestAcs = uniqueStringsInOrder([failedAcs, decision?.retestAcs ?? []])
+    const recommended = decision?.options.find((o) => o.id === decision.recommendedOptionId) ?? null
+    const leadLabel = '主控规划'
+
+    if (decision && decision.needsHumanDecision) {
+      const blocker: TriadBlockerEscalation = {
+        id: args.triageId,
+        stepId: verifierStep.id,
+        stepTitle: verifierStep.title,
+        tier: 'tier_c',
+        category: 'general',
+        title: `验收问题待拍板：${args.summary}`.slice(0, 160),
+        detail: args.detail,
+        rootCause: decision.rootCause,
+        recommendedOptionId: decision.recommendedOptionId,
+        suggestedOptions: toSuggestedOptions(decision),
+        affectedFiles: Array.from(new Set(decision.options.flatMap((o) => o.affectedFiles))).slice(0, 10),
+        proposalMd: decision.rationale || summarizeAssistantOutput(args.fullText),
+        source: 'verify_triage',
+        targetStepId: targetStep.id,
+        retestAcs,
+        createdAt: this.now()
+      }
+      const nextSteps = base.steps.map((s) =>
+        s.id === verifierStep.id
+          ? { ...s, status: 'awaiting_manual' as const, summary: `验收问题待你拍板：${args.summary.slice(0, 80)}` }
+          : s
+      )
+      const saved = this.store.saveRun({
+        ...base,
+        activeBlocker: blocker,
+        status: computeRunStatusFromSteps(nextSteps, base.pendingApproval),
+        steps: nextSteps,
+        boardMessages: [
+          ...base.boardMessages,
+          this.makeBoardMessage(base, {
+            stepId: verifierStep.id,
+            fromRole: leadLabel,
+            toRole: '用户',
+            provider: base.coordinatorProvider,
+            modelId: base.coordinatorModelId,
+            kind: 'blocked',
+            content: `[验收问题 · 需要你确认] 根因：${decision.rootCause || '见方案'}；推荐 ${decision.recommendedOptionId}：${recommended?.label ?? ''}（共 ${decision.options.length} 个方案）`
+          })
+        ]
+      })
+      this.syncLinkedWorkItem(saved)
+      this.emitRun(saved)
+      return
+    }
+
+    const leadAdvice = decision
+      ? [
+          decision.rootCause ? `根因：${decision.rootCause}` : '',
+          recommended
+            ? `推荐方案 ${recommended.id}「${recommended.label}」：${recommended.summary}${recommended.affectedFiles.length > 0 ? `\n涉及文件：${recommended.affectedFiles.join(', ')}` : ''}`
+            : '',
+          decision.rationale ? `理由：${decision.rationale}` : ''
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : `主控研判未给出结构化方案${args.failedMessage ? `（${args.failedMessage}）` : ''}，请直接依据测试端反馈定位并修复。`
+
+    const saved = this.store.saveRun({
+      ...base,
+      boardMessages: [
+        ...base.boardMessages,
+        this.makeBoardMessage(base, {
+          stepId: verifierStep.id,
+          fromRole: leadLabel,
+          toRole: this.formatStepActor(targetStep),
+          provider: base.coordinatorProvider,
+          modelId: base.coordinatorModelId,
+          kind: 'update',
+          content: decision
+            ? `[主控研判] 根因：${decision.rootCause || '见方案'}；按方案 ${decision.recommendedOptionId}「${recommended?.label ?? ''}」直接派给 @${targetStep.workerHandle ?? targetStep.roleKey} 修复。`
+            : `[主控研判未出结构化方案] 已将测试端反馈直接派给 @${targetStep.workerHandle ?? targetStep.roleKey} 修复。`
+        })
+      ]
+    })
+    this.emitRun(saved)
+    await this.dispatchVerifyFix(saved.id, {
+      verifierStepId: verifierStep.id,
+      targetStepId: targetStep.id,
+      summary: args.summary,
+      leadAdvice,
+      testerFeedback: args.detail,
+      retestAcs
+    })
+  }
+
+  /** Sends the (lead-triaged) fix to the implementer and re-queues the verifier behind it. */
+  private async dispatchVerifyFix(
+    runId: string,
+    args: {
+      verifierStepId: string
+      targetStepId: string
+      summary: string
+      leadAdvice: string
+      testerFeedback?: string
+      retestAcs: string[]
+      clearBlockerId?: string
+    }
+  ): Promise<void> {
+    const run = this.store.getRun(runId)
+    if (!run) return
+    const verifierStep = run.steps.find((s) => s.id === args.verifierStepId)
+    const targetStep = run.steps.find((s) => s.id === args.targetStepId)
+    if (!verifierStep || !targetStep) return
+    const maxReviewRounds = run.maxReviewRounds ?? DEFAULT_MAX_REVIEW_ROUNDS
+    const nextRound = (run.reviewRoundCount ?? 0) + 1
+    const targetHandle = targetStep.workerHandle ?? targetStep.roleKey
+
+    if (targetStep.workItemStepId) {
+      this.engine.updateWorkItemStep(targetStep.workItemStepId, { isDone: false })
+    }
+
+    const bounced = this.store.saveRun({
+      ...run,
+      status: 'running',
+      reviewRoundCount: nextRound,
+      activeBlocker:
+        args.clearBlockerId && run.activeBlocker?.id === args.clearBlockerId ? null : run.activeBlocker,
+      steps: run.steps.map((s) => {
+        if (s.id === verifierStep.id) {
+          return {
+            ...s,
+            status: 'pending' as const,
+            dependsOn: s.dependsOn.includes(targetStep.id) ? s.dependsOn : [...s.dependsOn, targetStep.id],
+            roundCount: (s.roundCount ?? 1) + 1,
+            retestAcs: args.retestAcs,
+            summary: `已派 @${targetHandle} 按主控建议修复（第 ${nextRound}/${maxReviewRounds} 轮）：${args.summary.slice(0, 80)}`
+          }
+        }
+        if (s.id === targetStep.id) {
+          return { ...s, status: 'pending' as const, error: null, roundCount: (s.roundCount ?? 1) + 1 }
+        }
+        return s
+      })
+    })
+    this.syncLinkedWorkItem(bounced)
+    this.emitRun(bounced)
+
+    const fixPrompt = [
+      `[验收问题修复 · 第 ${nextRound}/${maxReviewRounds} 轮]`,
+      `测试端 ${this.formatStepActor(verifierStep)} 验收发现问题：${args.summary}`,
+      `主控研判与修复建议：\n${args.leadAdvice}`,
+      args.testerFeedback ? `测试端反馈摘要：\n${args.testerFeedback}` : '',
+      args.retestAcs.length > 0 ? `修复后测试端将复测：${args.retestAcs.join(', ')}` : '',
+      `请按主控建议修复，完成后重新冒烟；冒烟通过后输出 \`[done] <修复说明与冒烟结果>\`，系统将自动交给测试端复测。`
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+
+    await this.launchWorkerStep(bounced.id, targetStep.id, fixPrompt)
   }
 
   private async handleBlockedDirective(
@@ -7322,12 +7960,7 @@ export class TeamOrchestratorService {
           ].join('\n')
         : `当前项目未预设固定角色（零预设动态编队模式）：请完全围绕本次需求动态设计最精简的短句柄工种（如 auth-api、login-ui、verifier），无需受限于固定岗位。`
 
-    const profileDirective =
-      args.costProfile === 'eco'
-        ? `省流策略 (Eco)：**严格避免过度拆队**！S 级任务（1–2 文件）仅拆 1 个实施步 + verifyCommands；把接口签名与上下文浓缩进 sharedContextPack 和 interfaceContract，让下游轻量模型直接改代码，无需重复全仓搜索。`
-        : args.costProfile === 'max'
-          ? `顶配策略 (Max)：拆解清晰互斥并行步骤 + 完整独立只读审查/验收工种，并提供精确 sharedContextPack 与 verifyCommands。`
-          : `均衡策略 (Balanced)：强脑一次调研、轻量执行。S 级小改收敛为 1 实施步；M/L 级拆 2–4 个互斥步骤 + 1 个轻量 Diff 审查步，并为每步提供精确 sharedContextPack、interfaceContract 与最小验证命令 verifyCommands（系统会先用 0 Token 本地门禁校验）。`
+    const profileDirective = `协同流程（固定）：一体实施端按你的施工 Brief 完成前后端全部改动并自行冒烟 → 测试端按验收标准验收 → 发现问题由你研判后派回实施端修复。你的任务只是把需求整理成一份可直接施工的 Brief，**不要拆分工种**。`
 
     const finalGateCommands = args.projectSettings?.finalGateCommands ?? []
     const gateTieringRule =
@@ -7341,11 +7974,11 @@ export class TeamOrchestratorService {
       `执行模式：${args.executionMode === 'auto' ? '全自动模式 (Auto — 规划完成后将立即自动执行)' : '确认后启动模式 (Confirm — 规划完成后交由用户确认/调整 CLI 与模型再启动)'}`,
       profileDirective,
       `核心规则：`,
-      `1. 你当前处于「只读规划阶段」，**严禁直接修改任何业务代码或执行写操作命令**。若需求已引用现成实施计划文件（如 \`.coding/plans/*-impl.md\`），请直接按其中的任务包映射步骤，不要重复深度全仓调研。`,
-      `2. 评估复杂度 complexity（S=1-2文件小改，M=2-3模块联调，L=跨层大需求），动态拆解工种（workerHandle 为简短小写英文标识，如 auth-api、login-ui、verifier）。**只有能真正并行（互不依赖且并行路数 ≥ 2）时才拆分**；同一技术栈的串行步骤应合并为一步，避免重复冷启动。`,
-      `3. 必须产出精简的 sharedContextPack（≤ 400 字：核心文件路径、关键函数/类型名与红线约束），并为每个实施步骤写清 interfaceContract（接口/类型签名）和 verifyCommands（1-2 条模块级本地验证命令，由主进程 0 Token 免费先验）。`,
-      `4. 涉及依赖注入、Spring Bean 装配或服务端启动配置的后端改动，最后一个后端实施步的 acceptanceCriteria 必须包含一次本地启动冒烟（例如启动本地服务并验证 \`/v3/api-docs\` 或健康检查端点），让循环依赖等装配问题在后端步骤内就地暴露。`,
-      `5. 为每个步骤标注 capabilityTag（frontend | backend | fullstack | testing | review | docs | research），系统将自动路由到项目偏好的 Agent CLI 与模型；若必须由人工在外部系统操作，请设置 "manualAction": true 并写清 "manualInstruction"。`,
+      `1. 你当前处于「只读规划阶段」，**严禁直接修改任何业务代码或执行写操作命令**。若需求已引用现成实施计划文件（如 \`.coding/plans/*-impl.md\`），直接在 description 中指向该计划即可，不要重复调研或改写计划内容。只做必要的少量只读定位，尽快给出 Brief。`,
+      `2. **steps 固定为 2 个**：① 1 个一体实施步（workerHandle="impl"，teamSlot="implementer"，capabilityTag="fullstack"），前后端改动全部放在这一步；② 1 个测试验收步（workerHandle="tester"，teamSlot="tester"，capabilityTag="testing"，dependsOn=["step_1"]），在 acceptanceCriteria 中列出可逐条执行的验收用例（AC-01、AC-02…）。禁止再按前端/后端/模块拆分实施步。`,
+      `3. sharedContextPack（≤ 1200 字）写清核心文件路径、关键函数/类型名与红线约束，让实施端无需重新调研；实施步写清 interfaceContract 与 1-2 条模块级 verifyCommands（由主进程 0 Token 先验）。`,
+      `4. 实施步的 acceptanceCriteria 必须包含冒烟要求：涉及服务端时启动本地服务并验证关键接口（如 \`/v3/api-docs\` 或健康检查），涉及前端时至少完成类型检查/构建与主链路验证。`,
+      `5. 若必须由人工在外部系统操作，可额外加一步 "manualAction": true 并写清 "manualInstruction"。`,
       gateTieringRule,
       rosterSection,
       args.agentsGuide ? `仓库规范摘要（AGENTS.md）：\n${args.agentsGuide}` : '',
@@ -7358,21 +7991,34 @@ export class TeamOrchestratorService {
         '  "kind": "bug | feature | task",',
         '  "priority": "urgent | high | medium | low",',
         '  "complexity": "S | M | L",',
-        '  "sharedContextPack": "≤400字关键文件索引、核心类型签名与架构约束，供所有下游直接复用省 Token",',
+        '  "sharedContextPack": "≤1200字关键文件索引、核心类型签名与架构约束，供实施端与测试端直接复用",',
         '  "steps": [',
         '    {',
         '      "id": "step_1",',
-        '      "workerHandle": "auth-api",',
-        '      "roleName": "认证接口实现",',
-        '      "capabilityTag": "backend",',
+        '      "workerHandle": "impl",',
+        '      "roleName": "一体实施",',
+        '      "capabilityTag": "fullstack",',
         '      "teamSlot": "implementer",',
         '      "title": "步骤简短标题",',
-        '      "description": "自包含可执行 Brief：精准改什么、不碰什么",',
+        '      "description": "自包含施工 Brief：按顺序改什么（前后端全部）、不碰什么",',
         '      "dependsOn": [],',
         '      "targetFiles": ["相对路径/文件或目录"],',
         '      "interfaceContract": "入参/出参/事件类型签名契约",',
         '      "verifyCommands": ["pnpm run typecheck"],',
-        '      "acceptanceCriteria": "该步骤完成的可验证标准",',
+        '      "acceptanceCriteria": "完成标准 + 冒烟要求",',
+        '      "manualAction": false',
+        '    },',
+        '    {',
+        '      "id": "step_2",',
+        '      "workerHandle": "tester",',
+        '      "roleName": "测试验收",',
+        '      "capabilityTag": "testing",',
+        '      "teamSlot": "tester",',
+        '      "title": "按用例验收",',
+        '      "description": "验收范围与环境说明",',
+        '      "dependsOn": ["step_1"],',
+        '      "targetFiles": [],',
+        '      "acceptanceCriteria": "AC-01 ...；AC-02 ...",',
         '      "manualAction": false',
         '    }',
         '  ]',
@@ -7401,6 +8047,12 @@ export class TeamOrchestratorService {
 
     const isVerifier = step.teamSlot === 'reviewer' || step.teamSlot === 'tester'
     const isReadOnlyPlanStep = step.executionMode === 'plan' || step.stepKind === 'preflight'
+    const legacyMultiStep = this.isLegacyMultiStepRun(run)
+    const implementerHandle = legacyMultiStep
+      ? '<作者handle>'
+      : (run.steps.find((s) => s.enabled && s.teamSlot === 'implementer' && !s.manualAction)
+          ?.workerHandle ?? '<实施端handle>')
+    const triageNote = legacyMultiStep ? '' : '（主控会先研判根因再派实施端修复）'
     const finalGateCommands = this.store.getProjectSettings(run.projectId).finalGateCommands
     const upstreamPassedGates = isVerifier
       ? run.steps
@@ -7444,7 +8096,7 @@ export class TeamOrchestratorService {
               ...verifierFinalGateLines,
               `- 严禁修改业务代码、契约与设计文档、冻结的用例期望；唯一允许写入的文件是 ${run.triadBundle?.acceptPath || step.targetFiles.join(', ') || '-accept.md'}（按项目约定追加轮次记录与缺陷）。`,
               `- 每条用例输出一行：\`[ac:AC-xx:passed|failed|limited] <证据>\`。`,
-              `- 实现不符合用例：末尾单独一行 \`@<作者handle> [reject] <缺陷>\`。`,
+              `- 实现不符合用例：末尾单独一行 \`@${implementerHandle} [reject] <失败用例编号与缺陷证据>\`${triageNote}。`,
               `- 用例或契约本身疑似有误：末尾单独一行 \`@lead [blocked:tier_c] <详情>\`。`,
               `- 需要用户提供登录口令、测试凭据或外部环境才能继续：末尾单独一行 \`[need_input] <所需信息>\`。`,
               `- 全部通过：末尾单独一行 \`[done] <验收结论>\`。`
@@ -7466,10 +8118,11 @@ export class TeamOrchestratorService {
               `- 若某条 AC 有明确结论，请按行输出：\`[ac:AC-01:passed] <核验摘要>\`（状态支持 passed / failed / limited）；`,
               `- 若需要用户提供登录口令、测试账号、外部环境或人工输入才能继续，请在末尾单独一行输出：\`[need_input] <所需信息>\`；`,
               `- 若遇到契约矛盾或范围外阻断，请在末尾单独一行输出：\`@lead [blocked:tier_c] <详情>\`；`,
-              `- 若发现实质缺陷，请在末尾单独一行输出：\`@<作者handle> [reject] <缺陷细节>\`；`,
+              `- 若发现实质缺陷，请在末尾单独一行输出：\`@${implementerHandle} [reject] <失败用例编号与缺陷细节>\`${triageNote}；`,
               `- 若全部验证通过，请在末尾单独一行输出：\`[done] <简洁中文验收结论>\`。`
             ]
-          : [
+          : legacyMultiStep
+          ? [
               `跨 CLI 协同板联动协议（省 Token 原则）：`,
               `- 总控已完成只读调研并给出「共享蓝图」与「接口契约」，请直接打开 targetFiles 精准修改，禁止无意义的全仓扫描。`,
               ...implementerGateLines,
@@ -7478,6 +8131,20 @@ export class TeamOrchestratorService {
               `- 若确需向同组成员确认未定义契约，可在末尾单独一行输出：\`@<对方handle> [ask] <具体问题>\`；`,
               `- 如需同步契约变更，可输出：\`@<对方handle> [handoff] <关键契约>\`；`,
               `- 完成后在末尾单独一行输出：\`[done] <改动摘要与自测结果>\`。`,
+              ...(run.triadBundle
+                ? [
+                    `- 需要停下等待主控时，最后一行必须是 \`@lead [blocked:tier_x] <原因>\`，不能只写回执后结束。`
+                  ]
+                : [])
+            ]
+          : [
+              `跨 CLI 协同板联动协议：`,
+              `- 你是一体实施端：前后端改动全部由你连续完成，无需等待其他实施端；按 Brief / 实施计划直接打开相关文件修改，避免无意义的全仓扫描。`,
+              ...implementerGateLines,
+              `- 全部实施完成后必须自行冒烟：按「冒烟 AC」/验收标准启动相关服务、调用关键接口或走通页面主链路；冒烟失败先自行修复，冒烟通过后再输出 \`[done]\`，并在摘要中写明冒烟命令与结果。冒烟通过后会自动交给测试端按用例验收。`,
+              `- 若遇到契约矛盾、路径缺失或需修改范围外共享文件而无法继续，请输出：\`@lead [blocked:tier_a|tier_b|tier_c] <阻断详情>\`（切勿自行猜测或越界强改）；`,
+              `- 若需用户提供口令、凭据、外部配置或人工输入才能继续，请输出：\`[need_input] <所需信息>\`；`,
+              `- 完成后在末尾单独一行输出：\`[done] <改动摘要与冒烟结果>\`。`,
               ...(run.triadBundle
                 ? [
                     `- 需要停下等待主控时，最后一行必须是 \`@lead [blocked:tier_x] <原因>\`，不能只写回执后结束。`
@@ -7825,6 +8492,20 @@ export class TeamOrchestratorService {
     })
   }
 
+  /** Effective permission of the launching context: explicit → source thread → project/app default. */
+  private resolveLaunchPermission(
+    projectId: string,
+    sourceThreadId: string | null | undefined,
+    explicit: PermissionMode | undefined
+  ): PermissionMode | null {
+    if (explicit) return explicit
+    if (sourceThreadId) {
+      const threadPerm = this.engine.getThread(sourceThreadId)?.permissionMode
+      if (threadPerm) return threadPerm
+    }
+    return this.engine.getEffectiveProjectPreference(projectId).permissionMode ?? null
+  }
+
   private resolveProjectDefaultProvider(projectId: string): ProviderId {
     return (
       this.engine.getEffectiveProjectPreference(projectId).provider ??
@@ -7942,6 +8623,19 @@ export function computeAttentionItems(
     return items
   }
   if (run.status === 'cancelled') return items
+  if (
+    run.status === 'awaiting_run' &&
+    run.executionMode !== 'auto' &&
+    !run.budgetPaused &&
+    !run.startedAt
+  ) {
+    items.push({
+      key: `awaiting_run:${run.id}`,
+      title,
+      body: `计划已就绪（${run.steps.filter((s) => s.enabled).length} 步），等待你批准启动`,
+      stepId: null
+    })
+  }
   const approval = run.pendingApproval
   if (approval) {
     items.push({

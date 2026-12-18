@@ -460,6 +460,21 @@ export function parseClaudeResultUsage(
     (inputTokens ?? 0) + (cachedInputTokens ?? 0) + (cacheCreationInputTokens ?? 0)
   const contextTokens = prev?.contextTokens ?? (fallbackContext > 0 ? fallbackContext : undefined)
 
+  const durationApiMs =
+    typeof msg.duration_api_ms === 'number' &&
+    Number.isFinite(msg.duration_api_ms) &&
+    msg.duration_api_ms > 0
+      ? Math.round(msg.duration_api_ms)
+      : prev?.modelDurationMs
+  const resultTtftMs =
+    typeof msg.ttft_ms === 'number' && Number.isFinite(msg.ttft_ms) && msg.ttft_ms > 0
+      ? Math.round(msg.ttft_ms)
+      : undefined
+  const numTurns =
+    typeof msg.num_turns === 'number' && Number.isFinite(msg.num_turns) && msg.num_turns > 0
+      ? Math.round(msg.num_turns)
+      : prev?.apiSteps
+
   return {
     ...(prev ?? {}),
     ...(inputTokens !== undefined ? { inputTokens } : {}),
@@ -467,7 +482,12 @@ export function parseClaudeResultUsage(
     ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
     ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
     ...(contextTokens !== undefined ? { contextTokens } : {}),
-    ...(contextWindow !== undefined ? { contextWindow } : {})
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(durationApiMs !== undefined ? { modelDurationMs: durationApiMs } : {}),
+    ...(resultTtftMs !== undefined && prev?.ttftSumMs === undefined
+      ? { ttftSumMs: resultTtftMs, ttftCount: 1 }
+      : {}),
+    ...(numTurns !== undefined ? { apiSteps: numTurns } : {})
   }
 }
 
@@ -871,6 +891,8 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
     let resolvedSessionId = request.nativeSessionId
     let usage: TurnUsage | null = null
     let streamedAnyDelta = false
+    let accumulatedStepOutputTokens = 0
+    let currentStepOutputTokens = 0
     const activeTools = new Map<string, ToolCallMeta>()
     const localCfg = readClaudeLocalConfig()
     const baseConfiguredWindow = resolveConfiguredClaudeContextWindow(
@@ -1069,7 +1091,17 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
           if (parentToolUseId) continue
           const event = asRecord(msg.event)
           const eventType = typeof event?.type === 'string' ? event.type : ''
-          if (eventType === 'content_block_delta') {
+          const frameTtftMs =
+            typeof msg.ttft_ms === 'number' && Number.isFinite(msg.ttft_ms) && msg.ttft_ms > 0
+              ? msg.ttft_ms
+              : undefined
+          if (eventType === 'message_start') {
+            currentStepOutputTokens = 0
+            request.callbacks.onApiStepEvent?.({ phase: 'start', ttftMs: frameTtftMs })
+          } else if (eventType === 'content_block_delta') {
+            if (frameTtftMs !== undefined) {
+              request.callbacks.onStreamActivity?.(0, { ttftMs: frameTtftMs })
+            }
             const delta = asRecord(event?.delta)
             const deltaType = typeof delta?.type === 'string' ? delta.type : ''
             if (deltaType === 'text_delta' && typeof delta?.text === 'string') {
@@ -1077,7 +1109,22 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
               request.callbacks.onTextDelta(delta.text)
             } else if (deltaType === 'thinking_delta' && typeof delta?.thinking === 'string') {
               request.callbacks.onThinkingDelta(delta.thinking)
+            } else if (deltaType === 'input_json_delta' && typeof delta?.partial_json === 'string') {
+              request.callbacks.onStreamActivity?.(delta.partial_json.length)
             }
+          } else if (eventType === 'message_delta') {
+            const evUsage = asRecord(event?.usage)
+            const stepOut =
+              typeof evUsage?.output_tokens === 'number' && evUsage.output_tokens > 0
+                ? evUsage.output_tokens
+                : undefined
+            if (stepOut !== undefined && stepOut > currentStepOutputTokens) {
+              currentStepOutputTokens = stepOut
+            }
+          } else if (eventType === 'message_stop') {
+            accumulatedStepOutputTokens += currentStepOutputTokens
+            currentStepOutputTokens = 0
+            request.callbacks.onApiStepEvent?.({ phase: 'end' })
           }
           continue
         }
@@ -1115,6 +1162,17 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
           const msgUsage = asRecord(inner?.usage)
           if (msgUsage) {
             usage = parseClaudeAssistantUsage(msgUsage, usage)
+            const stepReportedOut =
+              typeof msgUsage.output_tokens === 'number' && msgUsage.output_tokens > 0
+                ? msgUsage.output_tokens
+                : 0
+            if (stepReportedOut > currentStepOutputTokens) {
+              currentStepOutputTokens = stepReportedOut
+            }
+            const totalStreamedStepOut = accumulatedStepOutputTokens + currentStepOutputTokens
+            if (totalStreamedStepOut > (usage.outputTokens ?? 0)) {
+              usage = { ...usage, outputTokens: totalStreamedStepOut }
+            }
             if (
               effectiveConfiguredWindow &&
               effectiveConfiguredWindow > 0 &&
@@ -1191,7 +1249,11 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
             configuredContextWindow: effectiveConfiguredWindow
           })
           if (parsedResultUsage) {
-            usage = parsedResultUsage
+            const totalStepOut = accumulatedStepOutputTokens + currentStepOutputTokens
+            usage =
+              totalStepOut > (parsedResultUsage.outputTokens ?? 0)
+                ? { ...parsedResultUsage, outputTokens: totalStepOut }
+                : parsedResultUsage
             request.callbacks.onUsage?.(usage)
           }
           if (msg.is_error === true && typeof msg.result === 'string' && msg.result.trim()) {

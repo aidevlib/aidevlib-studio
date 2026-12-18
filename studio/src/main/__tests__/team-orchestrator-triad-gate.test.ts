@@ -9,7 +9,8 @@ import {
   createTriadService,
   makeTriadRepoFixture,
   replyOnThread,
-  settle
+  settle,
+  LEGACY_TRIAD_POLICY
 } from './helpers/team-orchestrator-harness'
 
 const MVN =
@@ -54,7 +55,7 @@ describe('Triad gate & lead post-edit instruction (AC-24, AC-25)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false }
     })
     await settle()
     const t1 = fx.service.getTeamRun(run.id)!.steps.find((s) => s.id === 'step-t1')!
@@ -87,7 +88,7 @@ describe('Triad gate & lead post-edit instruction (AC-24, AC-25)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: true }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: true }
     })
     await settle()
     const live0 = fx.service.getTeamRun(run.id)!

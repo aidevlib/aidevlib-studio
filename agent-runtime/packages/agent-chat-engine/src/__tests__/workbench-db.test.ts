@@ -552,7 +552,7 @@ describe('WorkbenchDb (node:sqlite WAL)', () => {
 
       const inspect = new DatabaseSync(dbPath)
       const version = inspect.prepare('PRAGMA user_version;').get() as { user_version: number }
-      expect(version.user_version).toBe(5)
+      expect(version.user_version).toBe(6)
 
       const tables = (
         inspect
@@ -1193,7 +1193,7 @@ describe('WorkbenchDb (node:sqlite WAL)', () => {
 
       const inspect = new DatabaseSync(dbPath)
       const version = inspect.prepare('PRAGMA user_version;').get() as { user_version: number }
-      expect(version.user_version).toBe(5)
+      expect(version.user_version).toBe(6)
       const tables = (
         inspect
           .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
@@ -1450,6 +1450,120 @@ describe('WorkbenchDb (node:sqlite WAL)', () => {
     }
   })
 
+  it('does not leak cleared history via conversation_handoff on the next turn or later provider switch', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'workbench-clear-no-leak-'))
+    const dbPath = join(dir, 'workbench.db')
+    const seenRequests: Array<{ provider: string; text: string; nativeSessionId: string | null }> =
+      []
+    const makeFakeAdapter = (
+      providerId: 'antigravity' | 'claude',
+      sessionId: string,
+      replyForCall: (callIndex: number) => string
+    ): StructuredAgentAdapter => {
+      let callCount = 0
+      return {
+        providerId,
+        probe: async () => ({
+          id: providerId,
+          name: providerId,
+          command: providerId,
+          installed: true,
+          executablePath: `/usr/local/bin/${providerId}`,
+          version: '1.0.0',
+          transport: 'acp',
+          installHint: ''
+        }),
+        listModels: async () => [],
+        runTurn: async (req) => {
+          callCount += 1
+          seenRequests.push({
+            provider: providerId,
+            text: req.text,
+            nativeSessionId: req.nativeSessionId
+          })
+          const resolvedSessionId = `${sessionId}-${callCount}`
+          req.callbacks.onSessionId?.(resolvedSessionId)
+          req.callbacks.onTextDelta(replyForCall(callCount))
+          return { nativeSessionId: resolvedSessionId, usage: null, stopped: false }
+        },
+        disposeThread: async () => {},
+        disposeAll: async () => {}
+      }
+    }
+
+    const agyAdapter = makeFakeAdapter('antigravity', 'agy-sess', (n) =>
+      n === 1 ? 'old-secret-assistant-reply' : 'post-clear-agy-reply'
+    )
+    const claudeAdapter = makeFakeAdapter('claude', 'claude-sess', () => 'fresh-claude-reply')
+
+    vi.spyOn(ProviderRegistry.prototype, 'get').mockImplementation((id) =>
+      id === 'claude' ? claudeAdapter : agyAdapter
+    )
+
+    try {
+      const engine = new AgentChatEngine({ dbPath })
+      const thread = engine.createThread({ projectId: null, provider: 'antigravity' })
+
+      const sendAndWait = async (
+        text: string,
+        provider?: 'antigravity' | 'claude'
+      ): Promise<void> => {
+        const done = new Promise<void>((resolve, reject) => {
+          const off = engine.onEvent((ev) => {
+            if (ev.type === 'turn.completed' && ev.threadId === thread.id) {
+              off()
+              resolve()
+            } else if (ev.type === 'turn.failed' && ev.threadId === thread.id) {
+              off()
+              reject(new Error(ev.message))
+            }
+          })
+        })
+        await engine.sendTurn({ threadId: thread.id, text, ...(provider ? { provider } : {}) })
+        await done
+      }
+
+      // 1. Initial conversation before clearing context
+      await sendAndWait('old-secret-user-message')
+      expect(seenRequests[0]).toEqual({
+        provider: 'antigravity',
+        text: 'old-secret-user-message',
+        nativeSessionId: null
+      })
+
+      // 2. Clear context
+      const cleared = await engine.clearThreadContext(thread.id)
+      expect(cleared.cleared).toBe(true)
+
+      // 3. First turn after clearing context MUST receive exact raw user text (no handoff!)
+      await sendAndWait('接下来做什么？wf-3b')
+      expect(seenRequests[1]).toEqual({
+        provider: 'antigravity',
+        text: '接下来做什么？wf-3b',
+        nativeSessionId: null
+      })
+      expect(seenRequests[1]?.text).not.toContain('<conversation_handoff>')
+      expect(seenRequests[1]?.text).not.toContain('old-secret-user-message')
+      expect(seenRequests[1]?.text).not.toContain('old-secret-assistant-reply')
+
+      // 4. Subsequent cross-agent handoff after clearing MUST only include post-clear turns
+      await sendAndWait('继续推进 wf-3b', 'claude')
+      expect(seenRequests[2]?.provider).toBe('claude')
+      expect(seenRequests[2]?.nativeSessionId).toBeNull()
+      expect(seenRequests[2]?.text).toContain('<conversation_handoff>')
+      expect(seenRequests[2]?.text).toContain('接下来做什么？wf-3b')
+      expect(seenRequests[2]?.text).toContain('post-clear-agy-reply')
+      expect(seenRequests[2]?.text).toContain('继续推进 wf-3b')
+      expect(seenRequests[2]?.text).not.toContain('old-secret-user-message')
+      expect(seenRequests[2]?.text).not.toContain('old-secret-assistant-reply')
+
+      await engine.dispose()
+    } finally {
+      vi.restoreAllMocks()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('persists 3-tier permissionMode across threads, preferences, and plan overrides without leaking full_access', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'workbench-permission-mode-'))
     const dbPath = join(dir, 'workbench.db')
@@ -1545,6 +1659,176 @@ describe('WorkbenchDb (node:sqlite WAL)', () => {
       expect(reopened.getEffectiveProjectPreference(project.id).permissionMode).toBe('auto')
       expect(reopened.getAppSettings().defaultPermissionMode).toBe('read_only')
       await reopened.dispose()
+    } finally {
+      vi.restoreAllMocks()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('upgrades an existing Schema v5 DB to v6 idempotently and stores displayText vs promptText separately in sendTurn', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'workbench-db-v6-'))
+    const dbPath = join(dir, 'workbench.db')
+
+    const legacy = new DatabaseSync(dbPath)
+    legacy.exec(`
+      CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        root_path TEXT NOT NULL UNIQUE,
+        is_git_repo INTEGER NOT NULL DEFAULT 0,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL,
+        last_opened_at INTEGER NOT NULL,
+        settings_json TEXT NOT NULL DEFAULT '{}'
+      );
+      CREATE TABLE project_preferences (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        model_id TEXT,
+        effort TEXT,
+        permission_mode TEXT NOT NULL DEFAULT 'auto',
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+        title TEXT NOT NULL,
+        title_source TEXT NOT NULL DEFAULT 'auto',
+        provider TEXT NOT NULL,
+        model_id TEXT,
+        effort TEXT,
+        permission_mode TEXT NOT NULL DEFAULT 'auto',
+        native_session_id TEXT,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        archived INTEGER NOT NULL DEFAULT 0,
+        work_item_id TEXT,
+        thread_kind TEXT NOT NULL DEFAULT 'chat',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE turns (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        provider TEXT,
+        model_id TEXT,
+        effort TEXT,
+        status TEXT NOT NULL,
+        user_text TEXT,
+        attachments_json TEXT,
+        duration_ms INTEGER,
+        usage_json TEXT,
+        created_at INTEGER NOT NULL,
+        completed_at INTEGER
+      );
+      CREATE TABLE turn_items (
+        id TEXT PRIMARY KEY,
+        turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        text TEXT NOT NULL DEFAULT '',
+        meta_json TEXT,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE app_settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO projects (id, name, root_path, is_git_repo, sort_order, created_at, last_opened_at)
+      VALUES ('p-v5', 'LegacyV5', '/tmp/legacy-v5', 1, 0, 100, 100);
+      INSERT INTO threads (id, project_id, title, title_source, provider, created_at, updated_at)
+      VALUES ('t-v5', 'p-v5', 'Legacy Thread', 'user', 'claude', 100, 100);
+      INSERT INTO turns (id, thread_id, seq, role, status, user_text, created_at, completed_at)
+      VALUES ('turn-v5', 't-v5', 1, 'user', 'completed', 'old prompt', 100, 101);
+      PRAGMA user_version = 5;
+    `)
+    legacy.close()
+
+    const sentPrompts: string[] = []
+    const fakeAdapter: ProviderAdapter = {
+      id: 'claude',
+      displayName: 'Claude',
+      probe: async () => ({
+        id: 'claude',
+        displayName: 'Claude',
+        installed: true,
+        authenticated: true,
+        version: '1.0.0',
+        installHint: '',
+        supportsImages: true,
+        probedAt: Date.now()
+      }),
+      listModels: async () => [],
+      runTurn: async (req) => {
+        sentPrompts.push(req.text)
+        req.callbacks.onTextDelta('done')
+        return { stopped: false, nativeSessionId: 'sess-v6', usage: null }
+      },
+      disposeAll: async () => {}
+    }
+
+    try {
+      const db1 = new WorkbenchDb(dbPath)
+      expect(db1.getThreadTranscript('t-v5')?.turns[0]?.promptText).toBeNull()
+      const explicitTurn = db1.createTurn({
+        threadId: 't-v5',
+        role: 'user',
+        provider: null,
+        modelId: null,
+        effort: null,
+        status: 'completed',
+        userText: '/spec 登录重构',
+        promptText: 'FULL SYSTEM PROMPT FOR SPEC'
+      })
+      expect(explicitTurn.promptText).toBe('FULL SYSTEM PROMPT FOR SPEC')
+      db1.close()
+
+      const inspect = new DatabaseSync(dbPath)
+      const version = inspect.prepare('PRAGMA user_version;').get() as { user_version: number }
+      expect(version.user_version).toBe(6)
+      const cols = (
+        inspect.prepare('PRAGMA table_info(turns);').all() as Array<{ name: string }>
+      ).map((c) => c.name)
+      expect(cols).toContain('prompt_text')
+      inspect.close()
+
+      vi.spyOn(ProviderRegistry.prototype, 'get').mockReturnValue(fakeAdapter)
+      const engine = new AgentChatEngine({ dbPath })
+      const autoThread = engine.createThread({ projectId: 'p-v5' })
+      const donePromise = new Promise<void>((resolve, reject) => {
+        const off = engine.onEvent((ev) => {
+          if (ev.type === 'turn.completed' && ev.threadId === autoThread.id) {
+            off()
+            resolve()
+          } else if (ev.type === 'turn.failed' && ev.threadId === autoThread.id) {
+            off()
+            reject(new Error(ev.message))
+          }
+        })
+      })
+
+      await engine.sendTurn({
+        threadId: autoThread.id,
+        text: '# Full Compiled Context Packet\nDetailed specification requirements...',
+        displayText: '/spec 开放平台认证重构'
+      })
+      await donePromise
+
+      const transcript = engine.getThreadTranscript(autoThread.id)
+      const userTurn = transcript?.turns.find((t) => t.role === 'user')
+      expect(userTurn?.userText).toBe('/spec 开放平台认证重构')
+      expect(userTurn?.promptText).toBe(
+        '# Full Compiled Context Packet\nDetailed specification requirements...'
+      )
+      expect(transcript?.thread.title).toBe('/spec 开放平台认证重构')
+      expect(sentPrompts[0]).toBe(
+        '# Full Compiled Context Packet\nDetailed specification requirements...'
+      )
+
+      await engine.dispose()
     } finally {
       vi.restoreAllMocks()
       rmSync(dir, { recursive: true, force: true })

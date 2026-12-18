@@ -92,6 +92,8 @@ export interface AdapterTurnCallbacks {
     reply: (answers: QuestionAnswer[] | null) => void
   ) => void
   onUsage?: (usage: TurnUsage) => void
+  onStreamActivity?: (chars: number, meta?: { ttftMs?: number }) => void
+  onApiStepEvent?: (event: { phase: 'start' | 'end'; ttftMs?: number }) => void
   /** Patch the subagent state of the Agent/Task tool call `toolUseId`. */
   onSubagentUpdate?: (update: { toolUseId: string; patch: Partial<SubagentMeta> }) => void
   /** Full live background-task set of this session; replaces any previous set. */

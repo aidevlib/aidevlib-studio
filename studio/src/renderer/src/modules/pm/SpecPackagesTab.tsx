@@ -37,6 +37,8 @@ import type {
   SpecRoleSignoff
 } from '@aidevlib/agent-chat-engine'
 import { usePmStore } from '@/store/pm-store'
+import { useTeamStore } from '@/store/team-store'
+import { useWorkbenchStore } from '@/store/workbench-store'
 import { useWorkStore } from '@/store/work-store'
 import {
   ContextualAiCopilotPanel,
@@ -484,6 +486,46 @@ function SpecDetailEditor({
 
   const openWorkItemDetail = useWorkStore((s) => s.openWorkItemDetail)
   const loadProjectWork = useWorkStore((s) => s.loadProjectWork)
+  const startTriadAutopilot = useTeamStore((s) => s.startTriadAutopilot)
+  const openTeamRunDetail = useTeamStore((s) => s.openTeamRunDetail)
+  const [launchingTeam, setLaunchingTeam] = useState(false)
+
+  /**
+   * A spec bound to a frozen three-piece plan runs it directly (one implementer + tester, no LLM
+   * re-decomposition). Specs without a plan file fall back to the free-text /team composer flow.
+   */
+  const handleDispatchTeam = async (): Promise<void> => {
+    if (launchingTeam) return
+    const fallbackPrompt = `基于规范需求 [${spec.code}] ${draftTitle || spec.title}${draftSummary ? `（${draftSummary}）` : ''} 实施交付与回归验收`
+    setLaunchingTeam(true)
+    try {
+      const plans = spec.planId ? await window.workbenchApi.listPlans(spec.projectId) : []
+      const plan = plans.find((p) => p.id === spec.planId && Boolean(p.sourcePath)) ?? null
+      if (!plan) {
+        onStartTeamChat?.(fallbackPrompt)
+        return
+      }
+      const { preferencesByProject, settings } = useWorkbenchStore.getState()
+      const permissionMode =
+        preferencesByProject[spec.projectId]?.permissionMode ?? settings.defaultPermissionMode ?? 'auto'
+      const run = await startTriadAutopilot({
+        projectId: spec.projectId,
+        planId: plan.id,
+        permissionMode
+      })
+      openTeamRunDetail(run.id, run.executionMode === 'auto' ? 'board' : 'plan')
+      showToast(
+        run.executionMode === 'auto'
+          ? `已启动「${plan.code}」：一体实施 → 冒烟 → 测试验收`
+          : `已生成「${plan.code}」执行计划，请确认后启动`,
+        'success'
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '派发 /team 执行失败', 'error')
+    } finally {
+      setLaunchingTeam(false)
+    }
+  }
 
   const feedback = useZoneFeedback()
 
@@ -1094,12 +1136,14 @@ function SpecDetailEditor({
                 <Button
                   variant="primary"
                   size="sm"
-                  onClick={() => {
-                    const prompt = `基于规范需求 [${spec.code}] ${draftTitle || spec.title}${draftSummary ? `（${draftSummary}）` : ''} 实施交付与回归验收`
-                    onStartTeamChat(prompt)
-                  }}
+                  disabled={launchingTeam}
+                  onClick={() => void handleDispatchTeam()}
                 >
-                  <Play className="size-3.5 fill-current" />
+                  {launchingTeam ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Play className="size-3.5 fill-current" />
+                  )}
                   <span>派给 /team 执行</span>
                 </Button>
               )}

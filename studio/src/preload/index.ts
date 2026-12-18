@@ -4,6 +4,7 @@ import type {
   AppUpdateState,
   BotStreamEvent,
   PmSyncEvent,
+  SubscriptionQuotaSnapshot,
   TeamStreamEvent,
   TerminalStreamEvent,
   WorkbenchApi,
@@ -41,6 +42,18 @@ const workbenchApi: WorkbenchApi = {
   stopBackgroundTask: (input) => ipcRenderer.invoke('chat:stopBackgroundTask', input),
   resolveApproval: (input) => ipcRenderer.invoke('chat:resolveApproval', input),
   resolveQuestion: (input) => ipcRenderer.invoke('chat:resolveQuestion', input),
+  reportActiveThread: (threadId) => {
+    ipcRenderer.send('workbench:activeThread', threadId)
+  },
+  onFocusThread: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, threadId: string): void => {
+      listener(threadId)
+    }
+    ipcRenderer.on('workbench:focus-thread', wrapped)
+    return () => {
+      ipcRenderer.off('workbench:focus-thread', wrapped)
+    }
+  },
   onEngineEvent: (listener) => {
     const wrapped = (_event: Electron.IpcRendererEvent, payload: EngineStreamEvent): void => {
       listener(payload)
@@ -57,6 +70,19 @@ const workbenchApi: WorkbenchApi = {
     ipcRenderer.invoke('providers:listModels', providerId, cwd),
   listSlashCommands: (providerId, cwd) =>
     ipcRenderer.invoke('commands:list', providerId, cwd),
+  getSubscriptionQuotas: (options) => ipcRenderer.invoke('quotas:get', options),
+  onQuotaUpdated: (listener) => {
+    const wrapped = (
+      _event: Electron.IpcRendererEvent,
+      payload: SubscriptionQuotaSnapshot
+    ): void => {
+      listener(payload)
+    }
+    ipcRenderer.on('quotas:updated', wrapped)
+    return () => {
+      ipcRenderer.off('quotas:updated', wrapped)
+    }
+  },
 
   // Lightweight Git
   getGitStatus: (projectPath) => ipcRenderer.invoke('git:status', projectPath),

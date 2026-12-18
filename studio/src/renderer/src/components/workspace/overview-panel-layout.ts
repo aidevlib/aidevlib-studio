@@ -1,6 +1,7 @@
 export const OVERVIEW_CARD_IDS = [
   'team',
   'context',
+  'quota',
   'stats',
   'tokens',
   'navigation',

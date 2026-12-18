@@ -3,7 +3,9 @@ import type { ModelOption, TurnItemRecord, TurnRecord } from '@aidevlib/agent-ch
 import {
   computeActiveContextUsage,
   computeSessionTelemetry,
+  computeTurnSpeedMetrics,
   formatCompactTokens,
+  formatTelemetrySeconds,
   resolveFallbackContextWindow,
   type TelemetryTurn
 } from '../context-usage'
@@ -280,5 +282,79 @@ describe('context-usage', () => {
       contextUsage: tightUsage
     })
     expect(scaled.segments.reduce((acc, s) => acc + s.tokens, 0)).toBe(1_000)
+  })
+
+  it('computes accurate DeepSeek-class speed, TTFT, model/tool durations, and per-turn latest speed without zero-output dilution', () => {
+    expect(formatTelemetrySeconds(400)).toBe('0.4 秒')
+    expect(formatTelemetrySeconds(26_100)).toBe('26.1 秒')
+    expect(formatTelemetrySeconds(72_000)).toBe('1 分 12 秒')
+
+    const turns: TelemetryTurn[] = [
+      makeTurn({ id: 'u1', seq: 1, role: 'user', userText: 'first' }),
+      makeTurn({
+        id: 'a1',
+        seq: 2,
+        role: 'assistant',
+        durationMs: 12_000,
+        usage: {
+          inputTokens: 1_000,
+          outputTokens: 600,
+          generationDurationMs: 5_000,
+          modelDurationMs: 6_000,
+          toolDurationMs: 6_000,
+          ttftSumMs: 1_000,
+          ttftCount: 2
+        }
+      }),
+      makeTurn({ id: 'u2', seq: 3, role: 'user', userText: 'errored turn' }),
+      makeTurn({
+        id: 'a2',
+        seq: 4,
+        role: 'assistant',
+        status: 'error',
+        durationMs: 15_000,
+        usage: null
+      }),
+      makeTurn({ id: 'u3', seq: 5, role: 'user', userText: '13-step deepseek turn' }),
+      makeTurn({
+        id: 'a3',
+        seq: 6,
+        role: 'assistant',
+        durationMs: 60_200,
+        usage: {
+          inputTokens: 3_000,
+          cachedInputTokens: 27_000,
+          outputTokens: 7_030,
+          generationDurationMs: 20_800,
+          modelDurationMs: 26_100,
+          toolDurationMs: 34_100,
+          ttftSumMs: 5_200,
+          ttftCount: 13
+        }
+      })
+    ]
+
+    const a3Metrics = computeTurnSpeedMetrics(turns[5]!)
+    expect(a3Metrics.outputTokensPerSec).toBe(338)
+    expect(a3Metrics.avgTtftMs).toBe(400)
+    expect(a3Metrics.modelDurationMs).toBe(26_100)
+    expect(a3Metrics.toolDurationMs).toBe(34_100)
+    expect(a3Metrics.isExact).toBe(true)
+
+    const contextUsage = computeActiveContextUsage(turns, 'claude', 'sonnet', MODELS)
+    const tel = computeSessionTelemetry({
+      turns,
+      getItem: () => undefined,
+      contextUsage
+    })
+
+    // Latest turn speed is 338 tok/s, while avg across a1 + a3 ignores errored zero-output a2:
+    // (600 + 7030) / ((5000 + 20800) / 1000) = 7630 / 25.8 = 296 tok/s
+    expect(tel.latestOutputTokensPerSec).toBe(338)
+    expect(tel.avgOutputTokensPerSec).toBe(296)
+    expect(tel.avgTtftMs).toBe(413) // (1000 + 5200) / (2 + 13) = 413.3
+    // a2 errored with no modelDurationMs falls back to turn.durationMs (15000): 6000 + 15000 + 26100 = 47100
+    expect(tel.totalModelDurationMs).toBe(47_100)
+    expect(tel.totalToolDurationMs).toBe(40_100)
   })
 })

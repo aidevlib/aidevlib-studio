@@ -21,6 +21,7 @@ import type {
   WorkSyncEvent
 } from '@shared/ipc-contract'
 import { useWorkbenchStore } from './workbench-store'
+import { showToast } from '@/components/ui/toast'
 
 export interface CreateWorkItemDialogState {
   open: boolean
@@ -242,6 +243,30 @@ export const useWorkStore = create<WorkStoreState>((set, get) => ({
         }
         case 'plan.synced': {
           void get().loadProjectWork(event.projectId)
+          return
+        }
+        case 'plan.auto_imported': {
+          set((s) => ({
+            plans: upsertPlan(s.plans, event.plan),
+            selectedPlanId: event.plan.id
+          }))
+          void get().loadProjectWork(event.projectId)
+          const taskSummary =
+            event.addedTasks > 0 ? `（${event.addedTasks} 项任务）` : ''
+          showToast(
+            `已自动导入三件套计划「${event.plan.code} · ${event.plan.title}」${taskSummary}`,
+            'success',
+            {
+              durationMs: 6000,
+              action: {
+                label: '填入 /spec run',
+                onClick: () =>
+                  useWorkbenchStore
+                    .getState()
+                    .seedComposerDraft(`/spec run ${event.plan.code} `)
+              }
+            }
+          )
         }
       }
     })

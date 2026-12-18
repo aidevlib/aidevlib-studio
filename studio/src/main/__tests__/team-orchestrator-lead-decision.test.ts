@@ -7,7 +7,8 @@ import {
   lastTurnOn,
   makeTriadRepoFixture,
   replyOnThread,
-  settle
+  settle,
+  LEGACY_TRIAD_POLICY
 } from './helpers/team-orchestrator-harness'
 
 const decisionBlock = (recommended = 'A', trailingComma = false) =>
@@ -64,7 +65,7 @@ describe('Structured lead proposals (AC-12, AC-13)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, ...policy }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, ...policy }
     })
     await settle()
     const live = fx.service.getTeamRun(run.id)!

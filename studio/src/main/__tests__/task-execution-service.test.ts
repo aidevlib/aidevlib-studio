@@ -18,7 +18,7 @@ import type {
   WorkItemRecord,
   WorkItemStatus
 } from '@aidevlib/agent-chat-engine'
-import type { WorkSyncEvent } from '../../shared/ipc-contract'
+import type { CandidatePlanFile, PlanSyncResult, WorkSyncEvent } from '../../shared/ipc-contract'
 import {
   commitProjectChanges,
   getHeadCommit,
@@ -26,6 +26,7 @@ import {
 } from '../services/git-lite-service'
 import {
   compileWorkItemContextPacket,
+  selectNewlyGeneratedSpecPlan,
   TaskExecutionService,
   type TaskExecutionEngine,
   type TaskExecutionGitService,
@@ -342,7 +343,7 @@ afterEach(() => {
 })
 
 describe('compileWorkItemContextPacket', () => {
-  it('compiles AGENTS.md (truncated cleanly), work item fields, checklist, plan path, bug meta, and extra instruction', async () => {
+  it('references AGENTS.md lightly without inlining 4000 chars and compiles work item fields', async () => {
     const root = makeTempDir('wb-ctx-')
     const hugeAgentsContent = `# Repo Rules\n${'A'.repeat(5500)}`
     writeFileSync(join(root, 'AGENTS.md'), hugeAgentsContent, 'utf8')
@@ -363,10 +364,11 @@ describe('compileWorkItemContextPacket', () => {
     expect(taskPrompt).toContain('`docs/plans/phase2.md`')
     expect(taskPrompt).toContain('- [x] Add git diff helpers')
     expect(taskPrompt).toContain('- [ ] Build TaskExecutionService')
-    expect(taskPrompt).toContain('## Project Guidelines (AGENTS.md)')
-    expect(taskPrompt).toContain('... [truncated to stay within context budget]')
+    expect(taskPrompt).toContain('## Project Guidelines')
+    expect(taskPrompt).toContain('AGENTS.md')
+    expect(taskPrompt).not.toContain('AAAA')
     expect(taskPrompt).toContain('Keep IPC strictly renderer-safe.')
-    expect(taskPrompt.length).toBeLessThan(6500)
+    expect(taskPrompt.length).toBeLessThan(2000)
 
     const bugPrompt = await compileWorkItemContextPacket({
       projectRoot: project.rootPath,
@@ -379,6 +381,39 @@ describe('compileWorkItemContextPacket', () => {
     expect(bugPrompt).toContain('Severity: `major`')
     expect(bugPrompt).toContain('1. Open board')
     expect(bugPrompt).toContain('Visual overflow detected in toolbar')
+  })
+
+  it('uses compact Chinese template without duplicating requirement description for slash_spec_draft', async () => {
+    const root = makeTempDir('wb-spec-ctx-')
+    writeFileSync(join(root, 'AGENTS.md'), `# Rules\n${'B'.repeat(2000)}`, 'utf8')
+    const engine = new FakeExecutionEngine()
+    const { project, taskItem } = seedBaseFixtures(engine, root)
+
+    const specItem: WorkItemRecord = {
+      ...taskItem,
+      id: 'wi-spec-ctx',
+      code: 'F-010',
+      kind: 'feature',
+      title: '开放平台认证重构',
+      descriptionMd: 'UNIQUE_SPEC_REQUIREMENT_BODY_XYZ',
+      metaJson: JSON.stringify({ source: 'slash_spec_draft' }),
+      steps: []
+    }
+
+    const prompt = await compileWorkItemContextPacket({
+      projectRoot: project.rootPath,
+      projectName: project.name,
+      workItem: specItem,
+      mode: 'decompose_plan',
+      extraInstruction: '请生成三件套文档'
+    })
+
+    expect(prompt).toContain('# 三件套需求规划: [F-010] 开放平台认证重构')
+    expect(prompt).toContain('AGENTS.md')
+    expect(prompt).not.toContain('BBBB')
+    expect(prompt).not.toContain('Mode: `decompose_plan`')
+    expect(prompt).not.toContain('## Completion Report')
+    expect(prompt.split('UNIQUE_SPEC_REQUIREMENT_BODY_XYZ')).toHaveLength(2)
   })
 })
 
@@ -808,5 +843,263 @@ describe('git-lite-service execution helpers', () => {
       { path: 'README.md', additions: 2, deletions: 1 },
       { path: 'src/new-file.ts', additions: 2, deletions: 0 }
     ])
+  })
+})
+
+describe('slash_spec_draft displayText & auto-import loop', () => {
+  function seedSlashSpecDraft(engine: FakeExecutionEngine, root: string) {
+    const now = Date.now()
+    const project: ProjectRecord = {
+      id: 'proj-spec',
+      name: 'SpecRepo',
+      rootPath: root,
+      isGitRepo: true,
+      sortOrder: 0,
+      createdAt: now,
+      lastOpenedAt: now,
+      settingsJson: '{}'
+    }
+    const specItem: WorkItemRecord = {
+      id: 'wi-spec-1',
+      projectId: project.id,
+      planId: null,
+      parentId: null,
+      code: 'F-001',
+      kind: 'feature',
+      title: '开放平台认证重构',
+      descriptionMd: '重构 OAuth2 Token 鉴权并支持多租户隔离',
+      acceptanceMd: '',
+      status: 'planning',
+      priority: 'p1',
+      moduleTag: 'spec',
+      labelsJson: '[]',
+      metaJson: JSON.stringify({ source: 'slash_spec_draft' }),
+      activeThreadId: null,
+      baseCommit: null,
+      headCommit: null,
+      changedFilesJson: '[]',
+      sortOrder: 0,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+      steps: []
+    }
+    engine.projects.set(project.id, project)
+    engine.workItems.set(specItem.id, specItem)
+    return { project, specItem }
+  }
+
+  function makeTriadCandidate(relPath: string, mtimeMs: number): CandidatePlanFile {
+    const slugBase = relPath.replace(/-impl\.md$/, '')
+    return {
+      relPath,
+      title: relPath,
+      mtimeMs,
+      size: 1200,
+      tier: 'triad',
+      isArchived: false,
+      bundle: {
+        specPath: `${slugBase}.md`,
+        implPath: relPath,
+        acceptPath: `${slugBase}-accept.md`
+      }
+    }
+  }
+
+  it('passes displayText separately on launch & reject and selects newly generated triad plan', async () => {
+    const root = makeTempDir('wb-spec-display-')
+    const engine = new FakeExecutionEngine()
+    const { taskItem } = seedBaseFixtures(engine, root)
+
+    const gitService: TaskExecutionGitService = {
+      getHeadCommit: vi.fn(async () => 'head-1'),
+      getWorkingDiffStats: vi.fn(async () => []),
+      commitProjectChanges: vi.fn(async () => ({ ok: true }))
+    }
+    const planSyncService: TaskExecutionPlanSyncService = {
+      writeWorkItemStatusToFile: vi.fn(async () => {})
+    }
+
+    const service = new TaskExecutionService({
+      engine,
+      gitService,
+      planSyncService,
+      onWorkEvent: () => {}
+    })
+
+    const launched = await service.launchWorkItemExecution({
+      workItemId: taskItem.id,
+      displayText: '/do 修复登录重定向问题'
+    })
+    expect(engine.sentTurns[0]?.displayText).toBe('/do 修复登录重定向问题')
+    expect(engine.sentTurns[0]?.text).toContain('[T-001] Implement IPC execution bridge')
+
+    engine.runningThreads.delete(launched.thread.id)
+    engine.updateWorkItem(taskItem.id, { status: 'in_review' })
+    await service.rejectWorkItem({
+      workItemId: taskItem.id,
+      feedback: '补全边界测试'
+    })
+    expect(engine.sentTurns[1]?.displayText).toBe('审查打回 [T-001]：补全边界测试')
+    expect(engine.sentTurns[1]?.text).toContain('补全边界测试')
+
+    const oldCand = makeTriadCandidate('.coding/plans/old-impl.md', 1000)
+    const newCand = makeTriadCandidate('.coding/plans/new-auth-impl.md', 2000)
+    expect(
+      selectNewlyGeneratedSpecPlan([oldCand, newCand], {
+        baseline: { '.coding/plans/old-impl.md': 1000 },
+        changedFiles: [{ path: '.coding/plans/new-auth.md', additions: 50, deletions: 0 }]
+      })?.relPath
+    ).toBe('.coding/plans/new-auth-impl.md')
+
+    service.dispose()
+  })
+
+  it('auto-imports newly generated triad bundle (Scene A), handles non-git baseline (Scene B), multi-turn clarification (Scene C), and quiet follow-up sync (Scene D)', async () => {
+    const root = makeTempDir('wb-spec-autoloop-')
+    const engine = new FakeExecutionEngine()
+    const { project, specItem } = seedSlashSpecDraft(engine, root)
+
+    const oldCand = makeTriadCandidate('.coding/plans/old-impl.md', 1000)
+    let diskCandidates: CandidatePlanFile[] = [oldCand]
+    let diffQueue: ChangedFileStat[][] = []
+
+    const importCalls: Array<{
+      projectId: string
+      relPath: string
+      options?: { activate?: boolean; autoImported?: boolean }
+    }> = []
+
+    const importedPlan: PlanRecord = {
+      id: 'plan-new-auth',
+      projectId: project.id,
+      code: 'PLAN-AUTH',
+      title: '开放平台认证重构',
+      goal: '重构 OAuth2',
+      status: 'active',
+      sourcePath: '.coding/plans/new-auth-impl.md',
+      contentHash: 'hash-1',
+      lastSyncedAt: Date.now(),
+      sortOrder: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    }
+
+    const service = new TaskExecutionService({
+      engine,
+      gitService: {
+        getHeadCommit: vi.fn(async () => 'base-1'),
+        getWorkingDiffStats: vi.fn(async () => diffQueue.shift() ?? []),
+        commitProjectChanges: vi.fn(async () => ({ ok: true }))
+      },
+      planSyncService: {
+        writeWorkItemStatusToFile: vi.fn(async () => {})
+      },
+      onWorkEvent: () => {},
+      discoverPlanFiles: async () => diskCandidates,
+      importPlanFile: async (projectId, relPath, options) => {
+        importCalls.push({ projectId, relPath, options })
+        const res: PlanSyncResult = {
+          plan: importedPlan,
+          direction: 'file_to_db',
+          skipped: false,
+          contentHash: 'hash-1',
+          addedTasks: 4,
+          updatedTasks: 0,
+          addedSteps: 8,
+          updatedSteps: 0,
+          orphanedTaskIds: []
+        }
+        return res
+      }
+    })
+
+    // Scene C (Round 1): Agent asks clarification questions without writing files -> stays planning
+    const turn1 = await service.launchWorkItemExecution({
+      workItemId: specItem.id,
+      mode: 'decompose_plan',
+      displayText: '/spec 开放平台认证重构'
+    })
+    expect(engine.sentTurns[0]?.displayText).toBe('/spec 开放平台认证重构')
+    engine.runningThreads.delete(turn1.thread.id)
+    diffQueue = [[]]
+    engine.emitEvent({
+      type: 'turn.completed',
+      threadId: turn1.thread.id,
+      turnId: turn1.turn.assistantTurnId,
+      status: 'completed',
+      durationMs: 400,
+      usage: null
+    })
+    await service.flushPendingEvents()
+
+    expect(importCalls).toHaveLength(0)
+    expect(engine.getWorkItem(specItem.id)?.status).toBe('planning')
+
+    // Scene A + B (Round 2): Agent writes new triad files (even with empty git diff via baseline)
+    const newCand = makeTriadCandidate('.coding/plans/new-auth-impl.md', 5000)
+    diskCandidates = [oldCand, newCand]
+    const turn2 = await service.launchWorkItemExecution({
+      workItemId: specItem.id,
+      mode: 'decompose_plan',
+      reuseExistingThread: true,
+      displayText: '确认按多租户方案拆解'
+    })
+    engine.runningThreads.delete(turn2.thread.id)
+    diffQueue = [[]]
+    engine.emitEvent({
+      type: 'turn.completed',
+      threadId: turn2.thread.id,
+      turnId: turn2.turn.assistantTurnId,
+      status: 'completed',
+      durationMs: 900,
+      usage: null
+    })
+    await service.flushPendingEvents()
+
+    expect(importCalls).toEqual([
+      {
+        projectId: project.id,
+        relPath: '.coding/plans/new-auth-impl.md',
+        options: { activate: true, autoImported: true }
+      }
+    ])
+    const afterImport = engine.getWorkItem(specItem.id)!
+    expect(afterImport.status).toBe('done')
+    expect(afterImport.planId).toBeNull()
+    expect(JSON.parse(afterImport.metaJson)).toMatchObject({
+      autoImportedPlanId: 'plan-new-auth',
+      autoImportedSourcePath: '.coding/plans/new-auth-impl.md'
+    })
+
+    // Scene D (Round 3): Refining the same triad plan triggers quiet sync (autoImported: false) and keeps done
+    diskCandidates = [oldCand, makeTriadCandidate('.coding/plans/new-auth-impl.md', 9000)]
+    const turn3 = await service.launchWorkItemExecution({
+      workItemId: specItem.id,
+      mode: 'decompose_plan',
+      reuseExistingThread: true,
+      displayText: '补充 AC-03'
+    })
+    engine.runningThreads.delete(turn3.thread.id)
+    diffQueue = [[{ path: '.coding/plans/new-auth-accept.md', additions: 12, deletions: 0 }]]
+    engine.emitEvent({
+      type: 'turn.completed',
+      threadId: turn3.thread.id,
+      turnId: turn3.turn.assistantTurnId,
+      status: 'completed',
+      durationMs: 500,
+      usage: null
+    })
+    await service.flushPendingEvents()
+
+    expect(importCalls).toHaveLength(2)
+    expect(importCalls[1]).toEqual({
+      projectId: project.id,
+      relPath: '.coding/plans/new-auth-impl.md',
+      options: { activate: true, autoImported: false }
+    })
+    expect(engine.getWorkItem(specItem.id)?.status).toBe('done')
+
+    service.dispose()
   })
 })

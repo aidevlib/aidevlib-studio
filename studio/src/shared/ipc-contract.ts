@@ -95,6 +95,36 @@ export const CORE_PROVIDER_IDS = [
   'kimi'
 ] as const
 
+export type SubscriptionQuotaEligibility =
+  | 'subscription'
+  | 'api_key'
+  | 'unauthenticated'
+  | 'not_installed'
+  | 'unsupported'
+
+export interface SubscriptionQuotaWindow {
+  id: string
+  label: string
+  usedPercent: number
+  windowMinutes: number
+  resetsAt: number | null
+}
+
+export interface ProviderSubscriptionQuota {
+  providerId: ProviderId
+  eligibility: SubscriptionQuotaEligibility
+  status: 'idle' | 'loading' | 'ok' | 'error' | 'unavailable'
+  planType: string | null
+  windows: SubscriptionQuotaWindow[]
+  updatedAt: number
+  error: string | null
+}
+
+export interface SubscriptionQuotaSnapshot {
+  providers: Record<ProviderId, ProviderSubscriptionQuota>
+  fetchedAt: number
+}
+
 export interface GitFileChange {
   path: string
   status: 'M' | 'A' | 'D' | 'R' | 'U'
@@ -324,6 +354,7 @@ export interface LaunchWorkItemExecutionInput {
   modelId?: string | null
   effort?: EffortLevel | null
   extraInstruction?: string
+  displayText?: string
   reuseExistingThread?: boolean
 }
 
@@ -363,6 +394,14 @@ export type WorkSyncEvent =
       projectId: string
       planId: string
       direction: 'file_to_db' | 'db_to_file'
+    }
+  | {
+      type: 'plan.auto_imported'
+      projectId: string
+      plan: PlanRecord
+      addedTasks: number
+      updatedTasks: number
+      sourcePath: string
     }
 
 // ---- Phase 3: Project Management (PM) & Multi-BOT Command Center ----
@@ -594,6 +633,8 @@ export interface TeamProjectSettings {
   finalGateCommands: string[]
   /** In Eco cost profile, automatically merge consecutive/non-cyclic implement steps with the same capabilityTag. */
   mergeSameCapabilityInEco: boolean
+  /** /team: collapse all implementer steps into ONE full-stack implementer (default true). */
+  singleImplementer: boolean
   updatedAt: number
 }
 
@@ -609,6 +650,7 @@ export interface UpdateTeamProjectSettingsInput {
   leadPostEditInstruction?: string | null
   finalGateCommands?: string[]
   mergeSameCapabilityInEco?: boolean
+  singleImplementer?: boolean
 }
 
 export interface TeamRoleConfig {
@@ -707,6 +749,8 @@ export interface TriadAutopilotPolicy {
   maxDirectiveNudges: number
   leadBriefTierC: boolean
   verifyAccess: TriadVerifyAccess
+  /** Collapse all implementer task packages into ONE full-stack implementer step (default true). */
+  singleImplementer: boolean
   contextReuse: TriadContextReusePolicy
 }
 
@@ -720,6 +764,8 @@ export interface StartTriadAutopilotInput {
   preferredProvider?: ProviderId
   preferredModelId?: string | null
   preferredEffort?: EffortLevel | null
+  /** Effective permission of the launching context; anything but `read_only` auto-approves the run. */
+  permissionMode?: PermissionMode
 }
 
 export interface TriadBlockerEscalation {
@@ -744,6 +790,12 @@ export interface TriadBlockerEscalation {
   recommendedOptionId?: string
   /** True while the lead is drafting a read-only Tier C proposal. */
   leadBriefing?: boolean
+  /** `verify_triage`: tester found defects, lead triaged them and the fix needs user sign-off. */
+  source?: 'verify_triage'
+  /** verify_triage: implementer step that will receive the fix. */
+  targetStepId?: string
+  /** verify_triage: ACs to re-verify after the fix. */
+  retestAcs?: string[]
   createdAt: number
 }
 
@@ -813,6 +865,8 @@ export interface TeamPlanStep {
   takeover?: { active: boolean; startedAt: number; endedAt?: number } | null
   /** Files approved for this step via a Tier B patch; excluded from its scope guard. */
   scopeAllowExtra?: string[]
+  /** Verify step only: ACs to re-run on the next round (failed + lead-marked affected). */
+  retestAcs?: string[]
   summary: string
   error: string | null
   startedAt: number | null
@@ -965,6 +1019,8 @@ export interface StartTeamPlanningInput {
   executionMode?: TeamExecutionMode
   costProfile?: TeamCostProfile
   maxReviewRounds?: number
+  /** Effective permission of the launching context; anything but `read_only` auto-approves the run. */
+  permissionMode?: PermissionMode
 }
 
 export interface UpdateTeamStepPatch {
@@ -1085,12 +1141,19 @@ export interface WorkbenchApi {
   stopBackgroundTask(input: StopBackgroundTaskInput): Promise<boolean>
   resolveApproval(input: ResolveApprovalInput): Promise<boolean>
   resolveQuestion(input: ResolveQuestionInput): Promise<boolean>
+  reportActiveThread(threadId: string | null): void
+  onFocusThread(listener: (threadId: string) => void): () => void
   onEngineEvent(listener: (event: EngineStreamEvent) => void): () => void
 
   // Providers & models
   probeProviders(forceRefresh?: boolean): Promise<ProviderProbeInfo[]>
   listProviderModels(providerId: ProviderId, cwd?: string): Promise<ModelOption[]>
   listSlashCommands(providerId: ProviderId, cwd?: string): Promise<SlashCommandItem[]>
+  getSubscriptionQuotas(options?: {
+    forceRefresh?: boolean
+    providerId?: ProviderId
+  }): Promise<SubscriptionQuotaSnapshot>
+  onQuotaUpdated(listener: (snapshot: SubscriptionQuotaSnapshot) => void): () => void
 
   // Lightweight Git (branches, status, diffs & commit history — zero worktrees)
   getGitStatus(projectPath: string): Promise<GitStatusSummary>

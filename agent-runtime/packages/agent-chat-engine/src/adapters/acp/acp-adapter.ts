@@ -714,7 +714,13 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     nativeSessionId: string | null
   ): Promise<ActiveAcpSession> {
     const existing = this.sessions.get(threadId)
-    if (existing && !existing.peer.closed && existing.cwd === cwd) {
+    if (
+      existing &&
+      !existing.peer.closed &&
+      existing.cwd === cwd &&
+      nativeSessionId !== null &&
+      existing.sessionId === nativeSessionId
+    ) {
       return existing
     }
     if (existing) {

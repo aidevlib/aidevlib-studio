@@ -6,7 +6,8 @@ import {
   createTriadService,
   makeTriadRepoFixture,
   replyOnThread,
-  settle
+  settle,
+  LEGACY_TRIAD_POLICY
 } from './helpers/team-orchestrator-harness'
 
 describe('Cache-friendly triad prompt layout (AC-16)', () => {
@@ -31,7 +32,7 @@ describe('Cache-friendly triad prompt layout (AC-16)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false }
     })
     await settle()
     let live = fx.service.getTeamRun(run.id)!
@@ -82,7 +83,7 @@ describe('Cache-friendly triad prompt layout (AC-16)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, confirmBeforeVerify: false, verifyAccess: 'run_commands' }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, confirmBeforeVerify: false, verifyAccess: 'run_commands' }
     })
     await settle()
     const live = fx.service.getTeamRun(run.id)!

@@ -106,6 +106,7 @@ export function App(): React.JSX.Element {
   const settingsTheme = useWorkbenchStore((s) => s.settings.theme)
   const chatWidth = useWorkbenchStore((s) => s.settings.chatWidth)
   const activeProjectId = useWorkbenchStore((s) => s.activeProjectId)
+  const activeThreadId = useWorkbenchStore((s) => s.activeThreadId)
   const projects = useWorkbenchStore((s) => s.projects)
   const prototypeStudioOpen = useWorkbenchStore((s) => s.prototypeStudioOpen)
   const commandCenterOpen = useWorkbenchStore((s) => s.commandCenterOpen)
@@ -117,6 +118,10 @@ export function App(): React.JSX.Element {
   const openPrototypeStudio = useWorkbenchStore((s) => s.openPrototypeStudio)
   const bootstrap = useWorkbenchStore((s) => s.bootstrap)
   const handleEngineEvent = useWorkbenchStore((s) => s.handleEngineEvent)
+  const applyQuotaSnapshot = useWorkbenchStore((s) => s.applyQuotaSnapshot)
+  const refreshSubscriptionQuotas = useWorkbenchStore((s) => s.refreshSubscriptionQuotas)
+  const selectThread = useWorkbenchStore((s) => s.selectThread)
+  const markThreadRead = useWorkbenchStore((s) => s.markThreadRead)
   const setOverviewAutoEligible = useWorkbenchStore((s) => s.setOverviewAutoEligible)
   const refreshPendingEscalations = useWorkbenchStore((s) => s.refreshPendingEscalations)
 
@@ -162,6 +167,12 @@ export function App(): React.JSX.Element {
     const offEngine = window.workbenchApi.onEngineEvent((event) => {
       handleEngineEvent(event)
     })
+    const offQuota = window.workbenchApi.onQuotaUpdated?.((snapshot) => {
+      applyQuotaSnapshot(snapshot)
+    })
+    const offFocusThread = window.workbenchApi.onFocusThread?.((threadId) => {
+      void selectThread(threadId)
+    })
     const offWork = subscribeWorkEvents()
     const offTeam = subscribeTeamEvents()
     const offBot = window.workbenchApi.onBotEvent((event) => {
@@ -175,17 +186,48 @@ export function App(): React.JSX.Element {
     })
     return () => {
       offEngine()
+      offQuota?.()
+      offFocusThread?.()
       offWork()
       offTeam()
       offBot()
     }
   }, [
+    applyQuotaSnapshot,
     bootstrap,
     handleEngineEvent,
     refreshPendingEscalations,
+    selectThread,
     subscribeTeamEvents,
     subscribeWorkEvents
   ])
+
+  useEffect(() => {
+    if (!bootstrapped) return
+    void refreshSubscriptionQuotas()
+  }, [bootstrapped, refreshSubscriptionQuotas])
+
+  const visibleThreadId = !commandCenterOpen && !prototypeStudioOpen ? activeThreadId : null
+
+  useEffect(() => {
+    window.workbenchApi.reportActiveThread?.(visibleThreadId)
+    if (visibleThreadId && document.hasFocus()) {
+      markThreadRead(visibleThreadId)
+    }
+  }, [visibleThreadId, markThreadRead])
+
+  useEffect(() => {
+    const onWindowFocus = (): void => {
+      const state = useWorkbenchStore.getState()
+      const currentVisible =
+        !state.commandCenterOpen && !state.prototypeStudioOpen ? state.activeThreadId : null
+      if (currentVisible) {
+        state.markThreadRead(currentVisible)
+      }
+    }
+    window.addEventListener('focus', onWindowFocus)
+    return () => window.removeEventListener('focus', onWindowFocus)
+  }, [])
 
   // Load project plans, work items & /team collaboration runs reactively
   useEffect(() => {

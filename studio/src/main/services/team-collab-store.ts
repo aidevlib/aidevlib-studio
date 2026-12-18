@@ -173,6 +173,7 @@ export class TeamCollabStore {
         leadPostEditInstruction: normalizeLeadPostEditInstruction(existing.leadPostEditInstruction),
         finalGateCommands: normalizeFinalGateCommands(existing.finalGateCommands),
         mergeSameCapabilityInEco: existing.mergeSameCapabilityInEco ?? true,
+        singleImplementer: existing.singleImplementer ?? true,
         updatedAt: existing.updatedAt ?? 0
       }
     }
@@ -188,6 +189,7 @@ export class TeamCollabStore {
       leadPostEditInstruction: null,
       finalGateCommands: [],
       mergeSameCapabilityInEco: true,
+      singleImplementer: true,
       updatedAt: 0
     }
   }
@@ -234,6 +236,10 @@ export class TeamCollabStore {
         input.mergeSameCapabilityInEco !== undefined
           ? Boolean(input.mergeSameCapabilityInEco)
           : existing.mergeSameCapabilityInEco,
+      singleImplementer:
+        input.singleImplementer !== undefined
+          ? Boolean(input.singleImplementer)
+          : existing.singleImplementer,
       updatedAt: Date.now()
     }
     this.state.projectSettings = [

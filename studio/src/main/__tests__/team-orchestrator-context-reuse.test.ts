@@ -7,7 +7,8 @@ import {
   lastTurnOn,
   makeTriadRepoFixture,
   replyOnThread,
-  settle
+  settle,
+  LEGACY_TRIAD_POLICY
 } from './helpers/team-orchestrator-harness'
 
 const policy = { cacheIdleTtlSec: 300, maxReuseContextTokens: 40_000, reworkDiffMaxLines: 200 }
@@ -59,7 +60,7 @@ describe('Lead work-unit threads & rework context (AC-10, AC-11)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, requireTierBApproval: true }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, requireTierBApproval: true }
     })
     await settle()
     const live = fx.service.getTeamRun(run.id)!
@@ -163,7 +164,7 @@ describe('Lead work-unit threads & rework context (AC-10, AC-11)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, confirmBeforeVerify: false }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, confirmBeforeVerify: false }
     })
     await settle()
     const t1Thread = fx.service.getTeamRun(run.id)!.steps.find((s) => s.id === 'step-t1')!.threadId!
@@ -195,7 +196,7 @@ describe('Lead work-unit threads & rework context (AC-10, AC-11)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, confirmBeforeVerify: false }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, confirmBeforeVerify: false }
     })
     await settle()
     const t1Thread = fx.service.getTeamRun(run.id)!.steps.find((s) => s.id === 'step-t1')!.threadId!

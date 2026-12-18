@@ -12,7 +12,8 @@ import {
   createTriadService,
   makeTriadRepoFixture,
   replyOnThread,
-  settle
+  settle,
+  LEGACY_TRIAD_POLICY
 } from './helpers/team-orchestrator-harness'
 
 describe('Role-thread reuse & context telemetry', () => {
@@ -109,7 +110,7 @@ describe('Role-thread reuse & context telemetry', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, confirmBeforeVerify: false }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, confirmBeforeVerify: false }
     })
     await settle()
 
@@ -155,7 +156,7 @@ describe('Role-thread reuse & context telemetry', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, confirmBeforeVerify: false }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, confirmBeforeVerify: false }
     })
     await settle()
 
@@ -195,7 +196,7 @@ describe('Role-thread reuse & context telemetry', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, confirmBeforeVerify: false }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, confirmBeforeVerify: false }
     })
     await settle()
 

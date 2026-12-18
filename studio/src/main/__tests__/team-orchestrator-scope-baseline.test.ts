@@ -5,7 +5,8 @@ import {
   createTriadService,
   makeTriadRepoFixture,
   replyOnThread,
-  settle
+  settle,
+  LEGACY_TRIAD_POLICY
 } from './helpers/team-orchestrator-harness'
 
 const TASKS = [
@@ -28,7 +29,7 @@ describe('Scope guard per-step baseline (AC-14)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, enforceFileScopeGuard: true }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, enforceFileScopeGuard: true }
     })
     await settle()
     const t0Thread = fx.service.getTeamRun(started.id)!.steps.find((s) => s.id === 'step-t0')!.threadId!

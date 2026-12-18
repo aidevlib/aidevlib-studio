@@ -33,6 +33,8 @@ interface SidebarThreadRowProps {
   isSelected: boolean
   isRunning: boolean
   waitingApproval: boolean
+  waitingQuestion?: boolean
+  unreadStatus?: 'completed' | 'failed' | null
   hasDraft?: boolean
   compact?: boolean
   showProjectTag?: boolean
@@ -56,6 +58,8 @@ export function SidebarThreadRow({
   isSelected,
   isRunning,
   waitingApproval,
+  waitingQuestion = false,
+  unreadStatus = null,
   hasDraft = false,
   compact = false,
   showProjectTag = false,
@@ -119,6 +123,8 @@ export function SidebarThreadRow({
   }
 
   const showRightTag = Boolean(showProjectTag && projectName)
+  const hasStatusPill =
+    waitingApproval || waitingQuestion || isRunning || unreadStatus === 'completed' || unreadStatus === 'failed'
   const otherProjects = projects.filter((project) => project.id !== thread.projectId)
   const hasMoveActions = otherProjects.length > 0 || thread.projectId !== null
 
@@ -162,11 +168,26 @@ export function SidebarThreadRow({
                 aria-label="等待审批"
                 className="size-2 shrink-0 animate-pulse rounded-full bg-amber-500"
               />
+            ) : waitingQuestion ? (
+              <span
+                aria-label="等待回答"
+                className="size-2 shrink-0 animate-pulse rounded-full bg-violet-500"
+              />
+            ) : unreadStatus === 'failed' ? (
+              <span
+                aria-label="执行失败"
+                className="size-2 shrink-0 rounded-full bg-red-500"
+              />
             ) : isRunning ? (
               <Loader2
                 aria-label="处理中"
                 className="size-3.5 shrink-0 animate-spin text-blue-500"
                 strokeWidth={2}
+              />
+            ) : unreadStatus === 'completed' ? (
+              <span
+                aria-label="已完成"
+                className="size-2 shrink-0 rounded-full bg-emerald-500"
               />
             ) : thread.threadKind === 'bug_fix' ? (
               <Bug
@@ -200,16 +221,28 @@ export function SidebarThreadRow({
           <div
             className={cn(
               'relative flex h-7 shrink-0 items-center justify-end',
-              (showRightTag || isRunning || waitingApproval) && 'min-w-7'
+              (showRightTag || hasStatusPill) && 'min-w-7'
             )}
           >
             {waitingApproval ? (
               <span className="pointer-events-none shrink-0 rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 transition-opacity duration-120 group-focus-within:opacity-0 group-hover:opacity-0 group-has-[[data-popup-open]]:opacity-0 dark:bg-amber-500/20 dark:text-amber-300">
                 待审批
               </span>
+            ) : waitingQuestion ? (
+              <span className="pointer-events-none shrink-0 rounded-full bg-violet-500/12 px-1.5 py-0.5 text-[10px] font-medium text-violet-700 transition-opacity duration-120 group-focus-within:opacity-0 group-hover:opacity-0 group-has-[[data-popup-open]]:opacity-0 dark:bg-violet-500/20 dark:text-violet-300">
+                待回答
+              </span>
+            ) : unreadStatus === 'failed' ? (
+              <span className="pointer-events-none shrink-0 rounded-full bg-red-500/12 px-1.5 py-0.5 text-[10px] font-medium text-red-600 transition-opacity duration-120 group-focus-within:opacity-0 group-hover:opacity-0 group-has-[[data-popup-open]]:opacity-0 dark:bg-red-500/20 dark:text-red-300">
+                失败
+              </span>
             ) : isRunning ? (
               <span className="pointer-events-none shrink-0 rounded-full bg-blue-500/10 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 transition-opacity duration-120 group-focus-within:opacity-0 group-hover:opacity-0 group-has-[[data-popup-open]]:opacity-0 dark:bg-blue-500/18 dark:text-blue-300">
                 处理中
+              </span>
+            ) : unreadStatus === 'completed' ? (
+              <span className="pointer-events-none shrink-0 rounded-full bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 transition-opacity duration-120 group-focus-within:opacity-0 group-hover:opacity-0 group-has-[[data-popup-open]]:opacity-0 dark:bg-emerald-500/20 dark:text-emerald-300">
+                已完成
               </span>
             ) : showRightTag ? (
               <span className="pointer-events-none max-w-[72px] truncate pl-1.5 text-[11px] text-[var(--text-tertiary)] transition-opacity duration-120 group-focus-within:opacity-0 group-hover:opacity-0 group-has-[[data-popup-open]]:opacity-0">
@@ -220,7 +253,7 @@ export function SidebarThreadRow({
             <div
               className={cn(
                 'flex items-center transition-opacity duration-120',
-                showRightTag || isRunning || waitingApproval
+                showRightTag || hasStatusPill
                   ? 'pointer-events-none absolute right-0 opacity-0 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-has-[[data-popup-open]]:pointer-events-auto group-has-[[data-popup-open]]:opacity-100'
                   : 'pointer-events-none opacity-0 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-has-[[data-popup-open]]:pointer-events-auto group-has-[[data-popup-open]]:opacity-100'
               )}

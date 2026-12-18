@@ -50,14 +50,14 @@ import { turnItemStore, useWorkbenchStore } from '@/store/workbench-store'
 import { useTeamStore } from '@/store/team-store'
 import {
   buildRoleSessionSummaries,
-  formatDurationShort,
   TEAM_RUN_STATUS_META
 } from '@/modules/team/team-constants'
 import { TeamRoleCardItem } from '@/modules/team/TeamRoleCardItem'
 import {
   computeActiveContextUsage,
   computeSessionTelemetry,
-  formatCompactTokens
+  formatCompactTokens,
+  formatTelemetrySeconds
 } from '@/components/composer/context-usage'
 import { hasPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { useWorkStore } from '@/store/work-store'
@@ -73,6 +73,13 @@ import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { showToast } from '@/components/ui/toast'
 import { classifyChatHref, openChatLink } from '@/lib/chat-link-router'
 import { cn } from '@/lib/cn'
+import { PROVIDER_DISPLAY_NAMES, ProviderIcon } from '@/components/icons/ProviderIcons'
+import {
+  formatQuotaPlanLabel,
+  isSubscribedQuotaVisible,
+  QuotaWindowsList,
+  sortSubscribedQuotas
+} from '@/components/quota/SubscriptionQuotaDisplay'
 import {
   loadOverviewPanelLayout,
   reorderCardList,
@@ -276,6 +283,10 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
   const runningThreads = useWorkbenchStore((s) => s.runningThreads)
   const threadLiveActivity = useWorkbenchStore((s) => s.threadLiveActivity)
   const modelsByProvider = useWorkbenchStore((s) => s.modelsByProvider)
+  const providers = useWorkbenchStore((s) => s.providers)
+  const subscriptionQuotas = useWorkbenchStore((s) => s.subscriptionQuotas)
+  const quotasLoading = useWorkbenchStore((s) => s.quotasLoading)
+  const refreshSubscriptionQuotas = useWorkbenchStore((s) => s.refreshSubscriptionQuotas)
   const settings = useWorkbenchStore((s) => s.settings)
   const gitStatusByProject = useWorkbenchStore((s) => s.gitStatusByProject)
   const pendingEscalationCount = useWorkbenchStore((s) => s.pendingEscalationCount)
@@ -709,6 +720,14 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
         telemetry.totalOutputTokens > 0)
   )
 
+  const subscribedQuotas = useMemo(
+    () =>
+      sortSubscribedQuotas(subscriptionQuotas, activeThread?.provider ?? null).filter(
+        isSubscribedQuotaVisible
+      ),
+    [subscriptionQuotas, activeThread?.provider]
+  )
+
   const visibleCardIds = useMemo(() => {
     const isCardVisible = (id: OverviewCardId): boolean => {
       switch (id) {
@@ -716,6 +735,8 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
           return Boolean(relevantTeamRun && roleSessions.length > 0)
         case 'context':
           return Boolean(activeThread && contextUsage.hasActiveContext)
+        case 'quota':
+          return subscribedQuotas.length > 0
         case 'stats':
           return Boolean(activeThread && telemetry.rounds > 0)
         case 'tokens':
@@ -743,6 +764,7 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
     layout.order,
     relevantTeamRun,
     roleSessions.length,
+    subscribedQuotas.length,
     telemetry.rounds
   ])
 
@@ -918,8 +940,117 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
         )
       }
 
+      case 'quota': {
+        if (subscribedQuotas.length === 0) return null
+        const primary = subscribedQuotas[0]!
+        const primaryName =
+          providers.find((p) => p.id === primary.providerId)?.name ??
+          PROVIDER_DISPLAY_NAMES[primary.providerId]
+        const tightestWindow =
+          primary.windows.length > 0
+            ? primary.windows.reduce((best, cur) =>
+                cur.usedPercent > best.usedPercent ? cur : best
+              )
+            : null
+        const summary = tightestWindow
+          ? `${primaryName} · 剩 ${Math.max(0, Math.round(100 - tightestWindow.usedPercent))}%`
+          : primaryName
+
+        return (
+          <SortableOverviewCard
+            key="quota"
+            id="quota"
+            title="订阅额度"
+            badge={<CountPill count={subscribedQuotas.length} />}
+            collapsedSummary={summary}
+            collapsed={collapsed}
+            onToggleCollapse={toggleCardCollapsed}
+            headerAction={
+              <button
+                type="button"
+                aria-label="刷新订阅额度"
+                title="刷新订阅额度"
+                disabled={quotasLoading}
+                onClick={() => void refreshSubscriptionQuotas({ forceRefresh: true })}
+                className="inline-flex size-5 cursor-pointer items-center justify-center rounded text-[var(--text-tertiary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <RefreshCw className={cn('size-3', quotasLoading && 'animate-spin')} />
+              </button>
+            }
+          >
+            <div className="flex flex-col divide-y divide-[var(--border-whisper)]">
+              {subscribedQuotas.map((quota, index) => {
+                const displayName =
+                  providers.find((p) => p.id === quota.providerId)?.name ??
+                  PROVIDER_DISPLAY_NAMES[quota.providerId]
+                const planLabel = formatQuotaPlanLabel(quota.planType)
+                const isCurrent = activeThread?.provider === quota.providerId
+                return (
+                  <div
+                    key={quota.providerId}
+                    className={cn('flex flex-col gap-1.5', index > 0 && 'pt-2.5', index < subscribedQuotas.length - 1 && 'pb-2.5')}
+                  >
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <ProviderIcon provider={quota.providerId} className="size-3.5 shrink-0" />
+                        <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                          {displayName}
+                        </span>
+                        {planLabel && (
+                          <span className="shrink-0 rounded bg-[var(--surface-pill)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                            {planLabel}
+                          </span>
+                        )}
+                      </div>
+                      {isCurrent && (
+                        <span className="shrink-0 rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:bg-emerald-500/20 dark:text-emerald-400">
+                          当前
+                        </span>
+                      )}
+                    </div>
+
+                    {quota.status === 'ok' ? (
+                      <QuotaWindowsList windows={quota.windows} compact />
+                    ) : (
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--surface-canvas)]/70 px-2 py-1.5 text-[11px] text-[var(--text-tertiary)]">
+                        <span className="truncate">{quota.error ?? '暂时无法获取额度'}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void refreshSubscriptionQuotas({
+                              forceRefresh: true,
+                              providerId: quota.providerId
+                            })
+                          }
+                          className="shrink-0 cursor-pointer font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                        >
+                          重试
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          </SortableOverviewCard>
+        )
+      }
+
       case 'stats': {
         if (!activeThread || telemetry.rounds <= 0) return null
+        const displaySpeed =
+          telemetry.latestOutputTokensPerSec ?? telemetry.avgOutputTokensPerSec
+        const speedLabel =
+          telemetry.rounds > 1 && telemetry.latestOutputTokensPerSec !== null
+            ? '本次速度'
+            : '输出速度'
+        const speedTitle =
+          telemetry.rounds > 1 &&
+          telemetry.latestOutputTokensPerSec !== null &&
+          telemetry.avgOutputTokensPerSec !== null &&
+          telemetry.avgOutputTokensPerSec !== telemetry.latestOutputTokensPerSec
+            ? `本次 ${telemetry.latestOutputTokensPerSec} tok/s · 会话均速 ${telemetry.avgOutputTokensPerSec} tok/s`
+            : undefined
         return (
           <SortableOverviewCard
             key="stats"
@@ -938,19 +1069,35 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
                 <span className="text-[var(--text-tertiary)]">步骤</span>
                 <span className="font-mono text-[var(--text-primary)]">{telemetry.toolSteps}</span>
               </div>
-              {telemetry.avgOutputTokensPerSec !== null && (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[var(--text-tertiary)]">输出速度</span>
+              {displaySpeed !== null && (
+                <div className="flex items-center justify-between gap-2" title={speedTitle}>
+                  <span className="text-[var(--text-tertiary)]">{speedLabel}</span>
                   <span className="font-mono text-[var(--text-primary)]">
-                    {telemetry.avgOutputTokensPerSec} tok/s
+                    {displaySpeed} tok/s
                   </span>
                 </div>
               )}
-              {telemetry.totalDurationMs > 0 && (
+              {telemetry.avgTtftMs !== null && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[var(--text-tertiary)]">首 token 平均</span>
+                  <span className="font-mono text-[var(--text-primary)]">
+                    {formatTelemetrySeconds(telemetry.avgTtftMs)}
+                  </span>
+                </div>
+              )}
+              {telemetry.totalModelDurationMs > 0 && (
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[var(--text-tertiary)]">模型用时</span>
                   <span className="font-mono text-[var(--text-primary)]">
-                    {formatDurationShort(telemetry.totalDurationMs)}
+                    {formatTelemetrySeconds(telemetry.totalModelDurationMs)}
+                  </span>
+                </div>
+              )}
+              {telemetry.totalToolDurationMs > 0 && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[var(--text-tertiary)]">工具调用用时</span>
+                  <span className="font-mono text-[var(--text-primary)]">
+                    {formatTelemetrySeconds(telemetry.totalToolDurationMs)}
                   </span>
                 </div>
               )}

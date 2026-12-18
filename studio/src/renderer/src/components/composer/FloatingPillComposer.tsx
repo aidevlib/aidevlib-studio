@@ -1055,6 +1055,7 @@ export function FloatingPillComposer({
                   ? 'fix_bug'
                   : 'implement',
               executionMode: parsedCommand.preflight ? 'plan' : 'default',
+              displayText: text,
               provider,
               modelId,
               effort
@@ -1083,25 +1084,79 @@ export function FloatingPillComposer({
         }
 
         if (parsedCommand.subcommand === 'run') {
-          const workState = useWorkStore.getState()
+          let workState = useWorkStore.getState()
+          if (workState.projectId !== targetProjectId) {
+            await workState.loadProjectWork(targetProjectId)
+            workState = useWorkStore.getState()
+          }
           const q = parsedCommand.planQuery.trim().toLowerCase()
-          const targetPlan =
-            workState.plans.find(
-              (p) =>
-                p.projectId === targetProjectId &&
-                p.sourcePath &&
-                (q
-                  ? p.code.toLowerCase() === q ||
-                    p.code.toLowerCase().includes(q) ||
-                    p.title.toLowerCase().includes(q) ||
-                    p.sourcePath.toLowerCase().includes(q)
-                  : p.id === workState.selectedPlanId)
-            ) ??
-            workState.plans.find((p) => p.projectId === targetProjectId && p.sourcePath) ??
-            null
+          const boundPlans = workState.plans.filter(
+            (p) => p.projectId === targetProjectId && Boolean(p.sourcePath)
+          )
+
+          let targetPlan = q
+            ? boundPlans.find((p) => p.code.toLowerCase() === q) ??
+              boundPlans.find(
+                (p) =>
+                  p.code.toLowerCase().includes(q) ||
+                  p.title.toLowerCase().includes(q) ||
+                  (p.sourcePath ?? '').toLowerCase().includes(q)
+              ) ??
+              null
+            : (workState.selectedPlanId
+                ? boundPlans.find((p) => p.id === workState.selectedPlanId) ?? null
+                : null) ??
+              [...boundPlans].sort((a, b) => b.updatedAt - a.updatedAt)[0] ??
+              null
+
+          let autoImportedNote = ''
+          if (!targetPlan) {
+            const discovered = await window.workbenchApi
+              .discoverPlanFiles(targetProjectId)
+              .catch(() => [])
+            const activeDiscovered = discovered.filter((c) => !c.isArchived)
+            const orderedDiscovered = [...activeDiscovered].sort((a, b) => {
+              const aTriad = a.tier === 'triad' ? 0 : 1
+              const bTriad = b.tier === 'triad' ? 0 : 1
+              if (aTriad !== bTriad) return aTriad - bTriad
+              return b.mtimeMs - a.mtimeMs
+            })
+
+            const matchedCandidate = q
+              ? orderedDiscovered.find((c) => {
+                  const fields = [
+                    c.relPath,
+                    c.title,
+                    c.bundle?.specPath ?? '',
+                    c.bundle?.implPath ?? ''
+                  ]
+                  return fields.some((f) => f.toLowerCase().includes(q))
+                }) ?? null
+              : orderedDiscovered.find((c) => c.tier === 'triad') ??
+                orderedDiscovered.find((c) =>
+                  c.relPath.replaceAll('\\', '/').startsWith('.coding/plans/')
+                ) ??
+                orderedDiscovered[0] ??
+                null
+
+            if (matchedCandidate) {
+              const imported = await workState.importPlanFile(
+                targetProjectId,
+                matchedCandidate.relPath,
+                { activate: true }
+              )
+              targetPlan = imported.plan
+              autoImportedNote = `已自动导入「${targetPlan.code}」并`
+            }
+          }
 
           if (!targetPlan) {
-            showToast('当前工程尚未绑定三件套计划，请先在看板「导入 .md」或用 /spec 生成三件套', 'info')
+            showToast(
+              q
+                ? `未找到匹配「${parsedCommand.planQuery.trim()}」的三件套计划，请确认计划代号或先用 /spec 生成`
+                : '当前工程尚未发现三件套计划，请先使用 /spec <需求描述> 生成三件套',
+              'info'
+            )
             return
           }
           resetEditorInput()
@@ -1109,15 +1164,19 @@ export function FloatingPillComposer({
             const run = await useTeamStore.getState().startTriadAutopilot({
               projectId: targetProjectId,
               planId: targetPlan.id,
-              executionMode: parsedCommand.executionMode ?? 'confirm',
+              ...(parsedCommand.executionMode ? { executionMode: parsedCommand.executionMode } : {}),
+              permissionMode,
               preferredProvider: provider,
               preferredModelId: modelId,
               preferredEffort: effort
             })
             useTeamStore
               .getState()
-              .openTeamRunDetail(run.id, parsedCommand.executionMode === 'auto' ? 'board' : 'plan')
-            showToast(`已编译「${targetPlan.code}」三角色闭环（${run.steps.length} 步）`, 'success')
+              .openTeamRunDetail(run.id, run.executionMode === 'auto' ? 'board' : 'plan')
+            showToast(
+              `${autoImportedNote}已编译「${targetPlan.code}」三角色闭环（${run.steps.length} 步）`,
+              'success'
+            )
             onAfterSend?.()
           } catch (err) {
             showToast(err instanceof Error ? err.message : '启动 /spec run 失败', 'error')
@@ -1150,16 +1209,11 @@ export function FloatingPillComposer({
             metaJson: JSON.stringify({ source: 'slash_spec_draft' })
           })
           const specPrompt = [
-            `请作为主控为以下大型需求在 \`.coding/plans/\` 下生成标准 \`plan_format: 3\` 三件套文档（\`{slug}.md\` 需求契约、\`{slug}-impl.md\` 实施计划、\`{slug}-accept.md\` 验收清单）：`,
-            '',
-            `需求标题：${shortTitle}`,
-            `需求描述：\n${parsedCommand.prompt}`,
-            '',
-            '要求：',
+            '请作为主控在 `.coding/plans/` 下生成标准 `plan_format: 3` 三件套文档（`{slug}.md` 需求契约、`{slug}-impl.md` 实施计划、`{slug}-accept.md` 验收清单）：',
             '1. 在 `{slug}.md` 头部写入 frontmatter `plan_format: 3` 与 `handoff_status: ready`；',
             '2. 在 `{slug}-impl.md` 按 `T1..Tn` 拆分互不冲突的实施任务包，标注 `依赖`、`修改`/`新增`、`不做`、`冒烟 AC` 与自查表 `S1..Sn`；',
             '3. 在 `{slug}-accept.md` 列出 `### AC-01 [模块][P0] ...` 验收用例；',
-            '4. 生成完成后提示用户可在看板点击「导入 .md」并运行 `/spec run` 启动三角色自动闭环。'
+            '4. 文档落盘后工作台会自动导入看板并开启 `.md` 双向同步；生成完成后只需简明列出生成的文件路径与任务拆解摘要，提示用户可直接运行 `/spec run` 启动三角色自动闭环（无需手动点击导入）。'
           ].join('\n')
           await workStore.requestLaunchExecution(
             {
@@ -1167,6 +1221,7 @@ export function FloatingPillComposer({
               mode: 'decompose_plan',
               executionMode: 'default',
               extraInstruction: specPrompt,
+              displayText: text,
               provider,
               modelId,
               effort
@@ -1241,7 +1296,8 @@ export function FloatingPillComposer({
           }
           const projSettings = useTeamStore.getState().projectSettingsByProject[targetProjectId]
           const projectMode =
-            parsedCommand.executionMode ?? projSettings?.defaultExecutionMode ?? 'confirm'
+            parsedCommand.executionMode ??
+            (permissionMode !== 'read_only' ? 'auto' : (projSettings?.defaultExecutionMode ?? 'confirm'))
           await useTeamStore.getState().startTeamPlanning({
             projectId: targetProjectId,
             sourceThreadId: resolvedThreadId,
@@ -1249,6 +1305,7 @@ export function FloatingPillComposer({
             preferredProvider: provider,
             preferredModelId: modelId,
             preferredEffort: effort,
+            permissionMode,
             ...(parsedCommand.executionMode ? { executionMode: parsedCommand.executionMode } : {}),
             ...(parsedCommand.costProfile ? { costProfile: parsedCommand.costProfile } : {})
           })
@@ -1305,6 +1362,7 @@ export function FloatingPillComposer({
     isRunning,
     modelId,
     onAfterSend,
+    permissionMode,
     prototypeExtEnabled,
     provider,
     renameThread,

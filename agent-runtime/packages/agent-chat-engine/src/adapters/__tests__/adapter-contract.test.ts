@@ -104,6 +104,9 @@ describe('Adapter usage & contextWindow parsing', () => {
 
     const resultUsage = parseClaudeResultUsage(
       {
+        duration_api_ms: 4250,
+        ttft_ms: 410,
+        num_turns: 3,
         usage: {
           input_tokens: 1600,
           output_tokens: 500,
@@ -123,7 +126,11 @@ describe('Adapter usage & contextWindow parsing', () => {
     expect(resultUsage).toMatchObject({
       outputTokens: 500,
       contextTokens: 21_000,
-      contextWindow: 200_000
+      contextWindow: 200_000,
+      modelDurationMs: 4250,
+      ttftSumMs: 410,
+      ttftCount: 1,
+      apiSteps: 3
     })
   })
 
@@ -210,7 +217,7 @@ describe('Adapter usage & contextWindow parsing', () => {
     expect(strippedProxyUsage?.contextWindow).toBe(1_000_000)
   })
 
-  it('extracts Codex tokenUsage & modelContextWindow notifications', () => {
+  it('extracts Codex tokenUsage & modelContextWindow notifications with per-turn incremental outputTokens', () => {
     const parsed = parseCodexUsageNotification(
       {
         tokenUsage: {
@@ -232,10 +239,37 @@ describe('Adapter usage & contextWindow parsing', () => {
     expect(parsed).toEqual({
       inputTokens: 14_500,
       cachedInputTokens: 10_000,
-      outputTokens: 980,
+      outputTokens: 420,
       contextTokens: 24_500,
       contextWindow: 272_000
     })
+
+    // Multi-step turn on an existing thread (previous turns already produced 560 tokens)
+    const tracker = { turnBaselineTotalOutput: null as number | null }
+    const step1 = parseCodexUsageNotification(
+      {
+        tokenUsage: {
+          last: { inputTokens: 14_500, outputTokens: 420, totalTokens: 14_920 },
+          total: { inputTokens: 28_000, outputTokens: 980 }
+        }
+      },
+      null,
+      tracker
+    )
+    expect(step1?.outputTokens).toBe(420)
+    expect(tracker.turnBaselineTotalOutput).toBe(560)
+
+    const step2 = parseCodexUsageNotification(
+      {
+        tokenUsage: {
+          last: { inputTokens: 15_100, outputTokens: 300, totalTokens: 15_400 },
+          total: { inputTokens: 43_100, outputTokens: 1280 }
+        }
+      },
+      step1,
+      tracker
+    )
+    expect(step2?.outputTokens).toBe(720)
   })
 })
 

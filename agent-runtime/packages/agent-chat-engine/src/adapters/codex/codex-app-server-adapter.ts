@@ -80,9 +80,14 @@ function readNum(rec: Record<string, unknown> | null, keys: readonly string[]): 
   return undefined
 }
 
+export interface CodexUsageTracker {
+  turnBaselineTotalOutput: number | null
+}
+
 export function parseCodexUsageNotification(
   params: Record<string, unknown>,
-  prev: TurnUsage | null
+  prev: TurnUsage | null,
+  tracker?: CodexUsageTracker
 ): TurnUsage | null {
   const tokenUsage = asRecord(params.tokenUsage) ?? asRecord(params.token_usage)
   const info = asRecord(params.info)
@@ -112,10 +117,18 @@ export function parseCodexUsageNotification(
     readNum(lastUsage, ['cachedInputTokens', 'cached_input_tokens', 'cache_read_input_tokens']) ??
     readNum(totalUsage, ['cachedInputTokens', 'cached_input_tokens', 'cache_read_input_tokens']) ??
     prev?.cachedInputTokens
-  const outputTokens =
-    readNum(totalUsage, ['outputTokens', 'output_tokens']) ??
-    readNum(lastUsage, ['outputTokens', 'output_tokens']) ??
-    prev?.outputTokens
+  const lastOut = readNum(lastUsage, ['outputTokens', 'output_tokens'])
+  const totalOut = readNum(totalUsage, ['outputTokens', 'output_tokens'])
+  let outputTokens: number | undefined
+  if (tracker && totalOut !== undefined) {
+    if (tracker.turnBaselineTotalOutput === null) {
+      tracker.turnBaselineTotalOutput =
+        lastOut !== undefined && totalOut >= lastOut ? totalOut - lastOut : 0
+    }
+    outputTokens = Math.max(0, totalOut - tracker.turnBaselineTotalOutput)
+  } else {
+    outputTokens = lastOut ?? totalOut ?? prev?.outputTokens
+  }
 
   const lastTotal = readNum(lastUsage, ['totalTokens', 'total_tokens'])
   const contextTokens =
@@ -427,6 +440,7 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
     let activeTurnId: string | null = null
     let stopped = false
     let latestUsage: TurnUsage | null = null
+    const codexUsageTracker: CodexUsageTracker = { turnBaselineTotalOutput: null }
 
     const codexPerm = resolveCodexPermissionConfig({
       executionMode: request.executionMode,
@@ -447,7 +461,7 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
           const delta = typeof rec.delta === 'string' ? rec.delta : ''
           if (delta) request.callbacks.onThinkingDelta(delta)
         } else if (method === 'thread/tokenUsage/updated' || method === 'codex/event/token_count') {
-          const parsed = parseCodexUsageNotification(rec, latestUsage)
+          const parsed = parseCodexUsageNotification(rec, latestUsage, codexUsageTracker)
           if (parsed) {
             latestUsage = parsed
             request.callbacks.onUsage?.(latestUsage)
@@ -468,7 +482,7 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
             })
           }
         } else if (method === 'turn/completed') {
-          const parsed = parseCodexUsageNotification(rec, latestUsage)
+          const parsed = parseCodexUsageNotification(rec, latestUsage, codexUsageTracker)
           if (parsed) {
             latestUsage = parsed
             request.callbacks.onUsage?.(latestUsage)

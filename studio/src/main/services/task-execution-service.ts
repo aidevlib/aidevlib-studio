@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises'
+import { access } from 'node:fs/promises'
 import { join } from 'node:path'
 import type {
   ChangedFileStat,
@@ -20,16 +20,19 @@ import type {
 import type {
   AcceptWorkItemInput,
   AcceptWorkItemResult,
+  CandidatePlanFile,
   LaunchWorkItemExecutionInput,
   LaunchWorkItemExecutionResult,
+  PlanSyncResult,
   RejectWorkItemInput,
   WorkExecutionMode,
   WorkSyncEvent
 } from '../../shared/ipc-contract'
+import { discoverCandidatePlanFiles } from './plan-importer'
 
-const MAX_AGENTS_MD_CHARS = 4000
 const MAX_ERROR_LOG_CHARS = 3000
 const MAX_TEXT_FIELD_CHARS = 4000
+const MAX_SPEC_BASELINE_ENTRIES = 100
 
 export interface TaskExecutionEngine {
   onEvent(listener: (event: EngineStreamEvent) => void): () => void
@@ -86,6 +89,12 @@ export interface TaskExecutionServiceOptions {
     commitHash?: string | null
     changedFiles: ChangedFileStat[]
   }) => void
+  importPlanFile?: (
+    projectId: string,
+    relPath: string,
+    options?: { activate?: boolean; autoImported?: boolean }
+  ) => Promise<PlanSyncResult>
+  discoverPlanFiles?: (projectRoot: string) => Promise<CandidatePlanFile[]>
 }
 
 export interface CompileContextPacketInput {
@@ -160,14 +169,104 @@ function getStringArrayField(meta: Record<string, unknown>, key: string): string
     .map((entry) => entry.trim())
 }
 
-async function readAgentsGuideSafely(projectRoot: string): Promise<string | null> {
+async function hasAgentsGuideFile(projectRoot: string): Promise<boolean> {
   try {
-    const raw = await readFile(join(projectRoot, 'AGENTS.md'), 'utf8')
-    const trimmed = raw.trim()
-    if (!trimmed) return null
-    return truncateText(trimmed, MAX_AGENTS_MD_CHARS)
+    await access(join(projectRoot, 'AGENTS.md'))
+    return true
   } catch {
+    return false
+  }
+}
+
+function normalizeCandidatePath(relPath: string): string {
+  return relPath.trim().replaceAll('\\', '/').replace(/^\.\//, '')
+}
+
+function parseBaselineMap(value: unknown): Record<string, number> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return null
+  }
+  const out: Record<string, number> = {}
+  for (const [rawKey, rawVal] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof rawVal === 'number' && Number.isFinite(rawVal)) {
+      out[normalizeCandidatePath(rawKey)] = rawVal
+    }
+  }
+  return out
+}
+
+export function selectNewlyGeneratedSpecPlan(
+  candidates: readonly CandidatePlanFile[],
+  context: {
+    changedFiles?: readonly ChangedFileStat[]
+    baseline?: Record<string, number> | null
+    startedAt?: number | null
+  }
+): CandidatePlanFile | null {
+  const active = candidates.filter((c) => !c.isArchived)
+  if (active.length === 0) return null
+
+  const changedSet = new Set(
+    (context.changedFiles ?? []).map((f) => normalizeCandidatePath(f.path)).filter(Boolean)
+  )
+  const baseline = context.baseline ?? null
+  const startedAt = typeof context.startedAt === 'number' && Number.isFinite(context.startedAt)
+    ? context.startedAt
+    : null
+
+  const matches: CandidatePlanFile[] = []
+  for (const candidate of active) {
+    const rel = normalizeCandidatePath(candidate.relPath)
+    const bundlePaths = [
+      rel,
+      candidate.bundle?.specPath ? normalizeCandidatePath(candidate.bundle.specPath) : '',
+      candidate.bundle?.implPath ? normalizeCandidatePath(candidate.bundle.implPath) : '',
+      candidate.bundle?.acceptPath ? normalizeCandidatePath(candidate.bundle.acceptPath) : ''
+    ].filter(Boolean)
+
+    const hitChanged = bundlePaths.some((p) => changedSet.has(p))
+    const hitBaseline =
+      baseline !== null
+        ? !(rel in baseline) || Math.floor(candidate.mtimeMs) > baseline[rel]! + 10
+        : startedAt !== null && candidate.mtimeMs >= startedAt - 2000
+
+    if (hitChanged || hitBaseline) {
+      matches.push(candidate)
+    }
+  }
+
+  if (matches.length === 0) return null
+
+  matches.sort((a, b) => {
+    const aTriad = a.tier === 'triad' ? 0 : 1
+    const bTriad = b.tier === 'triad' ? 0 : 1
+    if (aTriad !== bTriad) return aTriad - bTriad
+
+    const aCoding = normalizeCandidatePath(a.relPath).startsWith('.coding/plans/') ? 0 : 1
+    const bCoding = normalizeCandidatePath(b.relPath).startsWith('.coding/plans/') ? 0 : 1
+    if (aCoding !== bCoding) return aCoding - bCoding
+
+    if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs
+    return a.relPath.localeCompare(b.relPath)
+  })
+
+  return matches[0] ?? null
+}
+
+function buildDefaultExecutionDisplayText(
+  workItem: WorkItemRecord,
+  mode: WorkExecutionMode
+): string {
+  switch (mode) {
+    case 'fix_bug':
+      return `修复缺陷 [${workItem.code}] ${workItem.title}`
+    case 'decompose_plan':
+      return `拆解规划 [${workItem.code}] ${workItem.title}`
+    case 'plan_preflight':
+      return `只读预检 [${workItem.code}] ${workItem.title}`
+    case 'implement':
+    default:
+      return `执行任务 [${workItem.code}] ${workItem.title}`
   }
 }
 
@@ -199,7 +298,7 @@ function modeObjectiveText(mode: WorkExecutionMode): string {
 
 /**
  * Compiles a focused, budget-conscious Context Packet prompt for Agent execution,
- * incorporating repo `AGENTS.md` (truncated cleanly), work item details, checklist steps,
+ * incorporating a lightweight `AGENTS.md` pointer, work item details, checklist steps,
  * bug/feature metadata, linked plan path, and any user-supplied extra instruction.
  */
 export async function compileWorkItemContextPacket(
@@ -207,6 +306,29 @@ export async function compileWorkItemContextPacket(
 ): Promise<string> {
   const { projectRoot, projectName, workItem, plan, extraInstruction } = input
   const mode = resolveExecutionMode(workItem, input.mode)
+  const meta = parseMetaObject(workItem.metaJson)
+  const hasAgents = await hasAgentsGuideFile(projectRoot)
+
+  if (getStringField(meta, 'source') === 'slash_spec_draft') {
+    const headerLines = [`# 三件套需求规划: [${workItem.code}] ${workItem.title}`]
+    if (projectName?.trim()) {
+      headerLines.push(`- 工程：${projectName.trim()}`)
+    }
+    if (hasAgents) {
+      headerLines.push('- 仓库规范：如尚未加载，请遵循仓库根目录 `AGENTS.md`。')
+    }
+    const specSections: string[] = [headerLines.join('\n')]
+    if (workItem.descriptionMd.trim()) {
+      specSections.push(
+        `## 需求描述\n${truncateText(workItem.descriptionMd, MAX_TEXT_FIELD_CHARS)}`
+      )
+    }
+    if (extraInstruction?.trim()) {
+      specSections.push(`## 输出要求\n${extraInstruction.trim()}`)
+    }
+    return specSections.join('\n\n')
+  }
+
   const sections: string[] = []
 
   const headerLines = [
@@ -243,7 +365,6 @@ export async function compileWorkItemContextPacket(
     sections.push(`## Checklist Steps\n${stepLines.join('\n')}`)
   }
 
-  const meta = parseMetaObject(workItem.metaJson)
   const metaBlocks: string[] = []
   const severity = getStringField(meta, 'severity')
   const reproSteps = getStringField(meta, 'reproSteps')
@@ -302,9 +423,10 @@ export async function compileWorkItemContextPacket(
     sections.push(`## Metadata\n${metaBlocks.join('\n\n')}`)
   }
 
-  const agentsGuide = await readAgentsGuideSafely(projectRoot)
-  if (agentsGuide) {
-    sections.push(`## Project Guidelines (AGENTS.md)\n${agentsGuide}`)
+  if (hasAgents) {
+    sections.push(
+      '## Project Guidelines\nFollow repository conventions in `AGENTS.md` (repository root) if not already loaded.'
+    )
   }
 
   if (extraInstruction?.trim()) {
@@ -346,6 +468,8 @@ export class TaskExecutionService {
   private readonly planSyncService: TaskExecutionPlanSyncService
   private readonly onWorkEvent: (event: WorkSyncEvent) => void
   private readonly onWorkItemAccepted?: TaskExecutionServiceOptions['onWorkItemAccepted']
+  private readonly importPlanFile?: TaskExecutionServiceOptions['importPlanFile']
+  private readonly discoverPlanFiles: (projectRoot: string) => Promise<CandidatePlanFile[]>
   private readonly offEngine: () => void
   private readonly threadQueues = new Map<string, Promise<void>>()
   private readonly pendingTasks = new Set<Promise<void>>()
@@ -357,6 +481,8 @@ export class TaskExecutionService {
     this.planSyncService = options.planSyncService
     this.onWorkEvent = options.onWorkEvent
     this.onWorkItemAccepted = options.onWorkItemAccepted
+    this.importPlanFile = options.importPlanFile
+    this.discoverPlanFiles = options.discoverPlanFiles ?? ((root) => discoverCandidatePlanFiles(root))
 
     this.offEngine = this.engine.onEvent((event) => {
       if (this.disposed) return
@@ -454,19 +580,68 @@ export class TaskExecutionService {
     if (event.type === 'turn.completed') {
       const meta = parseMetaObject(freshItem.metaJson)
       const wasPlanPreflight = meta.lastExecutionMode === 'plan_preflight'
+      const isSlashSpecDraft = getStringField(meta, 'source') === 'slash_spec_draft'
       if (event.status === 'completed') {
-        if (wasPlanPreflight) {
+        if ('blockedReason' in meta || 'lastError' in meta) {
+          delete meta.blockedReason
+          delete meta.lastError
+          patch.metaJson = JSON.stringify(meta)
+        }
+        if (isSlashSpecDraft) {
+          const candidates = await this.discoverPlanFiles(project.rootPath).catch(() => [])
+          const baseline = parseBaselineMap(meta.specDraftBaseline)
+          const startedAt =
+            typeof meta.specDraftStartedAt === 'number' && Number.isFinite(meta.specDraftStartedAt)
+              ? meta.specDraftStartedAt
+              : null
+          const candidate = selectNewlyGeneratedSpecPlan(candidates, {
+            changedFiles,
+            baseline,
+            startedAt
+          })
+
+          if (candidate && this.importPlanFile) {
+            const normalizedCandidateRel = normalizeCandidatePath(candidate.relPath)
+            const prevImportedSource = getStringField(meta, 'autoImportedSourcePath')
+            const isSameAlreadyImported = Boolean(
+              getStringField(meta, 'autoImportedPlanId') &&
+                prevImportedSource &&
+                normalizeCandidatePath(prevImportedSource) === normalizedCandidateRel
+            )
+            try {
+              const imported = await this.importPlanFile(project.id, candidate.relPath, {
+                activate: true,
+                autoImported: !isSameAlreadyImported
+              })
+              meta.autoImportedPlanId = imported.plan.id
+              meta.autoImportedSourcePath = imported.plan.sourcePath ?? candidate.relPath
+              const nextBaseline = baseline ?? {}
+              nextBaseline[normalizedCandidateRel] = Math.floor(candidate.mtimeMs)
+              meta.specDraftBaseline = nextBaseline
+              patch.status = 'done'
+              patch.completedAt = freshItem.completedAt ?? Date.now()
+              patch.metaJson = JSON.stringify(meta)
+            } catch (err) {
+              meta.lastError =
+                err instanceof Error ? err.message : '自动导入三件套计划失败，请稍后手动导入'
+              patch.metaJson = JSON.stringify(meta)
+              if (freshItem.status === 'in_progress') {
+                patch.status = 'in_review'
+              }
+            }
+          } else if (getStringField(meta, 'autoImportedPlanId')) {
+            patch.status = 'done'
+            patch.completedAt = freshItem.completedAt ?? Date.now()
+          } else if (freshItem.status === 'in_progress') {
+            patch.status = 'planning'
+          }
+        } else if (wasPlanPreflight) {
           meta.planPreflightAt = Date.now()
           delete meta.lastExecutionMode
           patch.metaJson = JSON.stringify(meta)
         } else if (freshItem.status === 'in_progress') {
           patch.status = 'in_review'
           statusToSync = 'in_review'
-        }
-        if ('blockedReason' in meta || 'lastError' in meta) {
-          delete meta.blockedReason
-          delete meta.lastError
-          patch.metaJson = JSON.stringify(meta)
         }
       } else if (wasPlanPreflight) {
         delete meta.lastExecutionMode
@@ -548,7 +723,9 @@ export class TaskExecutionService {
     const mode = resolveExecutionMode(workItem, input.mode)
     const threadKind = resolveThreadKind(workItem, mode)
 
-    const [capturedBaseCommit, compiledPrompt] = await Promise.all([
+    const meta = parseMetaObject(workItem.metaJson)
+    const isSlashSpecDraft = getStringField(meta, 'source') === 'slash_spec_draft'
+    const [capturedBaseCommit, compiledPrompt, existingCandidates] = await Promise.all([
       workItem.baseCommit === null
         ? this.gitService.getHeadCommit(project.rootPath)
         : Promise.resolve(workItem.baseCommit),
@@ -559,7 +736,10 @@ export class TaskExecutionService {
         plan,
         mode,
         extraInstruction: input.extraInstruction
-      })
+      }),
+      isSlashSpecDraft && meta.specDraftBaseline === undefined
+        ? this.discoverPlanFiles(project.rootPath).catch(() => [])
+        : Promise.resolve<CandidatePlanFile[] | null>(null)
     ])
 
     let thread: ThreadRecord | null = null
@@ -592,8 +772,16 @@ export class TaskExecutionService {
     }
 
     const isPlanPreflight = mode === 'plan_preflight' || input.executionMode === 'plan'
-    const meta = parseMetaObject(workItem.metaJson)
     let metaChanged = false
+    if (isSlashSpecDraft && existingCandidates !== null) {
+      const baseline: Record<string, number> = {}
+      for (const cand of existingCandidates.slice(0, MAX_SPEC_BASELINE_ENTRIES)) {
+        baseline[normalizeCandidatePath(cand.relPath)] = Math.floor(cand.mtimeMs)
+      }
+      meta.specDraftBaseline = baseline
+      meta.specDraftStartedAt = Date.now()
+      metaChanged = true
+    }
     if ('blockedReason' in meta) {
       delete meta.blockedReason
       metaChanged = true
@@ -639,9 +827,12 @@ export class TaskExecutionService {
     })
 
     try {
+      const displayText =
+        input.displayText?.trim() || buildDefaultExecutionDisplayText(workItem, mode)
       const turn = await this.engine.sendTurn({
         threadId: thread.id,
         text: compiledPrompt,
+        displayText,
         provider: input.provider,
         modelId: input.modelId,
         effort: input.effort,
@@ -877,6 +1068,7 @@ export class TaskExecutionService {
       const turn = await this.engine.sendTurn({
         threadId: thread.id,
         text: feedbackPrompt,
+        displayText: `审查打回 [${updatedWorkItem.code}]：${feedback}`,
         provider: input.provider,
         modelId: input.modelId,
         effort: input.effort

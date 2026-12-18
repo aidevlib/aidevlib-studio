@@ -6,7 +6,8 @@ import {
   lastTurnOn,
   makeTriadRepoFixture,
   replyOnThread,
-  settle
+  settle,
+  LEGACY_TRIAD_POLICY
 } from './helpers/team-orchestrator-harness'
 
 describe('Attention notifications (AC-26)', () => {
@@ -23,7 +24,7 @@ describe('Attention notifications (AC-26)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false }
     })
     await settle()
     const t1Thread = fx.service.getTeamRun(run.id)!.steps.find((s) => s.id === 'step-t1')!.threadId!

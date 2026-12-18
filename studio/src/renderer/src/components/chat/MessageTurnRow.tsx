@@ -3,6 +3,7 @@ import {
   AlertCircle,
   BookOpen,
   Check,
+  ChevronDown,
   Copy,
   CornerUpLeft,
   Quote,
@@ -31,7 +32,11 @@ import { SubagentRunView } from './SubagentItems'
 import { layoutTurnItems } from './subagent-view-model'
 import { ImageLightbox } from './ImageLightbox'
 import { PROVIDER_DISPLAY_NAMES } from '@/components/icons/ProviderIcons'
-import { formatCompactTokens } from '@/components/composer/context-usage'
+import {
+  computeTurnSpeedMetrics,
+  formatCompactTokens,
+  formatTelemetrySeconds
+} from '@/components/composer/context-usage'
 import { Tooltip } from '@/components/ui/tooltip'
 import { showToast } from '@/components/ui/toast'
 import { openChatLink } from '@/lib/chat-link-router'
@@ -235,6 +240,9 @@ export interface MessageTurnRowProps {
   onStreamingResize?: () => void
 }
 
+const LONG_USER_MESSAGE_MAX_LINES = 12
+const LONG_USER_MESSAGE_MAX_CHARS = 600
+
 const UserTurnRow = memo(function UserTurnRow({
   turn,
   onCopyText,
@@ -245,6 +253,9 @@ const UserTurnRow = memo(function UserTurnRow({
   onReusePrompt: (text: string) => void
 }): React.JSX.Element {
   const [copied, setCopied] = useState(false)
+  const [copiedPrompt, setCopiedPrompt] = useState(false)
+  const [promptOpen, setPromptOpen] = useState(false)
+  const [expanded, setExpanded] = useState(false)
   const [lightboxImage, setLightboxImage] = useState<{
     src: string
     alt: string
@@ -253,6 +264,10 @@ const UserTurnRow = memo(function UserTurnRow({
   } | null>(null)
 
   const text = turn.userText ?? ''
+  const lineCount = text ? text.split(/\r?\n/).length : 0
+  const isLongMessage =
+    lineCount > LONG_USER_MESSAGE_MAX_LINES || text.length > LONG_USER_MESSAGE_MAX_CHARS
+  const promptText = turn.promptText && turn.promptText !== text ? turn.promptText : null
   const images = turn.attachments.filter((a) => a.kind === 'image' && a.base64)
   const files = turn.attachments.filter((a) => a.kind === 'file')
 
@@ -260,6 +275,21 @@ const UserTurnRow = memo(function UserTurnRow({
     onCopyText(text)
     setCopied(true)
     setTimeout(() => setCopied(false), 1500)
+  }
+
+  const handleCopyPrompt = (): void => {
+    if (!promptText) return
+    onCopyText(promptText)
+    setCopiedPrompt(true)
+    setTimeout(() => setCopiedPrompt(false), 1500)
+  }
+
+  const handleOpenLongInCanvas = (): void => {
+    useWorkbenchStore.getState().openArtifactPreview({
+      title: '消息全文',
+      language: 'code',
+      content: text
+    })
   }
 
   return (
@@ -310,8 +340,96 @@ const UserTurnRow = memo(function UserTurnRow({
         </div>
       )}
       {text.length > 0 && (
-        <div className="max-w-[78%] rounded-[22px] bg-[var(--surface-pill)] px-4.5 py-2.5 text-[15px] leading-[1.6] whitespace-pre-wrap text-[var(--text-primary)]">
-          {text}
+        <div className="min-w-0 max-w-[78%] overflow-hidden rounded-[22px] bg-[var(--surface-pill)] text-[var(--text-primary)]">
+          <div
+            className={cn(
+              'relative min-w-0 px-4.5 py-2.5 text-[15px] leading-[1.6] break-words whitespace-pre-wrap [overflow-wrap:anywhere]',
+              isLongMessage && !expanded ? 'max-h-[240px] overflow-hidden' : ''
+            )}
+          >
+            {text}
+            {isLongMessage && !expanded && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute right-0 bottom-0 left-0 h-14 bg-gradient-to-t from-[var(--surface-pill)] via-[var(--surface-pill)]/85 to-transparent"
+              />
+            )}
+          </div>
+          {isLongMessage && (
+            <div className="flex items-center justify-between gap-3 border-t border-[var(--border-whisper)] px-4 py-1.5 text-[11.5px] text-[var(--text-tertiary)]">
+              <span className="truncate tabular-nums">
+                共 {lineCount} 行 · {text.length} 字
+              </span>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleOpenLongInCanvas}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] text-[var(--text-secondary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                >
+                  <BookOpen className="size-3" />
+                  <span>右侧阅读</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setExpanded((v) => !v)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--text-primary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                >
+                  <ChevronDown
+                    className={cn(
+                      'size-3 transition-transform duration-150',
+                      expanded ? 'rotate-180' : ''
+                    )}
+                  />
+                  <span>{expanded ? '收起' : '展开全部'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+      {promptText && (
+        <div className="mt-1.5 flex max-w-[78%] flex-col items-end">
+          <button
+            type="button"
+            onClick={() => setPromptOpen((v) => !v)}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] text-[var(--text-tertiary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-hover)] hover:text-[var(--text-secondary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+          >
+            <ChevronDown
+              className={cn(
+                'size-3 transition-transform duration-150',
+                promptOpen ? 'rotate-180' : ''
+              )}
+            />
+            <span>
+              {promptOpen
+                ? '收起完整指令'
+                : `查看发送给 Agent 的完整指令（${promptText.length} 字）`}
+            </span>
+          </button>
+          {promptOpen && (
+            <div className="mt-1.5 w-full rounded-xl border border-[var(--border-whisper)] bg-[var(--surface-sidebar)] p-3 text-left">
+              <div className="mb-1.5 flex items-center justify-between gap-3">
+                <span className="text-[11px] font-medium text-[var(--text-tertiary)]">
+                  发送给 Agent 的实际上下文指令
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopyPrompt}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-tertiary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+                >
+                  {copiedPrompt ? (
+                    <Check className="size-3 text-emerald-500" />
+                  ) : (
+                    <Copy className="size-3" />
+                  )}
+                  <span>{copiedPrompt ? '已复制' : '复制'}</span>
+                </button>
+              </div>
+              <pre className="thin-scroll max-h-64 overflow-y-auto font-mono text-[12px] leading-[1.55] break-words whitespace-pre-wrap text-[var(--text-secondary)]">
+                {promptText}
+              </pre>
+            </div>
+          )}
         </div>
       )}
       <div className="mt-1 flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-focus-within:opacity-100 group-hover:opacity-100">
@@ -375,6 +493,23 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   const { segments, childrenByParent } = layoutTurnItems(turn.itemIds, (id) => turnItemStore.get(id))
   const durationLabel = formatTurnDuration(turn.durationMs)
   const providerName = turn.provider ? PROVIDER_DISPLAY_NAMES[turn.provider] : null
+  const turnSpeed = computeTurnSpeedMetrics(turn)
+  const speedLabel =
+    turnSpeed.outputTokensPerSec !== null ? `${turnSpeed.outputTokensPerSec} tok/s` : null
+  const speedTooltipParts: string[] = []
+  if (turnSpeed.modelDurationMs !== null) {
+    speedTooltipParts.push(`模型用时 ${formatTelemetrySeconds(turnSpeed.modelDurationMs)}`)
+  }
+  if (turnSpeed.toolDurationMs !== null) {
+    speedTooltipParts.push(`工具 ${formatTelemetrySeconds(turnSpeed.toolDurationMs)}`)
+  }
+  if (turnSpeed.avgTtftMs !== null) {
+    speedTooltipParts.push(`首字 ${formatTelemetrySeconds(turnSpeed.avgTtftMs)}`)
+  }
+  if (turnSpeed.outputTokens > 0) {
+    speedTooltipParts.push(`输出 ${formatCompactTokens(turnSpeed.outputTokens)} tok`)
+  }
+  const speedTooltip = speedTooltipParts.join(' · ')
 
   const hasSelectionQuote = selectionQuote !== null
   useEffect(() => {
@@ -611,11 +746,20 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
               <RotateCcw className="size-3.5" />
             </button>
           </Tooltip>
-          {(providerName || turn.modelId || durationLabel) && (
-            <span className="ml-1.5 text-xs text-[var(--text-tertiary)] tabular-nums">
-              {[providerName, turn.modelId, durationLabel].filter(Boolean).join(' · ')}
-              {turn.status === 'stopped' ? ' · 已停止' : ''}
-            </span>
+          {(providerName || turn.modelId || durationLabel || speedLabel) && (
+            speedTooltip ? (
+              <Tooltip content={speedTooltip}>
+                <span className="ml-1.5 cursor-default text-xs text-[var(--text-tertiary)] tabular-nums">
+                  {[providerName, turn.modelId, durationLabel, speedLabel].filter(Boolean).join(' · ')}
+                  {turn.status === 'stopped' ? ' · 已停止' : ''}
+                </span>
+              </Tooltip>
+            ) : (
+              <span className="ml-1.5 text-xs text-[var(--text-tertiary)] tabular-nums">
+                {[providerName, turn.modelId, durationLabel, speedLabel].filter(Boolean).join(' · ')}
+                {turn.status === 'stopped' ? ' · 已停止' : ''}
+              </span>
+            )
           )}
         </div>
       )}

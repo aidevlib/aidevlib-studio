@@ -6,7 +6,8 @@ import {
   lastTurnOn,
   makeTriadRepoFixture,
   replyOnThread,
-  settle
+  settle,
+  LEGACY_TRIAD_POLICY
 } from './helpers/team-orchestrator-harness'
 
 const TASKS = [
@@ -31,7 +32,7 @@ describe('In-app takeover & handback (AC-15)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false }
     })
     await settle()
     const t1 = fx.service.getTeamRun(run.id)!.steps.find((s) => s.id === 'step-t1')!

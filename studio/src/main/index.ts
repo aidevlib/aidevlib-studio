@@ -7,6 +7,7 @@ import type {
   AppUpdateState,
   BotStreamEvent,
   PmSyncEvent,
+  SubscriptionQuotaSnapshot,
   TeamStreamEvent,
   WorkSyncEvent
 } from '../shared/ipc-contract'
@@ -22,10 +23,19 @@ import {
   getWorkingDiffStats
 } from './services/git-lite-service'
 import { PlanFileSyncService, type PlanSyncRepository } from './services/plan-file-sync'
+import { importPlanFileWithSync } from './services/plan-import-bridge'
 import { PmWorkflowService } from './services/pm-workflow-service'
 import { TaskExecutionService } from './services/task-execution-service'
 import { TeamCollabStore } from './services/team-collab-store'
 import { TeamOrchestratorService } from './services/team-orchestrator-service'
+import {
+  createThreadAttentionService,
+  type ThreadAttentionService
+} from './services/thread-attention-service'
+import {
+  createSubscriptionQuotaService,
+  type SubscriptionQuotaService
+} from './services/subscription-quota/subscription-quota-service'
 import { WorkbenchTerminalService } from './services/terminal-service'
 
 // Isolate user data cleanly from dev-app / orca (while honoring explicit --user-data-dir in tests)
@@ -45,6 +55,8 @@ let pmWorkflowService: PmWorkflowService | null = null
 let botManagerService: BotManagerService | null = null
 let prototypeShareService: PrototypeSharePort | null = null
 let teamOrchestratorService: TeamOrchestratorService | null = null
+let threadAttentionService: ThreadAttentionService | null = null
+let subscriptionQuotaService: SubscriptionQuotaService | null = null
 let appUpdateService: AppUpdateService | null = null
 let unregisterIpc: (() => void) | null = null
 let nativeThemeListener: (() => void) | null = null
@@ -172,6 +184,10 @@ function createMainWindow(theme: 'system' | 'dark' | 'light'): BrowserWindow {
     win.show()
   })
 
+  win.on('focus', () => {
+    threadAttentionService?.onWindowFocused()
+  })
+
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) {
       void shell.openExternal(url)
@@ -279,6 +295,14 @@ void app.whenReady().then(() => {
     }
   }
 
+  const emitQuotaSnapshot = (snapshot: SubscriptionQuotaSnapshot): void => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) {
+        win.webContents.send('quotas:updated', snapshot)
+      }
+    }
+  }
+
   appUpdateService = new AppUpdateService({
     dataDir,
     currentVersion: app.getVersion() || __AIDEVLIB_APP_VERSION__,
@@ -318,6 +342,22 @@ void app.whenReady().then(() => {
     },
     planSyncService,
     onWorkEvent: emitWorkEvent,
+    importPlanFile: (projectId, relPath, options) => {
+      if (!engine || !planSyncService) {
+        return Promise.reject(new Error('Workbench services not initialized'))
+      }
+      return importPlanFileWithSync(
+        {
+          engine,
+          planSyncService,
+          emitWorkEvent,
+          emitPmEvent
+        },
+        projectId,
+        relPath,
+        options
+      )
+    },
     onWorkItemAccepted: ({ workItem, commitHash, changedFiles }) => {
       teamOrchestratorService?.recordExternalDeliveryChangeLog({
         projectId: workItem.projectId,
@@ -382,6 +422,75 @@ void app.whenReady().then(() => {
     }
   })
 
+  subscriptionQuotaService = createSubscriptionQuotaService({
+    engine,
+    onUpdate: emitQuotaSnapshot
+  })
+
+  threadAttentionService = createThreadAttentionService({
+    engine,
+    isWindowFocused: () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
+    isTeamManagedThread: (threadId) => teamOrchestratorService?.isTrackedThread(threadId) ?? false,
+    onBadgeChange: (count) => {
+      try {
+        if (process.platform === 'darwin') {
+          app.dock?.setBadge(count > 0 ? String(count) : '')
+        } else {
+          app.setBadgeCount(count)
+        }
+      } catch {
+        // Ignore platforms without badge support
+      }
+    },
+    onUrgentAttention: () => {
+      const win = mainWindow
+      if (!win || win.isDestroyed() || win.isFocused()) return
+      try {
+        if (process.platform === 'darwin') {
+          app.dock?.bounce('informational')
+        } else {
+          win.flashFrame(true)
+        }
+      } catch {
+        // Ignore unsupported platform APIs
+      }
+    },
+    onStopAttention: () => {
+      const win = mainWindow
+      if (!win || win.isDestroyed()) return
+      if (process.platform !== 'darwin') {
+        try {
+          win.flashFrame(false)
+        } catch {
+          // Ignore
+        }
+      }
+    },
+    onNotify: (notice) => {
+      const win = mainWindow
+      if (!win || win.isDestroyed() || win.isFocused()) return
+      if (!Notification.isSupported()) return
+      const notification = new Notification({
+        title: notice.title,
+        body: notice.body
+      })
+      notification.on('click', () => {
+        const target = mainWindow
+        if (!target || target.isDestroyed()) return
+        if (target.isMinimized()) target.restore()
+        target.show()
+        target.focus()
+        target.webContents.send('workbench:focus-thread', notice.threadId)
+      })
+      notification.show()
+    }
+  })
+
+  subscriptionQuotaService = createSubscriptionQuotaService({
+    engine,
+    onUpdate: emitQuotaSnapshot
+  })
+
   // Watch all existing projects' bound Markdown plan files
   for (const project of engine.listProjects()) {
     void planSyncService.watchProjectPlans(project.id)
@@ -406,6 +515,8 @@ void app.whenReady().then(() => {
     botManagerService,
     prototypeShareService,
     teamOrchestratorService,
+    threadAttentionService,
+    subscriptionQuotaService,
     appUpdateService,
     emitWorkEvent,
     emitPmEvent,
@@ -459,6 +570,14 @@ app.on('before-quit', () => {
     const activeShare = prototypeShareService
     prototypeShareService = null
     void activeShare.dispose()
+  }
+  if (subscriptionQuotaService) {
+    subscriptionQuotaService.dispose()
+    subscriptionQuotaService = null
+  }
+  if (threadAttentionService) {
+    threadAttentionService.dispose()
+    threadAttentionService = null
   }
   if (teamOrchestratorService) {
     teamOrchestratorService.dispose()

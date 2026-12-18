@@ -11,7 +11,8 @@ import {
   lastTurnOn,
   makeTriadRepoFixture,
   replyOnThread,
-  settle
+  settle,
+  LEGACY_TRIAD_POLICY
 } from './helpers/team-orchestrator-harness'
 
 const conclusionOf = (text: string) => pickConclusionDirective(parseWorkerBoardDirectives(text))
@@ -64,7 +65,7 @@ describe('Strict directive mode (AC-03)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, strictDirectives: strict, maxDirectiveNudges: 1 }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, strictDirectives: strict, maxDirectiveNudges: 1 }
     })
     await settle()
     const t1 = fx.service.getTeamRun(run.id)!.steps.find((s) => s.id === 'step-t1')!

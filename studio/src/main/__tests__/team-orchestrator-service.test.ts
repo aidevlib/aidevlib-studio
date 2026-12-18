@@ -142,6 +142,8 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
     const dataDir = makeTempDir()
     const repoDir = makeTempDir()
     const store = new TeamCollabStore(dataDir)
+    // Legacy multi-implementer /team suite (new default collapses into one full-stack implementer)
+    store.upsertProjectSettings({ projectId: 'proj_1', singleImplementer: false })
     const harness = createMockEngine(repoDir)
 
     const teamEvents: TeamStreamEvent[] = []
@@ -499,6 +501,8 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
     const dataDir = makeTempDir()
     const repoDir = makeTempDir()
     const store = new TeamCollabStore(dataDir)
+    // Legacy multi-implementer /team suite (new default collapses into one full-stack implementer)
+    store.upsertProjectSettings({ projectId: 'proj_1', singleImplementer: false })
     const harness = createMockEngine(repoDir)
     const teamEvents: TeamStreamEvent[] = []
 
@@ -601,6 +605,8 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
     const dataDir = makeTempDir()
     const repoDir = makeTempDir()
     const store = new TeamCollabStore(dataDir)
+    // Legacy multi-implementer /team suite (new default collapses into one full-stack implementer)
+    store.upsertProjectSettings({ projectId: 'proj_1', singleImplementer: false })
     const harness = createMockEngine(repoDir)
 
     const diffFiles: ChangedFileStat[] = [
@@ -943,6 +949,8 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
     const dataDir = makeTempDir()
     const repoDir = makeTempDir()
     const store = new TeamCollabStore(dataDir)
+    // Legacy multi-implementer /team suite (new default collapses into one full-stack implementer)
+    store.upsertProjectSettings({ projectId: 'proj_1', singleImplementer: false })
     const harness = createMockEngine(repoDir)
     const workEvents: WorkSyncEvent[] = []
 
@@ -1340,6 +1348,8 @@ describe('P2-C Triad Autopilot & Tiered Blocker Triage Engine', () => {
       planId: plan.id,
       executionMode: 'auto',
       policy: {
+        singleImplementer: false,
+        verifyAccess: 'read_only',
         runPreflight: true,
         autoHealTierA: true,
         maxAutoHealPerStep: 2,
@@ -1544,6 +1554,9 @@ describe('P2-C Triad Autopilot & Tiered Blocker Triage Engine', () => {
       planId: plan.id,
       executionMode: 'auto',
       policy: {
+        singleImplementer: false,
+        verifyAccess: 'read_only',
+        confirmBeforeVerify: true,
         runPreflight: false,
         requireTierBApproval: true
       }

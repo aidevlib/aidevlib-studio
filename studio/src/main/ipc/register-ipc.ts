@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { realpathSync } from 'node:fs'
-import { readFile, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { BrowserWindow, dialog, ipcMain, shell } from 'electron'
@@ -33,7 +33,6 @@ import type {
   ResolveQuestionInput,
   SendTurnInput,
   SpecPackageFilter,
-  SpecPackageStage,
   ThreadKind,
   UpdateBotPatch,
   UpdateMilestonePatch,
@@ -103,6 +102,7 @@ import {
   parsePlanBundle,
   resolveInRepo
 } from '../services/plan-importer'
+import { importPlanFileWithSync } from '../services/plan-import-bridge'
 import type { PrototypeSharePort } from '../../shared/studio-extension-contract'
 import type { AppUpdateService } from '../services/app-update-service'
 import type { BotManagerService } from '../services/bot-manager-service'
@@ -110,6 +110,8 @@ import type { PlanFileSyncService } from '../services/plan-file-sync'
 import type { PmWorkflowService } from '../services/pm-workflow-service'
 import type { TaskExecutionService } from '../services/task-execution-service'
 import type { TeamOrchestratorService } from '../services/team-orchestrator-service'
+import type { ThreadAttentionService } from '../services/thread-attention-service'
+import type { SubscriptionQuotaService } from '../services/subscription-quota/subscription-quota-service'
 import type { WorkbenchTerminalService } from '../services/terminal-service'
 
 export interface RegisterWorkbenchIpcOptions {
@@ -121,6 +123,8 @@ export interface RegisterWorkbenchIpcOptions {
   botManagerService: BotManagerService
   prototypeShareService: PrototypeSharePort | null
   teamOrchestratorService: TeamOrchestratorService
+  threadAttentionService?: ThreadAttentionService
+  subscriptionQuotaService?: SubscriptionQuotaService
   appUpdateService: AppUpdateService
   emitWorkEvent: (event: WorkSyncEvent) => void
   emitPmEvent: (event: PmSyncEvent) => void
@@ -192,6 +196,8 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
     botManagerService,
     prototypeShareService,
     teamOrchestratorService,
+    threadAttentionService,
+    subscriptionQuotaService,
     appUpdateService,
     emitWorkEvent,
     emitPmEvent,
@@ -206,6 +212,11 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
       win.webContents.send('engine:event', event)
     }
   })
+
+  const onActiveThread = (_event: Electron.IpcMainEvent, threadId: string | null): void => {
+    threadAttentionService?.setActiveThread(typeof threadId === 'string' && threadId ? threadId : null)
+  }
+  ipcMain.on('workbench:activeThread', onActiveThread)
 
   ipcMain.handle('workbench:bootstrap', async () => {
     const [projects, preferences, threads, providers, settings] = await Promise.all([
@@ -323,7 +334,10 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
   ipcMain.handle('threads:pin', (_e, threadId: string, pinned: boolean) =>
     engine.pinThread(threadId, pinned)
   )
-  ipcMain.handle('threads:delete', (_e, threadId: string) => engine.deleteThread(threadId))
+  ipcMain.handle('threads:delete', async (_e, threadId: string) => {
+    await engine.deleteThread(threadId)
+    threadAttentionService?.clearThread(threadId)
+  })
   ipcMain.handle('threads:clearContext', (_e, threadId: string) =>
     engine.clearThreadContext(threadId)
   )
@@ -353,6 +367,11 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
   )
   ipcMain.handle('commands:list', (_e, providerId: ProviderId, cwd?: string) =>
     engine.listSlashCommands(providerId, cwd)
+  )
+  ipcMain.handle(
+    'quotas:get',
+    (_e, options?: { forceRefresh?: boolean; providerId?: ProviderId }) =>
+      subscriptionQuotaService?.getQuotas(options)
   )
 
   // Lightweight Git
@@ -472,99 +491,13 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
       projectId: string,
       relPath: string,
       importOptions?: { title?: string; activate?: boolean; syncSpecPackage?: boolean }
-    ): Promise<PlanSyncResult> => {
-      const rawResult = await planSyncService.importPlanFromFile(
+    ): Promise<PlanSyncResult> =>
+      importPlanFileWithSync(
+        { engine, planSyncService, emitWorkEvent, emitPmEvent },
         projectId,
         relPath,
-        importOptions?.title ? { title: importOptions.title } : {}
+        importOptions
       )
-
-      if (importOptions?.activate && rawResult.plan.status !== 'active') {
-        engine.updatePlan(rawResult.plan.id, { status: 'active' })
-      }
-
-      const fullPlan: PlanRecord =
-        engine.getPlan(rawResult.plan.id) ??
-        ({
-          ...rawResult.plan,
-          sortOrder: rawResult.plan.sortOrder ?? 0,
-          createdAt: rawResult.plan.createdAt ?? Date.now(),
-          updatedAt: rawResult.plan.updatedAt ?? Date.now()
-        } satisfies PlanRecord)
-
-      // Link & sync Triad Bundle (spec + impl + accept) with SpecPackage automatically
-      if (importOptions?.syncSpecPackage !== false && fullPlan.sourcePath) {
-        const project = engine.getProject(projectId)
-        if (project) {
-          try {
-            const bundleDoc = await parsePlanBundle(project.rootPath, fullPlan.sourcePath)
-            if (bundleDoc.tier === 'triad' && bundleDoc.bundle) {
-              const implRaw = bundleDoc.bundle.implPath
-                ? await readFile(
-                    resolveInRepo(project.rootPath, bundleDoc.bundle.implPath),
-                    'utf8'
-                  ).catch(() => '')
-                : ''
-              const acceptRaw = bundleDoc.bundle.acceptPath
-                ? await readFile(
-                    resolveInRepo(project.rootPath, bundleDoc.bundle.acceptPath),
-                    'utf8'
-                  ).catch(() => '')
-                : ''
-              const specMd = bundleDoc.specMarkdown ?? ''
-              const stage: SpecPackageStage =
-                bundleDoc.bundle.handoffStatus === 'done'
-                  ? 'archived'
-                  : bundleDoc.bundle.implStatus === 'returned' ||
-                      bundleDoc.bundle.handoffStatus === 'accepting'
-                    ? 'testing'
-                    : bundleDoc.bundle.handoffStatus === 'drafting'
-                      ? 'spec'
-                      : 'implementing'
-
-              const existingSpecs = engine.listSpecPackages(projectId)
-              const matchedSpec = existingSpecs.find(
-                (sp) => sp.planId === fullPlan.id || sp.code === fullPlan.code
-              )
-              const specPackage = matchedSpec
-                ? engine.updateSpecPackage(matchedSpec.id, {
-                    planId: fullPlan.id,
-                    title: fullPlan.title,
-                    summary: fullPlan.goal,
-                    stage,
-                    ...(specMd ? { specMd } : {}),
-                    ...(implRaw ? { planMd: implRaw } : {}),
-                    ...(acceptRaw ? { testMd: acceptRaw } : {})
-                  })
-                : engine.createSpecPackage({
-                    projectId,
-                    planId: fullPlan.id,
-                    code: fullPlan.code,
-                    title: fullPlan.title,
-                    summary: fullPlan.goal,
-                    stage,
-                    specMd,
-                    planMd: implRaw,
-                    testMd: acceptRaw
-                  })
-              if (specPackage) {
-                emitPmEvent({ type: 'spec.updated', projectId, specPackage })
-              }
-            }
-          } catch {
-            // SpecPackage sync is best-effort and must never fail plan import
-          }
-        }
-      }
-
-      await planSyncService.watchProjectPlans(projectId)
-      emitWorkEvent({ type: 'plan.updated', projectId, plan: fullPlan })
-
-      return {
-        ...rawResult,
-        plan: fullPlan
-      }
-    }
   )
 
   ipcMain.handle(
@@ -1219,6 +1152,7 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
   )
 
   return () => {
+    ipcMain.off('workbench:activeThread', onActiveThread)
     offEngine()
   }
 }

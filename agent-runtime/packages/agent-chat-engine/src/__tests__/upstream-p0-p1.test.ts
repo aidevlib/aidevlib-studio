@@ -14,7 +14,7 @@ import {
   resolveAcpLaunchArgs
 } from '../adapters/acp/acp-adapter.js'
 import { parseCodexModelListResult } from '../adapters/codex/codex-app-server-adapter.js'
-import { buildCrossAgentHandoffPrompt } from '../handoff.js'
+import { buildCrossAgentHandoffPrompt, sliceActiveContextTurns } from '../handoff.js'
 import type { TurnItemRecord, TurnRecord } from '../types.js'
 
 function makeUserTurn(seq: number, userText: string): TurnRecord & { items: TurnItemRecord[] } {
@@ -214,6 +214,78 @@ describe('Upstream P0 + P1 integration helpers', () => {
     expect(truncatedPrompt).not.toContain('First question')
   })
 
+  it('excludes turns at or before context_cleared dividers from handoff prompts', () => {
+    const makeClearedDivider = (seq: number): TurnRecord & { items: TurnItemRecord[] } => ({
+      id: `turn-sys-${seq}`,
+      threadId: 'thread-1',
+      seq,
+      role: 'system',
+      provider: 'antigravity',
+      modelId: null,
+      effort: null,
+      status: 'completed',
+      userText: 'context_cleared',
+      attachments: [],
+      durationMs: null,
+      usage: null,
+      createdAt: 1000 + seq,
+      completedAt: 1000 + seq,
+      items: []
+    })
+
+    const clearedTurns = [
+      makeUserTurn(1, 'Old secret prompt before clear'),
+      makeAssistantTurn(2, 'antigravity', [
+        {
+          id: 'item-old',
+          turnId: 'turn-a-2',
+          seq: 1,
+          kind: 'text',
+          status: 'completed',
+          text: 'Old DXAiFlow discussion that must not leak',
+          meta: null,
+          updatedAt: 100
+        }
+      ]),
+      makeClearedDivider(3)
+    ]
+
+    expect(sliceActiveContextTurns(clearedTurns)).toEqual([])
+    expect(
+      buildCrossAgentHandoffPrompt({
+        priorTurns: clearedTurns,
+        currentUserText: '接下来做什么？wf-3b'
+      })
+    ).toBe('接下来做什么？wf-3b')
+
+    const turnsAfterClear = [
+      ...clearedTurns,
+      makeUserTurn(4, 'Fresh turn after clear'),
+      makeAssistantTurn(5, 'claude', [
+        {
+          id: 'item-fresh',
+          turnId: 'turn-a-5',
+          seq: 1,
+          kind: 'text',
+          status: 'completed',
+          text: 'Fresh reply after clear',
+          meta: null,
+          updatedAt: 200
+        }
+      ])
+    ]
+
+    const handoffAfterClear = buildCrossAgentHandoffPrompt({
+      priorTurns: turnsAfterClear,
+      currentUserText: 'Continue on another provider'
+    })
+    expect(handoffAfterClear).toContain('<conversation_handoff>')
+    expect(handoffAfterClear).toContain('Fresh turn after clear')
+    expect(handoffAfterClear).toContain('Fresh reply after clear')
+    expect(handoffAfterClear).not.toContain('Old secret prompt before clear')
+    expect(handoffAfterClear).not.toContain('Old DXAiFlow discussion')
+  })
+
   it('parses user interactive shell env between markers and merges allowlisted vars safely', () => {
     resetUserShellEnvCacheForTest()
     const rawStdout =
@@ -258,5 +330,19 @@ describe('Upstream P0 + P1 integration helpers', () => {
     expect(merged.CUSTOM_FLAG).toBe('1')
     expect(merged.PATH).toContain('/Users/test/maven/bin')
     expect(merged.PATH).toContain('/usr/bin')
+  })
+
+  it('prefers turn.promptText over display userText in cross-agent handoff prompts', () => {
+    const priorTurn: TurnRecord & { items: TurnItemRecord[] } = {
+      ...makeUserTurn(1, '/spec 认证重构'),
+      promptText: '# Detailed Spec Context\nRequirements body for handoff'
+    }
+    const handoff = buildCrossAgentHandoffPrompt({
+      priorTurns: [priorTurn],
+      currentUserText: '继续完善验收标准'
+    })
+    expect(handoff).toContain('# Detailed Spec Context')
+    expect(handoff).toContain('Requirements body for handoff')
+    expect(handoff).not.toContain('User: /spec 认证重构')
   })
 })

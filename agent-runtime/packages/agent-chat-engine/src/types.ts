@@ -835,6 +835,12 @@ export interface TurnUsage {
   cacheCreationInputTokens?: number
   contextTokens?: number
   contextWindow?: number
+  generationDurationMs?: number
+  modelDurationMs?: number
+  toolDurationMs?: number
+  ttftSumMs?: number
+  ttftCount?: number
+  apiSteps?: number
 }
 
 export interface TurnRecord {
@@ -847,6 +853,7 @@ export interface TurnRecord {
   effort: EffortLevel | null
   status: TurnStatus
   userText: string | null
+  promptText?: string | null
   attachments: ChatAttachment[]
   durationMs: number | null
   usage: TurnUsage | null
@@ -1043,6 +1050,7 @@ export type TurnExecutionMode = 'default' | 'plan'
 export interface SendTurnInput {
   threadId: string
   text: string
+  displayText?: string
   attachments?: ChatAttachment[]
   provider?: ProviderId
   modelId?: string | null

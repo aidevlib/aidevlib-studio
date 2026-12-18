@@ -1,6 +1,8 @@
 import { create } from 'zustand'
 import { getPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { useAccountStore } from './account-store'
+import { useTeamStore } from './team-store'
+import { showToast } from '@/components/ui/toast'
 import type {
   AppSettings,
   BackgroundTaskInfo,
@@ -20,7 +22,11 @@ import type {
   TurnItemRecord,
   TurnRecord
 } from '@aidevlib/agent-chat-engine'
-import type { GitStatusSummary } from '@shared/ipc-contract'
+import type {
+  GitStatusSummary,
+  ProviderSubscriptionQuota,
+  SubscriptionQuotaSnapshot
+} from '@shared/ipc-contract'
 import {
   type CopilotContext,
   type ProjectPluginId,
@@ -50,6 +56,11 @@ export const turnItemStore = new KeyedEntityStore<TurnItemRecord>()
 
 export interface TurnShell extends TurnRecord {
   itemIds: string[]
+}
+
+export interface UnreadThreadBadge {
+  kind: 'completed' | 'failed'
+  at: number
 }
 
 export type PreviewTarget =
@@ -106,6 +117,9 @@ interface WorkbenchState {
   providers: ProviderProbeInfo[]
   modelsByProvider: Partial<Record<ProviderId, ModelOption[]>>
   loadingModelsByProvider: Partial<Record<ProviderId, boolean>>
+  subscriptionQuotas: Partial<Record<ProviderId, ProviderSubscriptionQuota>>
+  quotasLoading: boolean
+  quotasLoadingProviderId: ProviderId | null
   gitStatusByProject: Record<string, GitStatusSummary>
   settings: AppSettings
 
@@ -119,6 +133,7 @@ interface WorkbenchState {
   threadLiveActivity: Record<string, ThreadLiveActivity>
   pendingApprovalThreads: Record<string, number>
   pendingQuestionThreads: Record<string, number>
+  unreadThreads: Record<string, UnreadThreadBadge>
   /** Live background tasks (e.g. subagents) of each thread's running turn; replaced on every update. */
   backgroundTasksByThread: Record<string, BackgroundTaskInfo[]>
 
@@ -185,8 +200,13 @@ interface WorkbenchState {
   renameThread: (threadId: string, title: string) => Promise<void>
   pinThread: (threadId: string, pinned: boolean) => Promise<void>
   deleteThread: (threadId: string) => Promise<void>
+  markThreadRead: (threadId: string) => void
 
-  sendTurn: (text: string, attachments?: ChatAttachment[]) => Promise<void>
+  sendTurn: (
+    text: string,
+    attachments?: ChatAttachment[],
+    displayText?: string
+  ) => Promise<void>
   stopActiveTurn: () => Promise<void>
   stopBackgroundTask: (threadId: string, taskId: string) => Promise<boolean>
   clearActiveThreadContext: () => Promise<ClearThreadContextResult>
@@ -195,6 +215,11 @@ interface WorkbenchState {
   regenerateTurn: (assistantTurnId: string) => Promise<void>
 
   refreshProviders: () => Promise<void>
+  applyQuotaSnapshot: (snapshot: SubscriptionQuotaSnapshot) => void
+  refreshSubscriptionQuotas: (options?: {
+    forceRefresh?: boolean
+    providerId?: ProviderId
+  }) => Promise<void>
   ensureProviderModels: (providerId: ProviderId) => Promise<ModelOption[]>
   refreshGitStatus: (projectId: string) => Promise<void>
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>
@@ -637,6 +662,29 @@ async function findReusableEmptyChatThread(
   return null
 }
 
+function isActiveTeamManagedThread(threadId: string): boolean {
+  const runs = Object.values(useTeamStore.getState().runsById)
+  return runs.some(
+    (run) =>
+      (run.status === 'planning' ||
+        run.status === 'running' ||
+        run.status === 'awaiting_approval' ||
+        run.status === 'awaiting_manual') &&
+      (run.coordinatorThreadId === threadId || run.steps.some((step) => step.threadId === threadId))
+  )
+}
+
+function isWindowCurrentlyFocused(): boolean {
+  return typeof document === 'undefined' ? true : document.hasFocus()
+}
+
+function isThreadVisibleInChat(
+  state: Pick<WorkbenchState, 'activeThreadId' | 'commandCenterOpen' | 'prototypeStudioOpen'>,
+  threadId: string
+): boolean {
+  return !state.commandCenterOpen && !state.prototypeStudioOpen && state.activeThreadId === threadId
+}
+
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   bootstrapped: false,
   platform: 'darwin',
@@ -649,6 +697,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   providers: [],
   modelsByProvider: {},
   loadingModelsByProvider: {},
+  subscriptionQuotas: {},
+  quotasLoading: false,
+  quotasLoadingProviderId: null,
   gitStatusByProject: {},
   settings: DEFAULT_SETTINGS,
 
@@ -662,6 +713,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   threadLiveActivity: {},
   pendingApprovalThreads: {},
   pendingQuestionThreads: {},
+  unreadThreads: {},
   backgroundTasksByThread: {},
 
   sidebarOpen: true,
@@ -874,17 +926,23 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       await get().openPrototypeByThreadId(thread.projectId, thread.id)
       return
     }
-    set((s) => ({
-      activeThreadId: threadId,
-      activeProjectId: thread.projectId,
-      ...withExpandedProject(s.expandedProjects, thread.projectId),
-      ...(thread.projectId === null ? generalChatReset(s) : {}),
-      ...(options?.preserveRoleReturn ? {} : { roleReturnThreadId: null }),
-      prototypeStudioOpen: false,
-      activePrototypeIdForStudio: null,
-      commandCenterOpen: false,
-      transcriptLoading: true
-    }))
+    set((s) => {
+      const nextUnread = s.unreadThreads[threadId]
+        ? Object.fromEntries(Object.entries(s.unreadThreads).filter(([id]) => id !== threadId))
+        : s.unreadThreads
+      return {
+        activeThreadId: threadId,
+        activeProjectId: thread.projectId,
+        ...withExpandedProject(s.expandedProjects, thread.projectId),
+        ...(thread.projectId === null ? generalChatReset(s) : {}),
+        ...(options?.preserveRoleReturn ? {} : { roleReturnThreadId: null }),
+        prototypeStudioOpen: false,
+        activePrototypeIdForStudio: null,
+        commandCenterOpen: false,
+        unreadThreads: nextUnread,
+        transcriptLoading: true
+      }
+    })
     void get().ensureProviderModels(thread.provider)
     const transcript = await window.workbenchApi.getThreadTranscript(threadId)
     const fetchedTurnCount = transcript ? transcript.turns.length : 0
@@ -1173,9 +1231,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       set((s) => {
         const nextTurnCountByThread = { ...s.turnCountByThread }
         delete nextTurnCountByThread[threadId]
+        const nextUnread = { ...s.unreadThreads }
+        delete nextUnread[threadId]
+        const nextApprovals = { ...s.pendingApprovalThreads }
+        delete nextApprovals[threadId]
+        const nextQuestions = { ...s.pendingQuestionThreads }
+        delete nextQuestions[threadId]
         return {
           threads: nextThreads,
           turnCountByThread: nextTurnCountByThread,
+          unreadThreads: nextUnread,
+          pendingApprovalThreads: nextApprovals,
+          pendingQuestionThreads: nextQuestions,
           composerDraftsByKey: nextDrafts
         }
       })
@@ -1185,9 +1252,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set((s) => {
       const nextTurnCountByThread = { ...s.turnCountByThread }
       delete nextTurnCountByThread[threadId]
+      const nextUnread = { ...s.unreadThreads }
+      delete nextUnread[threadId]
+      const nextApprovals = { ...s.pendingApprovalThreads }
+      delete nextApprovals[threadId]
+      const nextQuestions = { ...s.pendingQuestionThreads }
+      delete nextQuestions[threadId]
       return {
         threads: nextThreads,
         turnCountByThread: nextTurnCountByThread,
+        unreadThreads: nextUnread,
+        pendingApprovalThreads: nextApprovals,
+        pendingQuestionThreads: nextQuestions,
         composerDraftsByKey: nextDrafts,
         activeThreadId: sibling?.id ?? null,
         activeTurns: []
@@ -1198,7 +1274,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  sendTurn: async (text, attachments = []) => {
+  markThreadRead: (threadId) => {
+    set((s) => {
+      if (!s.unreadThreads[threadId]) return s
+      const nextUnread = { ...s.unreadThreads }
+      delete nextUnread[threadId]
+      return { unreadThreads: nextUnread }
+    })
+  },
+
+  sendTurn: async (text, attachments = [], displayText) => {
     const trimmed = text.trim()
     if (!trimmed && attachments.length === 0) return
 
@@ -1229,9 +1314,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const effectivePermissionMode: PermissionMode =
       thread?.permissionMode ?? draftPerm ?? projectPref?.permissionMode ?? settings.defaultPermissionMode ?? 'auto'
 
+    const trimmedDisplay = displayText?.trim()
     await window.workbenchApi.sendTurn({
       threadId: activeThreadId,
       text: trimmed,
+      ...(trimmedDisplay ? { displayText: trimmedDisplay } : {}),
       attachments,
       provider: thread?.provider,
       modelId: thread?.modelId,
@@ -1290,14 +1377,47 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const idx = activeTurns.findIndex((t) => t.id === assistantTurnId)
     if (idx <= 0) return
     const prevUserTurn = activeTurns[idx - 1]
-    if (prevUserTurn?.role === 'user' && prevUserTurn.userText) {
-      await get().sendTurn(prevUserTurn.userText, prevUserTurn.attachments)
+    if (prevUserTurn?.role === 'user') {
+      const resendText = prevUserTurn.promptText || prevUserTurn.userText
+      if (resendText) {
+        const displayText =
+          prevUserTurn.promptText && prevUserTurn.userText && prevUserTurn.userText !== prevUserTurn.promptText
+            ? prevUserTurn.userText
+            : undefined
+        await get().sendTurn(resendText, prevUserTurn.attachments, displayText)
+      }
     }
   },
 
   refreshProviders: async () => {
     const providers = await window.workbenchApi.probeProviders(true)
     set({ providers })
+  },
+
+  applyQuotaSnapshot: (snapshot) => {
+    set({ subscriptionQuotas: snapshot.providers })
+  },
+
+  refreshSubscriptionQuotas: async (options) => {
+    const fetcher = window.workbenchApi?.getSubscriptionQuotas
+    if (!fetcher) return
+    set({
+      quotasLoading: true,
+      quotasLoadingProviderId: options?.providerId ?? null
+    })
+    try {
+      const snapshot = await fetcher(options)
+      if (snapshot?.providers) {
+        set({ subscriptionQuotas: snapshot.providers })
+      }
+    } catch {
+      // Non-fatal: keep existing cached quota snapshot
+    } finally {
+      set({
+        quotasLoading: false,
+        quotasLoadingProviderId: null
+      })
+    }
   },
 
   ensureProviderModels: async (providerId) => {
@@ -1999,8 +2119,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           const nextActivity = mergeThreadLiveActivity(s.threadLiveActivity[event.threadId], {
             pose: 'thinking'
           })
+          const nextUnread = s.unreadThreads[event.threadId]
+            ? Object.fromEntries(
+                Object.entries(s.unreadThreads).filter(([id]) => id !== event.threadId)
+              )
+            : s.unreadThreads
           return {
             runningThreads: { ...s.runningThreads, [event.threadId]: true },
+            unreadThreads: nextUnread,
             ...(nextActivity
               ? {
                   threadLiveActivity: {
@@ -2092,6 +2218,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             activeTurns: nextTurns
           }
         })
+        if (
+          isWindowCurrentlyFocused() &&
+          !isThreadVisibleInChat(get(), event.threadId) &&
+          !isActiveTeamManagedThread(event.threadId)
+        ) {
+          const threadTitle =
+            get().threads.find((t) => t.id === event.threadId)?.title?.trim() || '对话'
+          showToast(`「${threadTitle}」需要你的审批`, 'warning', {
+            durationMs: 5000,
+            action: {
+              label: '前往处理',
+              onClick: () => void get().selectThread(event.threadId)
+            }
+          })
+        }
         return
       }
 
@@ -2139,6 +2280,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             activeTurns: nextTurns
           }
         })
+        if (
+          isWindowCurrentlyFocused() &&
+          !isThreadVisibleInChat(get(), event.threadId) &&
+          !isActiveTeamManagedThread(event.threadId)
+        ) {
+          const threadTitle =
+            get().threads.find((t) => t.id === event.threadId)?.title?.trim() || '对话'
+          showToast(`「${threadTitle}」等待你的回答`, 'warning', {
+            durationMs: 5000,
+            action: {
+              label: '前往回答',
+              onClick: () => void get().selectThread(event.threadId)
+            }
+          })
+        }
         return
       }
 
@@ -2205,12 +2361,26 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
 
       case 'turn.completed': {
+        const isTeamThread = isActiveTeamManagedThread(event.threadId)
+        const focused = isWindowCurrentlyFocused()
+        const visibleNow = isThreadVisibleInChat(get(), event.threadId)
+        const shouldMarkUnread =
+          event.status === 'completed' && !isTeamThread && (!focused || !visibleNow)
+
         set((s) => {
           const nextRunning = { ...s.runningThreads }
           delete nextRunning[event.threadId]
           const settled = settleThreadLiveActivity(s.threadLiveActivity[event.threadId], 'resting')
+          const nextPendingApprovals = { ...s.pendingApprovalThreads }
+          delete nextPendingApprovals[event.threadId]
           const nextPendingQuestions = { ...s.pendingQuestionThreads }
           delete nextPendingQuestions[event.threadId]
+          const nextUnread = shouldMarkUnread
+            ? {
+                ...s.unreadThreads,
+                [event.threadId]: { kind: 'completed' as const, at: Date.now() }
+              }
+            : s.unreadThreads
           return {
             runningThreads: nextRunning,
             ...(settled
@@ -2221,7 +2391,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                   }
                 }
               : {}),
+            pendingApprovalThreads: nextPendingApprovals,
             pendingQuestionThreads: nextPendingQuestions,
+            unreadThreads: nextUnread,
             ...(s.activeThreadId === event.threadId
               ? {
                   activeTurns: s.activeTurns.map((t) =>
@@ -2239,6 +2411,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               : {})
           }
         })
+        if (shouldMarkUnread && focused) {
+          const threadTitle =
+            get().threads.find((t) => t.id === event.threadId)?.title?.trim() || '对话'
+          showToast(`「${threadTitle}」已处理完成`, 'success', {
+            durationMs: 3000,
+            action: {
+              label: '查看',
+              onClick: () => void get().selectThread(event.threadId)
+            }
+          })
+        }
         // Refresh git status softly after assistant completes a turn (in case files changed)
         const thread = get().threads.find((t) => t.id === event.threadId)
         if (thread?.projectId) {
@@ -2248,12 +2431,25 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
 
       case 'turn.failed': {
+        const isTeamThread = isActiveTeamManagedThread(event.threadId)
+        const focused = isWindowCurrentlyFocused()
+        const visibleNow = isThreadVisibleInChat(get(), event.threadId)
+        const shouldMarkUnread = !isTeamThread && (!focused || !visibleNow)
+
         set((s) => {
           const nextRunning = { ...s.runningThreads }
           delete nextRunning[event.threadId]
           const settled = settleThreadLiveActivity(s.threadLiveActivity[event.threadId], 'blocked')
+          const nextPendingApprovals = { ...s.pendingApprovalThreads }
+          delete nextPendingApprovals[event.threadId]
           const nextPendingQuestions = { ...s.pendingQuestionThreads }
           delete nextPendingQuestions[event.threadId]
+          const nextUnread = shouldMarkUnread
+            ? {
+                ...s.unreadThreads,
+                [event.threadId]: { kind: 'failed' as const, at: Date.now() }
+              }
+            : s.unreadThreads
           return {
             runningThreads: nextRunning,
             ...(settled
@@ -2264,7 +2460,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                   }
                 }
               : {}),
+            pendingApprovalThreads: nextPendingApprovals,
             pendingQuestionThreads: nextPendingQuestions,
+            unreadThreads: nextUnread,
             ...(s.activeThreadId === event.threadId
               ? {
                   activeTurns: s.activeTurns.map((t) =>
@@ -2274,6 +2472,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               : {})
           }
         })
+        if (shouldMarkUnread && focused) {
+          const threadTitle =
+            get().threads.find((t) => t.id === event.threadId)?.title?.trim() || '对话'
+          showToast(`「${threadTitle}」执行失败`, 'error', {
+            durationMs: 5000,
+            action: {
+              label: '查看',
+              onClick: () => void get().selectThread(event.threadId)
+            }
+          })
+        }
       }
     }
   }

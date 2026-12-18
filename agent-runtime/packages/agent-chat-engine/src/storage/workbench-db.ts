@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS turns (
   effort TEXT,
   status TEXT NOT NULL,
   user_text TEXT,
+  prompt_text TEXT,
   attachments_json TEXT,
   duration_ms INTEGER,
   usage_json TEXT,
@@ -624,6 +625,7 @@ export class WorkbenchDb {
     this.migrateSchemaV3()
     this.migrateSchemaV4()
     this.migrateSchemaV5()
+    this.migrateSchemaV6()
   }
 
   private withTransaction<T>(fn: () => T): T {
@@ -756,6 +758,21 @@ export class WorkbenchDb {
         | undefined
       if (Number(versionRow?.user_version ?? 0) < 5) {
         this.db.exec('PRAGMA user_version = 5;')
+      }
+    })
+  }
+
+  private migrateSchemaV6(): void {
+    this.withTransaction(() => {
+      if (!this.hasColumn('turns', 'prompt_text')) {
+        this.db.exec(`ALTER TABLE turns ADD COLUMN prompt_text TEXT;`)
+      }
+
+      const versionRow = this.db.prepare('PRAGMA user_version;').get() as
+        | { user_version?: number }
+        | undefined
+      if (Number(versionRow?.user_version ?? 0) < 6) {
+        this.db.exec('PRAGMA user_version = 6;')
       }
     })
   }
@@ -1238,6 +1255,7 @@ export class WorkbenchDb {
     effort: EffortLevel | null
     status: TurnStatus
     userText?: string | null
+    promptText?: string | null
     attachments?: ChatAttachment[]
     usage?: TurnUsage | null
   }): TurnRecord {
@@ -1249,12 +1267,13 @@ export class WorkbenchDb {
     const seq = (seqRow?.max_seq ?? 0) + 1
     const attachments = input.attachments ?? []
     const usage = input.usage ?? null
+    const promptText = input.promptText ?? null
     this.db
       .prepare(
         `INSERT INTO turns (
            id, thread_id, seq, role, provider, model_id, effort, status,
-           user_text, attachments_json, duration_ms, usage_json, created_at, completed_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
+           user_text, prompt_text, attachments_json, duration_ms, usage_json, created_at, completed_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`
       )
       .run(
         id,
@@ -1266,6 +1285,7 @@ export class WorkbenchDb {
         input.effort,
         input.status,
         input.userText ?? null,
+        promptText,
         attachments.length > 0 ? JSON.stringify(attachments) : null,
         usage ? JSON.stringify(usage) : null,
         now,
@@ -1282,6 +1302,7 @@ export class WorkbenchDb {
       effort: input.effort,
       status: input.status,
       userText: input.userText ?? null,
+      promptText,
       attachments,
       durationMs: null,
       usage,
@@ -4041,6 +4062,7 @@ export class WorkbenchDb {
       effort: typeof row.effort === 'string' ? (row.effort as EffortLevel) : null,
       status: row.status as TurnStatus,
       userText: typeof row.user_text === 'string' ? row.user_text : null,
+      promptText: typeof row.prompt_text === 'string' ? row.prompt_text : null,
       attachments: parseJson<ChatAttachment[]>(row.attachments_json, []),
       durationMs: typeof row.duration_ms === 'number' ? row.duration_ms : null,
       usage: parseJson<TurnUsage | null>(row.usage_json, null),

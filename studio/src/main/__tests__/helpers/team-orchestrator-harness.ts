@@ -587,3 +587,14 @@ export function createTriadService(
   })
   return { service, store, planId: plan.id, acceptWrites, syncCalls, commandCalls, attention, diff }
 }
+
+/**
+ * Legacy multi-step triad configuration (per-task implementers, read-only tester, verify gate).
+ * New defaults run ONE full-stack implementer + executable tester; suites covering the legacy
+ * mechanics opt back in explicitly.
+ */
+export const LEGACY_TRIAD_POLICY = {
+  singleImplementer: false,
+  verifyAccess: 'read_only' as const,
+  confirmBeforeVerify: true
+}

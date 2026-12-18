@@ -208,6 +208,7 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
   const runningThreads = useWorkbenchStore((s) => s.runningThreads)
   const pendingApprovalThreads = useWorkbenchStore((s) => s.pendingApprovalThreads)
   const pendingQuestionThreads = useWorkbenchStore((s) => s.pendingQuestionThreads)
+  const unreadThreads = useWorkbenchStore((s) => s.unreadThreads)
   const composerDraftsByKey = useWorkbenchStore((s) => s.composerDraftsByKey)
   const projectsSectionOpen = useWorkbenchStore((s) => s.projectsSectionOpen)
   const expandedProjects = useWorkbenchStore((s) => s.expandedProjects)
@@ -411,9 +412,10 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
       isRunning={Boolean(runningThreads[thread.id]) || teamStatusByThread.runningSet.has(thread.id)}
       waitingApproval={
         (pendingApprovalThreads[thread.id] ?? 0) > 0 ||
-        (pendingQuestionThreads[thread.id] ?? 0) > 0 ||
         teamStatusByThread.attentionSet.has(thread.id)
       }
+      waitingQuestion={(pendingQuestionThreads[thread.id] ?? 0) > 0}
+      unreadStatus={unreadThreads[thread.id]?.kind ?? null}
       hasDraft={Boolean(
         (composerDraftsByKey[thread.id]?.text ?? '').trim() ||
           (composerDraftsByKey[thread.id]?.attachments.length ?? 0) > 0
@@ -682,12 +684,17 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
                 const sidebarEntries = buildProjectSidebarEntries(projectPrototypes, projectThreads)
                 const branch = gitStatusByProject[project.id]?.branch
                 const hasPendingApproval =
-                  projectThreads.some(
-                    (t) =>
-                      (pendingApprovalThreads[t.id] ?? 0) > 0 ||
-                      (pendingQuestionThreads[t.id] ?? 0) > 0
-                  ) ||
+                  projectThreads.some((t) => (pendingApprovalThreads[t.id] ?? 0) > 0) ||
                   teamStatusByProject.attentionSet.has(project.id)
+                const hasPendingQuestion = projectThreads.some(
+                  (t) => (pendingQuestionThreads[t.id] ?? 0) > 0
+                )
+                const hasUnreadFailed = projectThreads.some(
+                  (t) => unreadThreads[t.id]?.kind === 'failed'
+                )
+                const hasUnreadCompleted = projectThreads.some(
+                  (t) => unreadThreads[t.id]?.kind === 'completed'
+                )
                 const hasRunning =
                   projectThreads.some((t) => Boolean(runningThreads[t.id])) ||
                   projectPrototypes.some((p) => isPrototypeRunning(p)) ||
@@ -752,11 +759,26 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
                               aria-label="存在待审批操作"
                               className="size-2 shrink-0 animate-pulse rounded-full bg-amber-500"
                             />
+                          ) : hasPendingQuestion ? (
+                            <span
+                              aria-label="存在待回答提问"
+                              className="size-2 shrink-0 animate-pulse rounded-full bg-violet-500"
+                            />
+                          ) : hasUnreadFailed ? (
+                            <span
+                              aria-label="存在执行失败对话"
+                              className="size-2 shrink-0 rounded-full bg-red-500"
+                            />
                           ) : hasRunning ? (
                             <Loader2
                               aria-label="对话处理中"
                               className="size-3 shrink-0 animate-spin text-blue-500"
                               strokeWidth={2}
+                            />
+                          ) : hasUnreadCompleted ? (
+                            <span
+                              aria-label="存在已完成对话"
+                              className="size-2 shrink-0 rounded-full bg-emerald-500"
                             />
                           ) : null)}
                       </button>

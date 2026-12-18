@@ -5,7 +5,8 @@ import {
   createTriadService,
   makeTriadRepoFixture,
   replyOnThread,
-  settle
+  settle,
+  LEGACY_TRIAD_POLICY
 } from './helpers/team-orchestrator-harness'
 
 const SINGLE_TASK = ['- [ ] **T1** Core Auth', '  - 修改：`apps/server/src/auth.ts`', '  - 冒烟：AC-01']
@@ -23,7 +24,7 @@ describe('Verify gate before tester (AC-05 – AC-08)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, ...policy }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, ...policy }
     })
     await settle()
     const t1 = fx.service.getTeamRun(run.id)!.steps.find((s) => s.id === 'step-t1')!

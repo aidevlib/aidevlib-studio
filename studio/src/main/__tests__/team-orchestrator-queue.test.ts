@@ -8,7 +8,8 @@ import {
   replyOnThread,
   settle,
   type MockEngineHarness,
-  type TriadServiceFixture
+  type TriadServiceFixture,
+  LEGACY_TRIAD_POLICY
 } from './helpers/team-orchestrator-harness'
 
 const PARALLEL_TASKS = [
@@ -39,7 +40,7 @@ describe('Blocker & approval queues (AC-19, AC-20)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, autoHealTierA: true, confirmBeforeVerify: true }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, autoHealTierA: true, confirmBeforeVerify: true }
     })
     await settle()
     const live = fx.service.getTeamRun(run.id)!

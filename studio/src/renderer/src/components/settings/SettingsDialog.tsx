@@ -39,6 +39,11 @@ import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { showToast } from '@/components/ui/toast'
 import { PROVIDER_DISPLAY_NAMES, ProviderIcon } from '@/components/icons/ProviderIcons'
+import {
+  formatQuotaPlanLabel,
+  isSubscribedQuotaVisible,
+  QuotaWindowsList
+} from '@/components/quota/SubscriptionQuotaDisplay'
 import { StreamingMarkdown } from '@/components/markdown/StreamingMarkdown'
 import {
   BrandLogo,
@@ -159,6 +164,10 @@ export function SettingsDialog(): React.JSX.Element {
   const setFocusProvider = useWorkbenchStore((s) => s.setSettingsFocusProvider)
   const settings = useWorkbenchStore((s) => s.settings)
   const providers = useWorkbenchStore((s) => s.providers)
+  const subscriptionQuotas = useWorkbenchStore((s) => s.subscriptionQuotas)
+  const quotasLoading = useWorkbenchStore((s) => s.quotasLoading)
+  const quotasLoadingProviderId = useWorkbenchStore((s) => s.quotasLoadingProviderId)
+  const refreshSubscriptionQuotas = useWorkbenchStore((s) => s.refreshSubscriptionQuotas)
   const platform = useWorkbenchStore((s) => s.platform)
   const dataDir = useWorkbenchStore((s) => s.dataDir)
   const updateSettings = useWorkbenchStore((s) => s.updateSettings)
@@ -189,6 +198,12 @@ export function SettingsDialog(): React.JSX.Element {
       void loadReleaseNotes(false)
     }
   }, [open, section, notesLoaded, loadReleaseNotes])
+
+  useEffect(() => {
+    if (open && section === 'providers') {
+      void refreshSubscriptionQuotas()
+    }
+  }, [open, section, refreshSubscriptionQuotas])
 
   const latestReleaseEntry = releaseNotes[0] ?? null
 
@@ -294,6 +309,7 @@ export function SettingsDialog(): React.JSX.Element {
     setProbingProviderId(targetId ?? null)
     try {
       await refreshProviders()
+      void refreshSubscriptionQuotas({ forceRefresh: true, ...(targetId ? { providerId: targetId } : {}) })
       const latest = useWorkbenchStore.getState().providers
       if (targetId) {
         const probe = latest.find((p) => p.id === targetId)
@@ -677,15 +693,31 @@ export function SettingsDialog(): React.JSX.Element {
                         已就绪 {installedCount} · 未安装 {Math.max(0, totalCount - installedCount)}
                       </span>
                     </div>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={probing}
-                      onClick={() => void handleRefreshProviders()}
-                    >
-                      <RefreshCw className={cn('size-3.5', probing && !probingProviderId && 'animate-spin')} />
-                      重新探测
-                    </Button>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={quotasLoading}
+                        onClick={() => void refreshSubscriptionQuotas({ forceRefresh: true })}
+                      >
+                        <RefreshCw
+                          className={cn(
+                            'size-3.5',
+                            quotasLoading && !quotasLoadingProviderId && 'animate-spin'
+                          )}
+                        />
+                        刷新额度
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={probing}
+                        onClick={() => void handleRefreshProviders()}
+                      >
+                        <RefreshCw className={cn('size-3.5', probing && !probingProviderId && 'animate-spin')} />
+                        重新探测
+                      </Button>
+                    </div>
                   </div>
 
                   <div className="flex flex-col divide-y divide-[var(--border-whisper)]">
@@ -694,6 +726,14 @@ export function SettingsDialog(): React.JSX.Element {
                       const platformCommand = getPlatformInstallCommand(probe.id, platform)
                       const isExpanded = !probe.installed && expandedInstallId === probe.id
                       const isProbingThis = probing && probingProviderId === probe.id
+                      const quota = subscriptionQuotas[probe.id]
+                      const showSubscribedQuota = probe.installed && isSubscribedQuotaVisible(quota)
+                      const planLabel = showSubscribedQuota
+                        ? formatQuotaPlanLabel(quota.planType)
+                        : null
+                      const isRefreshingThisQuota =
+                        quotasLoading &&
+                        (quotasLoadingProviderId === probe.id || quotasLoadingProviderId === null)
 
                       return (
                         <div
@@ -734,6 +774,11 @@ export function SettingsDialog(): React.JSX.Element {
                                       ? probe.version
                                       : probe.command}
                                   </span>
+                                  {planLabel && (
+                                    <span className="rounded bg-[var(--surface-pill)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                                      {planLabel}
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="truncate font-mono text-[11px] text-[var(--text-tertiary)]">
                                   {probe.installed
@@ -745,6 +790,27 @@ export function SettingsDialog(): React.JSX.Element {
 
                             {probe.installed ? (
                               <div className="flex shrink-0 items-center gap-1.5">
+                                {showSubscribedQuota && (
+                                  <button
+                                    type="button"
+                                    title={`刷新 ${probe.name} 订阅额度`}
+                                    disabled={quotasLoading}
+                                    onClick={() =>
+                                      void refreshSubscriptionQuotas({
+                                        forceRefresh: true,
+                                        providerId: probe.id
+                                      })
+                                    }
+                                    className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-[var(--text-tertiary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                                  >
+                                    <RefreshCw
+                                      className={cn(
+                                        'size-3',
+                                        isRefreshingThisQuota && 'animate-spin'
+                                      )}
+                                    />
+                                  </button>
+                                )}
                                 {probe.executablePath && (
                                   <button
                                     type="button"
@@ -796,6 +862,33 @@ export function SettingsDialog(): React.JSX.Element {
                               </button>
                             )}
                           </div>
+
+                          {showSubscribedQuota && quota && (
+                            <div
+                              data-settings-cli-quota={probe.id}
+                              className="mt-2 ml-6.5 rounded-lg border border-[var(--border-whisper)] bg-[var(--surface-canvas)]/70 px-2.5 py-2"
+                            >
+                              {quota.status === 'ok' ? (
+                                <QuotaWindowsList windows={quota.windows} />
+                              ) : (
+                                <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--text-tertiary)]">
+                                  <span className="truncate">{quota.error ?? '暂时无法获取额度'}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void refreshSubscriptionQuotas({
+                                        forceRefresh: true,
+                                        providerId: probe.id
+                                      })
+                                    }
+                                    className="shrink-0 cursor-pointer font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                                  >
+                                    重试
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )}
 
                           {/* Borderless full-bleed inline install guide (zero nested card!) */}
                           {isExpanded && (

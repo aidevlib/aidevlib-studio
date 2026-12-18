@@ -11,7 +11,8 @@ import {
   lastTurnOn,
   makeTriadRepoFixture,
   replyOnThread,
-  settle
+  settle,
+  LEGACY_TRIAD_POLICY
 } from './helpers/team-orchestrator-harness'
 
 const conclusionOf = (text: string) => pickConclusionDirective(parseWorkerBoardDirectives(text))
@@ -80,7 +81,7 @@ describe('User input & credential request handling', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, confirmBeforeVerify: false }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, confirmBeforeVerify: false }
     })
     await settle()
 
@@ -192,7 +193,7 @@ describe('User input & credential request handling', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, confirmBeforeVerify: false }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, confirmBeforeVerify: false }
     })
     await settle()
 
@@ -330,7 +331,7 @@ describe('User input & credential request handling', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false, confirmBeforeVerify: false }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false, confirmBeforeVerify: false }
     })
     await settle()
 

@@ -22,11 +22,36 @@ function formatToolSummaryLine(item: TurnItemRecord): string {
   return `- [Tool: ${title} (${item.status})]`
 }
 
+export function isContextClearedDivider(turn: Pick<TurnRecord, 'role' | 'userText'>): boolean {
+  return turn.role === 'system' && turn.userText === 'context_cleared'
+}
+
+/**
+ * Returns only the turns belonging to the current active context window —
+ * i.e. strictly after the latest `context_cleared` system divider turn.
+ */
+export function sliceActiveContextTurns<T extends Pick<TurnRecord, 'role' | 'userText'>>(
+  turns: ReadonlyArray<T>
+): T[] {
+  let lastDividerIndex = -1
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (isContextClearedDivider(turns[i]!)) {
+      lastDividerIndex = i
+      break
+    }
+  }
+  return turns.slice(lastDividerIndex + 1)
+}
+
 function formatTurnBlock(turn: TurnRecord & { items: TurnItemRecord[] }): string | null {
   if (turn.role === 'user') {
-    const text = turn.userText?.trim()
+    const text = (turn.promptText ?? turn.userText)?.trim()
     if (!text) return null
     return `User: ${text}`
+  }
+
+  if (turn.role !== 'assistant') {
+    return null
   }
 
   const textParts: string[] = []
@@ -56,10 +81,12 @@ function formatTurnBlock(turn: TurnRecord & { items: TurnItemRecord[] }): string
 /**
  * Formats prior thread turns into a bounded `<conversation_handoff>` prompt prefix
  * so switching providers mid-thread preserves context without mutating stored user text.
+ * Turns at or before the latest `context_cleared` system divider are never included.
  */
 export function buildCrossAgentHandoffPrompt(input: BuildCrossAgentHandoffPromptInput): string {
   const maxChars = Math.max(256, input.maxChars ?? DEFAULT_HANDOFF_MAX_CHARS)
-  const formattedBlocks = input.priorTurns
+  const activePriorTurns = sliceActiveContextTurns(input.priorTurns)
+  const formattedBlocks = activePriorTurns
     .map(formatTurnBlock)
     .filter((block): block is string => block !== null)
 

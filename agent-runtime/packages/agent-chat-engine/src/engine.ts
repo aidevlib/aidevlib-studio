@@ -77,7 +77,8 @@ import { WorkbenchDb } from './storage/workbench-db.js'
 import { ProviderRegistry } from './adapters/provider-registry.js'
 import { summarizeQuestionAnswers } from './adapters/acp/acp-form-elicitation.js'
 import { createDeltaCoalescer } from './coalescer/delta-coalescer.js'
-import { buildCrossAgentHandoffPrompt } from './handoff.js'
+import { buildCrossAgentHandoffPrompt, sliceActiveContextTurns } from './handoff.js'
+import { TurnTimingTracker } from './turn-timing.js'
 import {
   isSubagentSettled,
   mergeSubagentPatch,
@@ -422,15 +423,7 @@ export class AgentChatEngine {
 
     const transcript = this.db.getThreadTranscript(threadId)
     const turns = transcript?.turns ?? []
-    let lastDividerIndex = -1
-    for (let i = turns.length - 1; i >= 0; i--) {
-      const turn = turns[i]!
-      if (turn.role === 'system' && turn.userText === 'context_cleared') {
-        lastDividerIndex = i
-        break
-      }
-    }
-    const activeSlice = turns.slice(lastDividerIndex + 1)
+    const activeSlice = sliceActiveContextTurns(turns)
     const hasConversationTurns = activeSlice.some(
       (t) => t.role === 'user' || t.role === 'assistant'
     )
@@ -777,6 +770,10 @@ export class AgentChatEngine {
       input.executionMode === 'plan' ? 'read_only' : threadPermissionMode
     const providerChanged = provider !== thread.provider
 
+    const trimmedDisplay = input.displayText?.trim()
+    const resolvedDisplayText = trimmedDisplay ? trimmedDisplay : input.text
+    const storedPromptText = resolvedDisplayText !== input.text ? input.text : null
+
     // Auto-title on first user message & persist preference immediately
     const shouldAutoTitle = thread.titleSource === 'auto' && thread.title === '新对话'
     const updatedThread =
@@ -786,7 +783,7 @@ export class AgentChatEngine {
         effort,
         ...(input.executionMode !== 'plan' ? { permissionMode: threadPermissionMode } : {}),
         ...(providerChanged ? { nativeSessionId: null } : {}),
-        ...(shouldAutoTitle ? { title: deriveInitialThreadTitle(input.text) } : {})
+        ...(shouldAutoTitle ? { title: deriveInitialThreadTitle(resolvedDisplayText) } : {})
       }) ?? thread
 
     const persistPerm =
@@ -819,7 +816,8 @@ export class AgentChatEngine {
       modelId: null,
       effort: null,
       status: 'completed',
-      userText: input.text,
+      userText: resolvedDisplayText,
+      promptText: storedPromptText,
       attachments
     })
 
@@ -852,8 +850,10 @@ export class AgentChatEngine {
     const cwd = project ? project.rootPath : homedir()
     let promptText = input.text
     if (!updatedThread.nativeSessionId) {
-      const priorTurns = (this.db.getThreadTranscript(thread.id)?.turns ?? []).filter(
-        (t) => t.id !== userTurn.id && t.id !== assistantTurn.id
+      const priorTurns = sliceActiveContextTurns(
+        (this.db.getThreadTranscript(thread.id)?.turns ?? []).filter(
+          (t) => t.id !== userTurn.id && t.id !== assistantTurn.id
+        )
       )
       if (priorTurns.length > 0) {
         promptText = buildCrossAgentHandoffPrompt({
@@ -1037,6 +1037,7 @@ export class AgentChatEngine {
     const liveItemMeta = new Map<string, { kind: TurnItemRecord['kind']; seq: number; meta: Record<string, unknown> | null }>()
     const latestTexts = new Map<string, string>()
     let finalUsage: TurnUsage | null = null
+    const timing = new TurnTimingTracker({ startedAt })
     // Subagent state per spawning tool call id. The spawning call may return long before the
     // subagent ends (background agents), so the item status follows this state, not the call.
     const subagentStates = new Map<
@@ -1197,6 +1198,7 @@ export class AgentChatEngine {
             }
           },
           onThinkingDelta: (delta) => {
+            timing.onStreamDelta(delta.length)
             if (!activeThinkingItemId) {
               // Seal active text block if model switches back to thinking
               if (activeTextItemId) {
@@ -1213,6 +1215,7 @@ export class AgentChatEngine {
             coalescer.append(activeThinkingItemId, delta)
           },
           onTextDelta: (delta) => {
+            timing.onStreamDelta(delta.length)
             if (activeThinkingItemId) {
               sealActiveStreamingItems('thinking')
             }
@@ -1226,6 +1229,16 @@ export class AgentChatEngine {
             }
             coalescer.append(activeTextItemId, delta)
           },
+          onStreamActivity: (chars, meta) => {
+            timing.onStreamDelta(chars, meta)
+          },
+          onApiStepEvent: (ev) => {
+            if (ev.phase === 'start') {
+              timing.onApiStepStart(undefined, ev.ttftMs)
+            } else {
+              timing.onApiStepEnd()
+            }
+          },
           onToolCall: (toolCall) => {
             // Lifecycle barrier: flush preceding thinking/text before showing tool activity.
             // A subagent's own calls render inside its row, so they must not split the main
@@ -1234,6 +1247,9 @@ export class AgentChatEngine {
               sealActiveStreamingItems()
             }
             const key = toolCall.toolCallId || `${toolCall.toolName}-${nextItemSeq}`
+            if (!toolCall.parentToolUseId) {
+              timing.onToolStateChange(key, toolCall.status)
+            }
             let itemId = toolItemIds.get(key)
             let seq: number
             if (!itemId) {
@@ -1298,6 +1314,11 @@ export class AgentChatEngine {
           },
           onQuestionRequest: (question, reply) => {
             sealActiveStreamingItems()
+            timing.onUserWaitStart(question.requestId)
+            const wrappedReply = (answers: QuestionAnswer[] | null): void => {
+              timing.onUserWaitEnd(question.requestId)
+              reply(answers)
+            }
             const itemId = randomUUID()
             const seq = nextItemSeq++
             const title = question.title?.trim() || question.questions[0]?.prompt || 'Agent 提问'
@@ -1315,7 +1336,7 @@ export class AgentChatEngine {
               turnId: assistantTurnId,
               itemId,
               question,
-              reply
+              reply: wrappedReply
             })
             this.emit({
               type: 'question.requested',
@@ -1328,6 +1349,11 @@ export class AgentChatEngine {
           onApprovalRequest: (approval, reply) => {
             // Lifecycle barrier: flush all preceding text before approval card appears
             sealActiveStreamingItems()
+            timing.onUserWaitStart(approval.requestId)
+            const wrappedReply = (optionId: string): void => {
+              timing.onUserWaitEnd(approval.requestId)
+              reply(optionId)
+            }
             const itemId = randomUUID()
             const seq = nextItemSeq++
             const persisted = this.db.upsertTurnItem({
@@ -1344,7 +1370,7 @@ export class AgentChatEngine {
               turnId: assistantTurnId,
               itemId,
               approval,
-              reply
+              reply: wrappedReply
             })
             this.emit({
               type: 'approval.requested',
@@ -1369,9 +1395,21 @@ export class AgentChatEngine {
       sealActiveStreamingItems()
       sealRunningToolCalls(result.stopped ? 'error' : 'completed')
       sealRunningSubagents(result.stopped)
-      const durationMs = Date.now() - startedAt
+      const endAt = Date.now()
+      const durationMs = endAt - startedAt
       const status = result.stopped ? 'stopped' : 'completed'
-      const usage = result.usage ?? finalUsage
+      const baseUsage = result.usage ?? finalUsage
+      const timingSummary = timing.finalize({
+        endAt,
+        providerApiDurationMs: baseUsage?.modelDurationMs,
+        providerTtftMs: baseUsage?.ttftSumMs,
+        providerApiSteps: baseUsage?.apiSteps,
+        outputTokens: baseUsage?.outputTokens
+      })
+      const usage: TurnUsage | null =
+        baseUsage || Object.keys(timingSummary).length > 0
+          ? { ...(baseUsage ?? {}), ...timingSummary }
+          : null
 
       if (result.nativeSessionId) {
         this.db.updateThread(thread.id, { nativeSessionId: result.nativeSessionId })
@@ -1391,7 +1429,20 @@ export class AgentChatEngine {
       sealRunningToolCalls('error')
       sealRunningSubagents(abortController.signal.aborted)
       const message = error instanceof Error ? error.message : String(error)
-      const durationMs = Date.now() - startedAt
+      const endAt = Date.now()
+      const durationMs = endAt - startedAt
+      const catchUsageSnapshot = finalUsage as TurnUsage | null
+      const errorTiming = timing.finalize({
+        endAt,
+        providerApiDurationMs: catchUsageSnapshot?.modelDurationMs,
+        providerTtftMs: catchUsageSnapshot?.ttftSumMs,
+        providerApiSteps: catchUsageSnapshot?.apiSteps,
+        outputTokens: catchUsageSnapshot?.outputTokens
+      })
+      const errorUsage: TurnUsage | null =
+        catchUsageSnapshot || Object.keys(errorTiming).length > 0
+          ? { ...(catchUsageSnapshot ?? {}), ...errorTiming }
+          : null
 
       const errorItem = this.db.upsertTurnItem({
         turnId: assistantTurnId,
@@ -1408,7 +1459,7 @@ export class AgentChatEngine {
         item: errorItem
       })
 
-      this.db.completeTurn(assistantTurnId, { status: 'error', durationMs, usage: finalUsage })
+      this.db.completeTurn(assistantTurnId, { status: 'error', durationMs, usage: errorUsage })
       this.emit({
         type: 'turn.failed',
         threadId: thread.id,

@@ -45,6 +45,7 @@ describe('normalizeCardOrder', () => {
       'navigation'
     ])
     expect(order.slice(0, 3)).toEqual(['uploads', 'context', 'navigation'])
+    expect(order).toContain('quota')
     expect(order).toHaveLength(OVERVIEW_CARD_IDS.length)
     expect(new Set(order).size).toBe(OVERVIEW_CARD_IDS.length)
   })
@@ -75,7 +76,7 @@ describe('reorderCardList', () => {
   it('moves cards forward and backward cleanly, including non-adjacent cards', () => {
     const base = [...OVERVIEW_CARD_IDS]
     const movedForward = reorderCardList(base, 'team', 'navigation')
-    expect(movedForward.indexOf('team')).toBe(4)
+    expect(movedForward.indexOf('team')).toBe(base.indexOf('navigation'))
     expect(movedForward[0]).toBe('context')
 
     const movedBackward = reorderCardList(movedForward, 'uploads', 'context')
@@ -97,7 +98,7 @@ describe('overview panel layout persistence', () => {
 
     const custom = {
       order: reorderCardList([...OVERVIEW_CARD_IDS], 'uploads', 'team'),
-      collapsed: { context: true, stats: true }
+      collapsed: { context: true, quota: true, stats: true }
     }
     saveOverviewPanelLayout(custom, storage)
     expect(loadOverviewPanelLayout(storage)).toEqual(custom)

@@ -7,7 +7,8 @@ import {
   createTriadService,
   makeTriadRepoFixture,
   replyOnThread,
-  settle
+  settle,
+  LEGACY_TRIAD_POLICY
 } from './helpers/team-orchestrator-harness'
 
 const LEAD_TASK_LINES = [
@@ -56,7 +57,7 @@ describe('Triad lead-owned task routing (AC-01, AC-02)', () => {
           enabledForTeam: true
         }
       ],
-      policy: normalizeTriadAutopilotPolicy({ runPreflight: false }),
+      policy: normalizeTriadAutopilotPolicy({ ...LEGACY_TRIAD_POLICY, runPreflight: false }),
       fallbackDefault: { provider: 'claude', modelId: null, effort: 'high' }
     })
     const t0 = steps.find((s) => s.id === 'step-t0')!
@@ -83,7 +84,7 @@ describe('Triad lead-owned task routing (AC-01, AC-02)', () => {
       projectId: 'proj_1',
       planId: fx.planId,
       executionMode: 'auto',
-      policy: { runPreflight: false }
+      policy: { ...LEGACY_TRIAD_POLICY, runPreflight: false }
     })
     await settle()
     let live = fx.service.getTeamRun(run.id)!

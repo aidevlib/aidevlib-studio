@@ -180,11 +180,81 @@ export interface ContextBreakdownSegment {
   colorClass: string
 }
 
+export interface TurnSpeedMetrics {
+  outputTokens: number
+  effectiveDurationMs: number
+  outputTokensPerSec: number | null
+  modelDurationMs: number | null
+  toolDurationMs: number | null
+  avgTtftMs: number | null
+  isExact: boolean
+}
+
+export function formatTelemetrySeconds(ms: number): string {
+  const safe = Math.max(0, ms)
+  if (safe < 60_000) {
+    return `${Math.max(0.1, safe / 1000).toFixed(1)} 秒`
+  }
+  const totalSec = Math.round(safe / 1000)
+  const min = Math.floor(totalSec / 60)
+  const remSec = totalSec % 60
+  return remSec > 0 ? `${min} 分 ${remSec} 秒` : `${min} 分`
+}
+
+export function computeTurnSpeedMetrics(turn: TurnRecord): TurnSpeedMetrics {
+  const usage = turn.usage
+  const outputTokens = Math.max(0, usage?.outputTokens ?? 0)
+  const generationDurationMs =
+    typeof usage?.generationDurationMs === 'number' && usage.generationDurationMs >= 100
+      ? usage.generationDurationMs
+      : null
+  const modelDurationMs =
+    typeof usage?.modelDurationMs === 'number' && usage.modelDurationMs >= 100
+      ? usage.modelDurationMs
+      : null
+  const toolDurationMs =
+    typeof usage?.toolDurationMs === 'number' && usage.toolDurationMs > 0
+      ? usage.toolDurationMs
+      : null
+  const legacyDurationMs =
+    typeof turn.durationMs === 'number' && turn.durationMs >= 500 ? turn.durationMs : null
+
+  const effectiveDurationMs = generationDurationMs ?? modelDurationMs ?? legacyDurationMs ?? 0
+  const isExact = generationDurationMs !== null || modelDurationMs !== null
+  const outputTokensPerSec =
+    outputTokens > 0 && effectiveDurationMs >= 100
+      ? Math.round(outputTokens / (effectiveDurationMs / 1000))
+      : null
+
+  const avgTtftMs =
+    typeof usage?.ttftSumMs === 'number' &&
+    usage.ttftSumMs > 0 &&
+    typeof usage?.ttftCount === 'number' &&
+    usage.ttftCount > 0
+      ? Math.round(usage.ttftSumMs / usage.ttftCount)
+      : null
+
+  return {
+    outputTokens,
+    effectiveDurationMs,
+    outputTokensPerSec,
+    modelDurationMs: modelDurationMs ?? (typeof turn.durationMs === 'number' && turn.durationMs > 0 ? turn.durationMs : null),
+    toolDurationMs,
+    avgTtftMs,
+    isExact
+  }
+}
+
 export interface SessionTelemetrySummary {
   rounds: number
   toolSteps: number
   totalDurationMs: number
+  totalModelDurationMs: number
+  totalToolDurationMs: number
+  avgTtftMs: number | null
   avgOutputTokensPerSec: number | null
+  latestOutputTokensPerSec: number | null
+  latestTurnMetrics: TurnSpeedMetrics | null
   totalInputTokens: number
   totalCachedReadTokens: number
   totalCacheCreationTokens: number
@@ -240,6 +310,14 @@ export function computeSessionTelemetry(args: {
   let rounds = 0
   let toolSteps = 0
   let totalDurationMs = 0
+  let totalModelDurationMs = 0
+  let totalToolDurationMs = 0
+  let ttftSumMs = 0
+  let ttftCount = 0
+  let speedOutputTokens = 0
+  let speedDurationMs = 0
+  let latestTurnMetrics: TurnSpeedMetrics | null = null
+  let latestOutputTokensPerSec: number | null = null
   let totalInputTokens = 0
   let totalCachedReadTokens = 0
   let totalCacheCreationTokens = 0
@@ -261,11 +339,37 @@ export function computeSessionTelemetry(args: {
     if (typeof turn.durationMs === 'number' && turn.durationMs > 0) {
       totalDurationMs += turn.durationMs
     }
+    const turnMetrics = computeTurnSpeedMetrics(turn)
+    if (turnMetrics.modelDurationMs !== null && turnMetrics.modelDurationMs > 0) {
+      totalModelDurationMs += turnMetrics.modelDurationMs
+    }
+    if (turnMetrics.toolDurationMs !== null && turnMetrics.toolDurationMs > 0) {
+      totalToolDurationMs += turnMetrics.toolDurationMs
+    }
     if (turn.usage) {
       totalInputTokens += Math.max(0, turn.usage.inputTokens ?? 0)
       totalCachedReadTokens += Math.max(0, turn.usage.cachedInputTokens ?? 0)
       totalCacheCreationTokens += Math.max(0, turn.usage.cacheCreationInputTokens ?? 0)
       totalOutputTokens += Math.max(0, turn.usage.outputTokens ?? 0)
+      if (
+        typeof turn.usage.ttftSumMs === 'number' &&
+        turn.usage.ttftSumMs > 0 &&
+        typeof turn.usage.ttftCount === 'number' &&
+        turn.usage.ttftCount > 0
+      ) {
+        ttftSumMs += turn.usage.ttftSumMs
+        ttftCount += turn.usage.ttftCount
+      }
+    }
+    if (turnMetrics.outputTokens > 0 && turnMetrics.effectiveDurationMs >= 100) {
+      speedOutputTokens += turnMetrics.outputTokens
+      speedDurationMs += turnMetrics.effectiveDurationMs
+      if (turnMetrics.outputTokensPerSec !== null) {
+        latestOutputTokensPerSec = turnMetrics.outputTokensPerSec
+      }
+    }
+    if (turn.status !== 'streaming' || turnMetrics.outputTokens > 0) {
+      latestTurnMetrics = turnMetrics
     }
     for (const itemId of turn.itemIds ?? []) {
       const item = getItem(itemId)
@@ -282,7 +386,7 @@ export function computeSessionTelemetry(args: {
 
   for (const turn of activeSlice) {
     if (turn.role === 'user') {
-      rawProse += estimateTextTokens(turn.userText)
+      rawProse += estimateTextTokens(turn.promptText ?? turn.userText)
       for (const att of turn.attachments ?? []) {
         if (att.kind === 'image') {
           rawAttachments += 1000
@@ -374,15 +478,21 @@ export function computeSessionTelemetry(args: {
       : null
 
   const avgOutputTokensPerSec =
-    totalDurationMs >= 1000 && totalOutputTokens > 0
-      ? Math.round(totalOutputTokens / (totalDurationMs / 1000))
+    speedDurationMs >= 100 && speedOutputTokens > 0
+      ? Math.round(speedOutputTokens / (speedDurationMs / 1000))
       : null
+  const avgTtftMs = ttftCount > 0 && ttftSumMs > 0 ? Math.round(ttftSumMs / ttftCount) : null
 
   return {
     rounds,
     toolSteps,
     totalDurationMs,
+    totalModelDurationMs,
+    totalToolDurationMs,
+    avgTtftMs,
     avgOutputTokensPerSec,
+    latestOutputTokensPerSec,
+    latestTurnMetrics,
     totalInputTokens,
     totalCachedReadTokens,
     totalCacheCreationTokens,
