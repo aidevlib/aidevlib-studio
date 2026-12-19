@@ -4,6 +4,18 @@
 
 ---
 
+## [0.2.15] - 2026-12-19
+
+### 新增
+- **运行中追问排队与实时插话（Follow-up Queue & Steer）**：新增持久化 `ChatDeliveryQueue` 与追问发送控件（`FollowUpSend` / `FollowUpQueue`），Agent 生成期间支持「下轮发送」排队、「立即发送」实时补充到当前回合（Codex / Claude / Antigravity，消息气泡标注「本轮补充」）及不支持插话时的「中断并发送」；队列支持排序、编辑、单条发送、暂停恢复与删除，侧栏显示「待发 N」计数，设置页支持配置默认追问方式；遇到停止生成、失败、权限变更或清空上下文时自动暂停待发队列防误发。
+- **对话分支（Fork Thread）**：支持从任意已完成助手回复分叉创建独立子对话分支（`AgentChatEngine.forkThread` / `WorkbenchDb.forkThread`），优先复用适配器原生 `forkSession`（不支持时自动通过交接摘要续接），侧栏以分支图标标识分支来源。
+- **对话内 Markdown 文档卡片与本地导出**：新增 `chatDocuments`、`MarkdownDocumentCard` 与 `saveMarkdown` 主进程保存接口，自动识别回复中的 `markdown` / `md` 围栏块（兼容内嵌示例围栏与流式生成），以独立文档卡片展示标题、行数、标题数与代码段统计，支持源码展开、一键复制、下载为本地 `.md` 文件及右侧预览区实时跟随与目录阅读。
+
+### 优化与修复
+- **多 CLI 适配器长驻会话复用与空闲预热**：重构 `AcpAgentAdapter`、`ClaudeSdkAdapter` 与 `CodexAppServerAdapter`，支持会话进程复用、原生 `steerTurn` / `forkSession` 及聊天预热（`warmupChat`），降低连续对话与追问的冷启动延迟。
+- **用户消息语义化徽标与运行态防串态**：新增 `FormattedUserMessageText`，在已发送的用户消息气泡中保持与输入框一致的 `/命令`、工作流参数标签与可点击打开的 `@文件` 引用渲染；回合运行期间锁定模型选择器避免中途切换串态。
+- **会话标尺与预览区流式性能优化**：为 `ConversationRuler` 增加 200ms 悬停预览防抖与纯 CSS 扫过动效，为右侧预览工作区补充 `useDeferredValue` 延迟更新，提升长文档流式输出时的交互流畅度。
+
 ## [0.2.14] - 2026-12-18
 
 ### 新增
