@@ -38,6 +38,10 @@ const workbenchApi: WorkbenchApi = {
 
   // Chat streaming
   sendTurn: (input) => ipcRenderer.invoke('chat:sendTurn', input),
+  submitMessage: (input) => ipcRenderer.invoke('chat:submitMessage', input),
+  warmupChat: (provider, projectId) => ipcRenderer.invoke('chat:warmup', provider, projectId),
+  changeQueuedMessage: (input) => ipcRenderer.invoke('chat:changeQueuedMessage', input),
+  forkThread: (threadId, assistantTurnId) => ipcRenderer.invoke('threads:fork', threadId, assistantTurnId),
   stopTurn: (threadId) => ipcRenderer.invoke('chat:stopTurn', threadId),
   stopBackgroundTask: (input) => ipcRenderer.invoke('chat:stopBackgroundTask', input),
   resolveApproval: (input) => ipcRenderer.invoke('chat:resolveApproval', input),
@@ -305,6 +309,7 @@ const workbenchApi: WorkbenchApi = {
   updateAppSettings: (patch) => ipcRenderer.invoke('settings:update', patch),
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   openLocalPath: (absolutePath) => ipcRenderer.invoke('shell:openLocalPath', absolutePath),
+  saveMarkdown: (title, content) => ipcRenderer.invoke('chat:saveMarkdown', title, content),
   launchCliInstallInTerminal: (providerId) =>
     ipcRenderer.invoke('shell:launchCliInstallInTerminal', providerId),
 

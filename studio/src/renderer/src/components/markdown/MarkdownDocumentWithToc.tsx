@@ -217,9 +217,9 @@ export function MarkdownDocumentWithToc({
     <div ref={outerRef} className={cn('relative flex min-h-0 flex-1 overflow-hidden', className)}>
       {/* Scrollable Markdown Prose Region */}
       <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Floating TOC button when narrow OR when wide TOC rail is collapsed */}
+        {/* Keep the outline control clear of headings even while scrolling. */}
         {hasToc && (!isWide || !tocOpen) && (
-          <div className="pointer-events-none absolute top-3 right-4 z-10 flex justify-end">
+          <div className="flex shrink-0 justify-end px-4 pt-2">
             {isWide ? (
               <Tooltip content="展开目录大纲" side="left">
                 <button
@@ -277,7 +277,10 @@ export function MarkdownDocumentWithToc({
 
         <div
           ref={scrollContainerRef}
-          className="thin-scroll min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable] px-6 py-5"
+          className={cn(
+            'thin-scroll min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable] px-6 pb-5',
+            hasToc && (!isWide || !tocOpen) ? 'pt-2' : 'pt-5'
+          )}
         >
           <div ref={contentRef} className={cn('mx-auto w-full', maxWidthClassName, proseClassName)}>
             {frontmatter && (

@@ -18,6 +18,7 @@ import type {
   SubagentMeta,
   ToolCallMeta,
   TurnExecutionMode,
+  TurnPhase,
   TurnUsage
 } from '../types.js'
 
@@ -79,7 +80,10 @@ export const PROVIDER_METADATA: Readonly<Record<ProviderId, ProviderMetadata>> =
 }
 
 export interface AdapterTurnCallbacks {
+  onSteerReady?: () => void
+  onCheckpoint?: (id: string) => void
   onSessionId?: (nativeSessionId: string) => void
+  onPhaseChange?: (phase: TurnPhase) => void
   onTextDelta: (delta: string) => void
   onThinkingDelta: (delta: string) => void
   onToolCall: (toolCall: ToolCallMeta & { status: 'running' | 'completed' | 'error' }) => void
@@ -104,6 +108,8 @@ export interface AdapterRunTurnRequest {
   threadId: string
   cwd: string
   text: string
+  /** Complete prompt to use only when the saved native session could not be resumed. */
+  getHandoffText?: () => string
   attachments: ChatAttachment[]
   modelId: string | null
   effort: EffortLevel | null
@@ -114,7 +120,18 @@ export interface AdapterRunTurnRequest {
   callbacks: AdapterTurnCallbacks
 }
 
+export interface SteerTurnInput {
+  threadId: string
+  clientMessageId: string
+  text: string
+  attachments: ChatAttachment[]
+}
+
 export interface StructuredAgentAdapter {
+  warmup?(cwd?: string): Promise<void>
+  /** Only return unavailable when it is safe to send the same input as a new turn. */
+  steerTurn?(input: SteerTurnInput): Promise<'accepted' | 'unavailable'>
+  forkSession?(input: { cwd: string; nativeSessionId: string; checkpoint: string }): Promise<string>
   readonly providerId: ProviderId
   probe(): Promise<ProviderProbeInfo>
   listModels(cwd?: string): Promise<ModelOption[]>

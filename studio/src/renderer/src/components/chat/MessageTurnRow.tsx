@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Copy,
   CornerUpLeft,
+  GitFork,
   Loader2,
   Play,
   Quote,
@@ -19,6 +20,7 @@ import type {
 import { turnItemStore, useWorkbenchStore, type TurnShell } from '@/store/workbench-store'
 import { useKeyedEntities, useKeyedEntity } from '@/store/keyed-entity-store'
 import { StreamingMarkdown } from '@/components/markdown/StreamingMarkdown'
+import { markdownForReading } from '@/components/markdown/chat-markdown'
 import { FileTypeIcon } from '@/components/file-tree'
 import {
   ApprovalInlineCard,
@@ -31,6 +33,7 @@ import {
 import { buildProcessGroupSummary } from './process-group-summary'
 import { QuestionInlineCard } from './QuestionInlineCard'
 import { SubagentRunView } from './SubagentItems'
+import { FormattedUserMessageText } from './FormattedUserMessageText'
 import { layoutTurnItems } from './subagent-view-model'
 import { ImageLightbox } from './ImageLightbox'
 import { PROVIDER_DISPLAY_NAMES } from '@/components/icons/ProviderIcons'
@@ -81,6 +84,7 @@ const LiveTextItem = memo(function LiveTextItem({
   onContentChange?.()
   return (
     <StreamingMarkdown
+      chatItemId={item.id}
       content={item.text}
       streaming={item.status === 'streaming'}
       className="my-1"
@@ -242,6 +246,7 @@ function looksLikeImplementationPlan(markdown: string): boolean {
 }
 
 export interface MessageTurnRowProps {
+  canFork?: boolean
   turn: TurnShell
   isLatestAssistant: boolean
   isThreadRunning?: boolean
@@ -261,10 +266,12 @@ const LONG_USER_MESSAGE_MAX_CHARS = 600
 
 const UserTurnRow = memo(function UserTurnRow({
   turn,
+  supplement,
   onCopyText,
   onReusePrompt
 }: {
-  turn: TurnShell
+  turn: Pick<TurnShell, 'id' | 'userText' | 'promptText' | 'attachments'>
+  supplement?: boolean
   onCopyText: (text: string) => void
   onReusePrompt: (text: string) => void
 }): React.JSX.Element {
@@ -310,6 +317,7 @@ const UserTurnRow = memo(function UserTurnRow({
 
   return (
     <div data-turn-anchor={turn.id} className="group flex flex-col items-end py-3">
+      {supplement && <span className="mb-1 text-xs text-[var(--text-tertiary)]">本轮补充</span>}
       {images.length > 0 && (
         <div className="mb-2 flex max-w-[78%] flex-wrap justify-end gap-2">
           {images.map((img) => {
@@ -363,7 +371,7 @@ const UserTurnRow = memo(function UserTurnRow({
               isLongMessage && !expanded ? 'max-h-[240px] overflow-hidden' : ''
             )}
           >
-            {text}
+            <FormattedUserMessageText text={text} />
             {isLongMessage && !expanded && (
               <div
                 aria-hidden="true"
@@ -487,6 +495,7 @@ const UserTurnRow = memo(function UserTurnRow({
 
 const AssistantTurnRow = memo(function AssistantTurnRow({
   turn,
+  canFork,
   isLatestAssistant,
   isThreadRunning,
   isPlanPromptReply,
@@ -509,6 +518,11 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   const pillRef = useRef<HTMLButtonElement | null>(null)
 
   const isStreaming = turn.status === 'streaming'
+  const forking = useWorkbenchStore(s => s.forkingThreads[turn.threadId])
+  const forkThread = useWorkbenchStore(s => s.forkThread)
+  const turnPhase = useWorkbenchStore((s) =>
+    isStreaming ? s.turnPhaseByThread[turn.threadId] : undefined
+  )
   const { segments, childrenByParent } = layoutTurnItems(turn.itemIds, (id) => turnItemStore.get(id))
   const finalAssistantMarkdown = isStreaming
     ? ''
@@ -599,10 +613,11 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
     }
     const state = useWorkbenchStore.getState()
     const thread = state.threads.find((t) => t.id === turn.threadId)
+    const { title, content } = markdownForReading(md)
     state.openArtifactPreview({
-      title: thread?.title?.trim() || '回复文档',
+      title: title || thread?.title?.trim() || '回复文档',
       language: 'markdown',
-      content: md
+      content
     })
   }
 
@@ -674,12 +689,7 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
           </button>
         )}
 
-        {segments.length === 0 && isStreaming ? (
-          <div className="flex items-center gap-2 py-2 text-sm text-[var(--text-secondary)]">
-            <span className="size-2 animate-pulse rounded-full bg-[var(--text-secondary)]" />
-            <span className="wb-thinking-shimmer text-[13px] font-medium">正在连接 Agent…</span>
-          </div>
-        ) : (
+        {segments.length > 0 && (
           <div className="flex flex-col gap-1">
             {segments.map((segment) => {
               if (segment.type === 'process_group') {
@@ -698,6 +708,24 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
                     itemId={segment.id}
                     childrenByParent={childrenByParent}
                     isThreadRunning={isThreadRunning}
+                  />
+                )
+              }
+              if (segment.kind === 'steer') {
+                const item = turnItemStore.get(segment.id)
+                if (!item) return null
+                return (
+                  <UserTurnRow
+                    key={item.id}
+                    supplement
+                    turn={{
+                      id: item.id,
+                      userText: item.text,
+                      promptText: typeof item.meta?.promptText === 'string' ? item.meta.promptText : null,
+                      attachments: Array.isArray(item.meta?.attachments) ? item.meta.attachments : []
+                    }}
+                    onCopyText={onCopyText}
+                    onReusePrompt={onReusePrompt}
                   />
                 )
               }
@@ -723,6 +751,14 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
             })}
           </div>
         )}
+        {isStreaming && (!segments.length || turnItemStore.get(turn.itemIds.at(-1) ?? '')?.kind === 'steer') && (
+          <div className="flex items-center gap-2 py-2 text-sm text-[var(--text-secondary)]">
+            <span className="size-2 animate-pulse rounded-full bg-[var(--text-secondary)]" />
+            <span className="wb-thinking-shimmer text-[13px] font-medium">
+              {turnPhase === 'waiting_model' || segments.length ? '已发送，等待模型响应…' : '正在连接 Agent…'}
+            </span>
+          </div>
+        )}
       </div>
 
       {!isStreaming && <GeneratedFilesStrip itemIds={turn.itemIds} />}
@@ -730,7 +766,7 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
       {!isStreaming && (
         <div
           className={cn(
-            'mt-2 flex items-center gap-1 transition-opacity duration-150',
+            'mt-2 flex flex-wrap items-center gap-1 transition-opacity duration-150',
             isLatestAssistant
               ? 'opacity-100'
               : 'opacity-0 group-focus-within:opacity-100 group-hover:opacity-100'
@@ -766,6 +802,21 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
               <Quote className="size-3.5" />
             </button>
           </Tooltip>
+          {canFork && turn.status === 'completed' && finalAssistantMarkdown.trim() && (
+            <Tooltip content="从此回复创建对话分支">
+              <button
+                type="button"
+                aria-label="从此回复创建对话分支"
+                disabled={forking}
+                onClick={() => void forkThread(turn.threadId, turn.id).catch(error =>
+                  showToast(error instanceof Error ? error.message : '创建分支失败', 'error')
+                )}
+                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-tertiary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] disabled:cursor-wait"
+              >
+                {forking ? <Loader2 className="size-3.5 animate-spin" /> : <GitFork className="size-3.5" />}
+              </button>
+            </Tooltip>
+          )}
           <Tooltip content="重新生成">
             <button
               type="button"

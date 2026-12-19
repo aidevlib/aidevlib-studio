@@ -109,10 +109,12 @@ const KNOWN_ROOT_FILENAMES = new Set([
 const BUILTIN_SLASH_CHIP_CATEGORIES: Readonly<Record<string, SlashCommandCategory>> = {
   do: 'workbench',
   fix: 'workbench',
+  dev: 'workbench',
   team: 'workbench',
   spec: 'workbench',
   log: 'workbench',
   clear: 'workbench',
+  fork: 'workbench',
   proto: 'workbench',
   plan: 'agent',
   goal: 'skill',
@@ -308,7 +310,8 @@ export function resolveSlashCommandCategory(
  */
 export function parsePlainTextToComposerContent(
   text: string,
-  knownCategories?: ReadonlyMap<string, SlashCommandCategory>
+  knownCategories?: ReadonlyMap<string, SlashCommandCategory>,
+  options?: { fallbackUnknownSlashCategory?: SlashCommandCategory }
 ): ComposerTokenDoc {
   if (!text) {
     return { type: 'doc', content: [{ type: 'paragraph' }] }
@@ -328,7 +331,13 @@ export function parsePlainTextToComposerContent(
       const cmdMatch = /^\/([a-zA-Z0-9:_-]+)(?:(\s+)|$)/.exec(line)
       if (cmdMatch?.[1]) {
         const cmdName = cmdMatch[1]
-        const category = resolveSlashCommandCategory(cmdName, knownCategories)
+        const resolved = resolveSlashCommandCategory(cmdName, knownCategories)
+        const category =
+          resolved ??
+          (options?.fallbackUnknownSlashCategory &&
+          /^[a-zA-Z][a-zA-Z0-9:_-]{0,39}$/.test(cmdName)
+            ? options.fallbackUnknownSlashCategory
+            : null)
         if (category) {
           nodes.push({
             type: 'slashCommandChip',
@@ -445,6 +454,152 @@ export function extractFileMentionsFromDoc(
   return result
 }
 
+/**
+ * Serializes a ProseMirror composer document back to plain text, inserting a separating space
+ * whenever an inline chip is directly adjacent to text or another chip without whitespace.
+ */
+export function serializeComposerDocToText(doc: ProseMirrorNode): string {
+  const lines: string[] = []
+  doc.forEach((block) => {
+    let line = ''
+    let prevKind: 'none' | 'text' | 'slash_or_flag' | 'file' = 'none'
+
+    block.forEach((child) => {
+      let token = ''
+      let kind: 'text' | 'slash_or_flag' | 'file' = 'text'
+
+      if (child.type.name === 'slashCommandChip') {
+        token = `/${String(child.attrs.name ?? '')}`
+        kind = 'slash_or_flag'
+      } else if (child.type.name === 'commandFlagChip') {
+        token = String(child.attrs.flag ?? '')
+        kind = 'slash_or_flag'
+      } else if (child.type.name === 'fileMentionChip') {
+        token = `@${String(child.attrs.path ?? '')}`
+        kind = 'file'
+      } else if (child.type.name === 'hardBreak') {
+        token = '\n'
+        kind = 'text'
+      } else if (child.isText) {
+        token = child.text ?? ''
+        kind = 'text'
+      } else {
+        token = child.textContent ?? ''
+        kind = 'text'
+      }
+
+      if (!token) return
+
+      if (prevKind === 'slash_or_flag') {
+        if (kind !== 'text' || (!/^\s/.test(token) && token !== '\n')) {
+          line += ' '
+        }
+      } else if (prevKind === 'file') {
+        if (kind !== 'text' || !/^[\s,，。；：！？、.!?;:)\]}>）】》"'`\n]/.test(token)) {
+          line += ' '
+        }
+      }
+
+      line += token
+      prevKind = kind
+    })
+
+    lines.push(line)
+  })
+  return lines.join('\n')
+}
+
+export function getSlashCommandChipStyle(
+  name: string,
+  category: SlashCommandCategory,
+  variant: 'composer' | 'bubble' = 'composer'
+): string {
+  const lowerName = name.toLowerCase()
+  if (lowerName === 'do') {
+    return variant === 'bubble'
+      ? 'bg-emerald-500/15 text-emerald-700 dark:bg-emerald-500/22 dark:text-emerald-300'
+      : 'bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/18 dark:bg-emerald-500/20 dark:text-emerald-300 dark:hover:bg-emerald-500/28'
+  }
+  if (lowerName === 'fix') {
+    return variant === 'bubble'
+      ? 'bg-rose-500/15 text-rose-700 dark:bg-rose-500/22 dark:text-rose-300'
+      : 'bg-rose-500/12 text-rose-700 hover:bg-rose-500/18 dark:bg-rose-500/20 dark:text-rose-300 dark:hover:bg-rose-500/28'
+  }
+  if (lowerName === 'team') {
+    return variant === 'bubble'
+      ? 'bg-violet-500/15 text-violet-700 dark:bg-violet-500/22 dark:text-violet-300'
+      : 'bg-violet-500/12 text-violet-700 hover:bg-violet-500/18 dark:bg-violet-500/20 dark:text-violet-300 dark:hover:bg-violet-500/28'
+  }
+  if (lowerName === 'spec') {
+    return variant === 'bubble'
+      ? 'bg-amber-500/15 text-amber-800 dark:bg-amber-500/22 dark:text-amber-300'
+      : 'bg-amber-500/12 text-amber-800 hover:bg-amber-500/18 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/28'
+  }
+  if (lowerName === 'dev' || category === 'skill') {
+    return variant === 'bubble'
+      ? 'bg-sky-500/15 text-sky-700 dark:bg-sky-500/22 dark:text-sky-300'
+      : 'bg-sky-500/12 text-sky-700 hover:bg-sky-500/18 dark:bg-sky-500/20 dark:text-sky-300 dark:hover:bg-sky-500/28'
+  }
+  if (lowerName === 'log') {
+    return variant === 'bubble'
+      ? 'bg-teal-500/15 text-teal-700 dark:bg-teal-500/22 dark:text-teal-300'
+      : 'bg-teal-500/12 text-teal-700 hover:bg-teal-500/18 dark:bg-teal-500/20 dark:text-teal-300 dark:hover:bg-teal-500/28'
+  }
+  return variant === 'bubble'
+    ? 'bg-black/[0.07] text-[var(--text-primary)] ring-1 ring-inset ring-[var(--border-whisper)] dark:bg-white/[0.12]'
+    : 'bg-[var(--surface-pill)] text-[var(--text-primary)] hover:bg-[var(--surface-active)]'
+}
+
+export function getCommandFlagChipStyle(
+  flag: string,
+  variant: 'composer' | 'bubble' = 'composer'
+): string {
+  const lowerFlag = flag.toLowerCase()
+  if (lowerFlag === '--plan') {
+    return variant === 'bubble'
+      ? 'bg-sky-500/15 text-sky-700 dark:bg-sky-500/22 dark:text-sky-300'
+      : 'bg-sky-500/12 text-sky-700 hover:bg-sky-500/18 dark:bg-sky-500/20 dark:text-sky-300 dark:hover:bg-sky-500/28'
+  }
+  if (lowerFlag === '--auto') {
+    return variant === 'bubble'
+      ? 'bg-violet-500/15 text-violet-700 dark:bg-violet-500/22 dark:text-violet-300'
+      : 'bg-violet-500/12 text-violet-700 hover:bg-violet-500/18 dark:bg-violet-500/20 dark:text-violet-300 dark:hover:bg-violet-500/28'
+  }
+  if (lowerFlag === '--eco') {
+    return variant === 'bubble'
+      ? 'bg-emerald-500/15 text-emerald-700 dark:bg-emerald-500/22 dark:text-emerald-300'
+      : 'bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/18 dark:bg-emerald-500/20 dark:text-emerald-300 dark:hover:bg-emerald-500/28'
+  }
+  if (lowerFlag === 'run') {
+    return variant === 'bubble'
+      ? 'bg-amber-500/15 text-amber-800 dark:bg-amber-500/22 dark:text-amber-300'
+      : 'bg-amber-500/12 text-amber-800 hover:bg-amber-500/18 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/28'
+  }
+  return variant === 'bubble'
+    ? 'bg-black/[0.07] text-[var(--text-secondary)] ring-1 ring-inset ring-[var(--border-whisper)] dark:bg-white/[0.12]'
+    : 'bg-[var(--surface-pill)] text-[var(--text-secondary)] hover:bg-[var(--surface-active)]'
+}
+
+export function SlashCommandIcon({
+  name,
+  category,
+  className = 'size-3.5'
+}: {
+  name: string
+  category: SlashCommandCategory
+  className?: string
+}): React.JSX.Element {
+  const lowerName = name.toLowerCase()
+  if (lowerName === 'do') return <Zap className={className} strokeWidth={2.1} />
+  if (lowerName === 'fix') return <Wrench className={className} strokeWidth={2} />
+  if (lowerName === 'team') return <Users className={className} strokeWidth={2.1} />
+  if (lowerName === 'spec') return <Layers className={className} strokeWidth={2} />
+  if (lowerName === 'log') return <ClipboardCheck className={className} strokeWidth={2} />
+  if (category === 'skill') return <Sparkles className={className} strokeWidth={2} />
+  if (category === 'workbench') return <Command className={className} strokeWidth={2} />
+  return <Terminal className={className} strokeWidth={2} />
+}
+
 // ---------------------------------------------------------------------------
 // React NodeViews (Semantic Icon at rest -> Close X Icon on hover, zero width jump)
 // ---------------------------------------------------------------------------
@@ -461,22 +616,7 @@ function SlashCommandChipView({
   const category = (node.attrs.category as SlashCommandCategory | undefined) ?? 'agent'
   const isTeam = lowerName === 'team'
 
-  const chipStyle =
-    lowerName === 'do'
-      ? 'bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/18 dark:bg-emerald-500/20 dark:text-emerald-300 dark:hover:bg-emerald-500/28'
-      : lowerName === 'fix'
-        ? 'bg-rose-500/12 text-rose-700 hover:bg-rose-500/18 dark:bg-rose-500/20 dark:text-rose-300 dark:hover:bg-rose-500/28'
-        : isTeam
-          ? 'bg-violet-500/12 text-violet-700 hover:bg-violet-500/18 dark:bg-violet-500/20 dark:text-violet-300 dark:hover:bg-violet-500/28'
-          : lowerName === 'spec'
-            ? 'bg-amber-500/12 text-amber-800 hover:bg-amber-500/18 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/28'
-            : lowerName === 'dev'
-              ? 'bg-sky-500/12 text-sky-700 hover:bg-sky-500/18 dark:bg-sky-500/20 dark:text-sky-300 dark:hover:bg-sky-500/28'
-              : lowerName === 'log'
-              ? 'bg-teal-500/12 text-teal-700 hover:bg-teal-500/18 dark:bg-teal-500/20 dark:text-teal-300 dark:hover:bg-teal-500/28'
-              : category === 'skill'
-                ? 'bg-sky-500/12 text-sky-700 hover:bg-sky-500/18 dark:bg-sky-500/20 dark:text-sky-300 dark:hover:bg-sky-500/28'
-                : 'bg-[var(--surface-pill)] text-[var(--text-primary)] hover:bg-[var(--surface-active)]'
+  const chipStyle = getSlashCommandChipStyle(name, category, 'composer')
 
   const tooltipTitle =
     lowerName === 'do'
@@ -526,23 +666,7 @@ function SlashCommandChipView({
       >
         <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center">
           <span className="inline-flex items-center justify-center transition-opacity duration-100 group-hover/chip:opacity-0">
-            {lowerName === 'do' ? (
-              <Zap className="size-3.5" strokeWidth={2.1} />
-            ) : lowerName === 'fix' ? (
-              <Wrench className="size-3.5" strokeWidth={2} />
-            ) : isTeam ? (
-              <Users className="size-3.5" strokeWidth={2.1} />
-            ) : lowerName === 'spec' ? (
-              <Layers className="size-3.5" strokeWidth={2} />
-            ) : lowerName === 'log' ? (
-              <ClipboardCheck className="size-3.5" strokeWidth={2} />
-            ) : category === 'skill' ? (
-              <Sparkles className="size-3.5" strokeWidth={2} />
-            ) : category === 'workbench' ? (
-              <Command className="size-3.5" strokeWidth={2} />
-            ) : (
-              <Terminal className="size-3.5" strokeWidth={2} />
-            )}
+            <SlashCommandIcon name={name} category={category} />
           </span>
           <button
             type="button"
@@ -572,18 +696,7 @@ function CommandFlagChipView({
   selected
 }: NodeViewProps): React.JSX.Element {
   const flag = String(node.attrs.flag ?? '')
-  const lowerFlag = flag.toLowerCase()
-
-  const flagStyle =
-    lowerFlag === '--plan'
-      ? 'bg-sky-500/12 text-sky-700 hover:bg-sky-500/18 dark:bg-sky-500/20 dark:text-sky-300 dark:hover:bg-sky-500/28'
-      : lowerFlag === '--auto'
-        ? 'bg-violet-500/12 text-violet-700 hover:bg-violet-500/18 dark:bg-violet-500/20 dark:text-violet-300 dark:hover:bg-violet-500/28'
-        : lowerFlag === '--eco'
-          ? 'bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/18 dark:bg-emerald-500/20 dark:text-emerald-300 dark:hover:bg-emerald-500/28'
-          : lowerFlag === 'run'
-            ? 'bg-amber-500/12 text-amber-800 hover:bg-amber-500/18 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/28'
-            : 'bg-[var(--surface-pill)] text-[var(--text-secondary)] hover:bg-[var(--surface-active)]'
+  const flagStyle = getCommandFlagChipStyle(flag, 'composer')
 
   const handleRemove = (e: React.MouseEvent): void => {
     e.preventDefault()

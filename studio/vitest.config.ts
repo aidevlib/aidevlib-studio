@@ -2,6 +2,7 @@ import { resolve } from 'node:path'
 import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
+  esbuild: { jsx: 'automatic' },
   define: {
     __AIDEVLIB_ENABLE_PROTOTYPE_EXTENSION__: JSON.stringify(true)
   },

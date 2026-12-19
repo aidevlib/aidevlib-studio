@@ -42,6 +42,9 @@ import type {
   StopBackgroundTaskInput,
   ResolveQuestionInput,
   SendTurnInput,
+  SubmitMessageInput,
+  ChangeQueuedMessageInput,
+  QueuedMessage,
   SlashCommandItem,
   SpecPackageFilter,
   SpecPackageRecord,
@@ -536,6 +539,8 @@ export type BotStreamEvent =
     }
 
 export interface WorkbenchBootstrapData {
+  queuedMessages: QueuedMessage[]
+  runningThreadIds: string[]
   projects: ProjectRecord[]
   preferences: ProjectPreference[]
   threads: ThreadRecord[]
@@ -1216,6 +1221,10 @@ export interface WorkbenchApi {
 
   // Chat streaming
   sendTurn(input: SendTurnInput): Promise<{ userTurnId: string; assistantTurnId: string }>
+  submitMessage(input: SubmitMessageInput): Promise<void>
+  warmupChat(provider: ProviderId, projectId: string | null): Promise<void>
+  changeQueuedMessage(input: ChangeQueuedMessageInput): Promise<void>
+  forkThread(threadId: string, assistantTurnId?: string): Promise<ThreadRecord>
   stopTurn(threadId: string): Promise<void>
   /** Stop one background task (e.g. a subagent) of the thread's running turn. */
   stopBackgroundTask(input: StopBackgroundTaskInput): Promise<boolean>
@@ -1446,6 +1455,7 @@ export interface WorkbenchApi {
   updateAppSettings(patch: Partial<AppSettings>): Promise<AppSettings>
   openExternal(url: string): Promise<void>
   openLocalPath(absolutePath: string): Promise<{ ok: boolean; error?: string }>
+  saveMarkdown(title: string, content: string): Promise<{ canceled: boolean }>
   launchCliInstallInTerminal(providerId: ProviderId): Promise<{
     ok: boolean
     launched: boolean

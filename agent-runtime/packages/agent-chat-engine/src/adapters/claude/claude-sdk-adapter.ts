@@ -23,6 +23,7 @@ import {
   isHighRiskShellCommand,
   probeProviderBinary,
   type AdapterRunTurnRequest,
+  type SteerTurnInput,
   type StructuredAgentAdapter
 } from '../adapter-contract.js'
 
@@ -816,14 +817,218 @@ function parseClaudeQuestionTool(
   return fields.length > 0 ? { fields, keys } : null
 }
 
+const DEFAULT_CLAUDE_IDLE_TIMEOUT_MS = 15 * 60 * 1000
+const CLAUDE_INTERRUPT_FALLBACK_MS = 3_000
+const CLAUDE_STEER_HANDOFF_TIMEOUT_MS = 30_000
+
+function claudeUserMessage(
+  input: Pick<AdapterRunTurnRequest, 'text' | 'attachments'>,
+  sessionId: string | null,
+  uuid: string
+): Record<string, unknown> {
+  const files = input.attachments.flatMap(a => a.kind === 'file' && a.path ? [a.path] : [])
+  const text = files.length ? `${input.text}\n\n[Referenced files: ${files.join(', ')}]` : input.text
+  const blocks: Array<Record<string, unknown>> = input.attachments
+    .filter(a => a.kind === 'image' && a.base64)
+    .map(image => ({
+      type: 'image',
+      source: { type: 'base64', media_type: image.mimeType || 'image/png', data: image.base64 }
+    }))
+  if (blocks.length && text) blocks.push({ type: 'text', text })
+  return {
+    type: 'user',
+    uuid,
+    session_id: sessionId ?? '',
+    parent_tool_use_id: null,
+    message: { role: 'user', content: blocks.length ? blocks : text }
+  }
+}
+
+// As of Claude Code 2.1.339, 'next' joins the first request after automatic compaction.
+function nextAfterCompaction(version: unknown): boolean {
+  const parts = typeof version === 'string' && version.match(/^(\d+)\.(\d+)\.(\d+)/)
+  if (!parts) return false
+  const [, major, minor, patch] = parts.map(Number)
+  return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 339)))
+}
+
+export interface ClaudeQueryHandle extends AsyncIterable<unknown> {
+  interrupt?: () => Promise<unknown>
+  setModel?: (model?: string) => Promise<void>
+  setPermissionMode?: (mode: string) => Promise<unknown>
+  stopTask?: (taskId: string) => Promise<void>
+  close?: () => void
+}
+
+export interface ClaudeSdkAdapterOptions {
+  queryFn?: (args: {
+    prompt: AsyncIterable<unknown>
+    options: Record<string, unknown>
+  }) => ClaudeQueryHandle
+  probeFn?: () => Promise<ProviderProbeInfo>
+  idleTimeoutMs?: number
+}
+
+export interface ClaudeUserMessageQueue {
+  messages: AsyncGenerator<Record<string, unknown>, void>
+  push: (msg: Record<string, unknown>) => Promise<void>
+  end: () => void
+  fail: (err: Error) => void
+}
+
+interface QueuedClaudeUserMessage {
+  msg: Record<string, unknown>
+  resolve: () => void
+  reject: (err: Error) => void
+}
+
+export function createClaudeUserMessageQueue(): ClaudeUserMessageQueue {
+  const queued: QueuedClaudeUserMessage[] = []
+  let inFlight: QueuedClaudeUserMessage | null = null
+  let wake: (() => void) | null = null
+  let ended = false
+  let failure: Error | null = null
+
+  const notify = (): void => {
+    const w = wake
+    wake = null
+    w?.()
+  }
+
+  async function* drain(): AsyncGenerator<Record<string, unknown>, void> {
+    for (;;) {
+      const next = queued.shift()
+      if (next) {
+        inFlight = next
+        let yielded = false
+        try {
+          yield next.msg
+          yielded = true
+        } finally {
+          inFlight = null
+          if (yielded) {
+            next.resolve()
+          } else {
+            next.reject(failure ?? new Error('Claude user message stream closed before delivery'))
+          }
+        }
+        continue
+      }
+      if (ended || failure) {
+        return
+      }
+      await new Promise<void>((resolve) => {
+        wake = resolve
+      })
+    }
+  }
+
+  return {
+    messages: drain(),
+    push: (msg) =>
+      new Promise<void>((resolve, reject) => {
+        if (failure) {
+          reject(failure)
+          return
+        }
+        if (ended) {
+          reject(new Error('Claude user message queue is ended'))
+          return
+        }
+        queued.push({ msg, resolve, reject })
+        notify()
+      }),
+    end: () => {
+      ended = true
+      notify()
+    },
+    fail: (err) => {
+      failure ??= err
+      for (const entry of queued.splice(0)) {
+        entry.reject(err)
+      }
+      if (inFlight) {
+        const pending = inFlight
+        inFlight = null
+        pending.reject(err)
+      }
+      notify()
+    }
+  }
+}
+
+interface ActiveClaudeTurn {
+  sentUuids: Set<string>
+  awaitingEcho: Map<string, { resolve: () => void; reject: (error: Error) => void }>
+  handoffTimer: ReturnType<typeof setTimeout> | null
+  compacting: boolean
+  checkpoint?: string
+  request: AdapterRunTurnRequest
+  claudePerm: ReturnType<typeof resolveClaudePermissionConfig>
+  allowedForThread: Set<string>
+  localCfg: ReturnType<typeof readClaudeLocalConfig>
+  resolvedSessionId: string | null
+  usage: TurnUsage | null
+  streamedAnyDelta: boolean
+  accumulatedStepOutputTokens: number
+  currentStepOutputTokens: number
+  activeTools: Map<string, ToolCallMeta>
+  observedPrimaryModel: string | null
+  effectiveConfiguredWindow: number | null
+  taskTracker: ClaudeTaskFrameTracker
+  subagentModelsSent: Set<string>
+  steerReady: boolean
+  inputWritten: boolean
+  stopped: boolean
+  settled: boolean
+  interruptFallbackTimer: ReturnType<typeof setTimeout> | null
+  cleanupAbort: (() => void) | null
+  resolve: (res: {
+    nativeSessionId: string | null
+    usage: TurnUsage | null
+    stopped: boolean
+  }) => void
+  reject: (err: Error) => void
+}
+
+interface PersistentClaudeSession {
+  threadId: string
+  cwd: string
+  executablePath: string
+  effort: EffortLevel | null
+  modelId: string | null
+  sdkPermissionMode: 'plan' | 'acceptEdits' | 'bypassPermissions'
+  allowDangerouslySkipPermissions: boolean
+  nativeSessionId: string | null
+  initialized: boolean
+  interrupting: boolean
+  nextAfterCompaction: boolean
+  localCfg: ReturnType<typeof readClaudeLocalConfig>
+  queue: ClaudeUserMessageQueue
+  query: ClaudeQueryHandle
+  abortController: AbortController
+  activeTurn: ActiveClaudeTurn | null
+  idleTimer: ReturnType<typeof setTimeout> | null
+  closed: boolean
+}
+
 export class ClaudeSdkAdapter implements StructuredAgentAdapter {
   readonly providerId = 'claude' as const
+  private readonly queryFn?: ClaudeSdkAdapterOptions['queryFn']
+  private readonly probeFn?: () => Promise<ProviderProbeInfo>
+  private readonly idleTimeoutMs: number
   private cachedProbe: ProviderProbeInfo | null = null
   private readonly sessionAlwaysAllowedTools = new Map<string, Set<string>>()
-  private readonly activeQueries = new Map<string, { stopTask?: (taskId: string) => Promise<void> }>()
+  private readonly persistentSessions = new Map<string, PersistentClaudeSession>()
+
+  constructor(options: ClaudeSdkAdapterOptions = {}) {
+    this.queryFn = options.queryFn
+    this.probeFn = options.probeFn
+    this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_CLAUDE_IDLE_TIMEOUT_MS
+  }
 
   async probe(): Promise<ProviderProbeInfo> {
-    this.cachedProbe = await probeProviderBinary('claude')
+    this.cachedProbe = this.probeFn ? await this.probeFn() : await probeProviderBinary('claude')
     return this.cachedProbe
   }
 
@@ -831,22 +1036,113 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
     return readLocalClaudeModels()
   }
 
-  async runTurn(request: AdapterRunTurnRequest): Promise<{
-    nativeSessionId: string | null
-    usage: TurnUsage | null
-    stopped: boolean
-  }> {
-    const probe = this.cachedProbe ?? (await this.probe())
-    if (!probe.installed || !probe.executablePath) {
-      throw new Error(`${probe.name} CLI (${probe.command}) 未安装。${probe.installHint}`)
+  private clearIdleTimer(session: PersistentClaudeSession): void {
+    if (session.idleTimer) {
+      clearTimeout(session.idleTimer)
+      session.idleTimer = null
     }
+  }
 
-    const sdk = await import('@anthropic-ai/claude-agent-sdk')
-    const abortController = new AbortController()
-    const onAbort = (): void => {
-      abortController.abort()
+  private armIdleTimer(session: PersistentClaudeSession): void {
+    this.clearIdleTimer(session)
+    if (session.closed || session.activeTurn !== null || this.idleTimeoutMs <= 0) {
+      return
     }
-    request.signal.addEventListener('abort', onAbort, { once: true })
+    session.idleTimer = setTimeout(() => {
+      session.idleTimer = null
+      if (session.activeTurn === null) {
+        this.disposeSession(session)
+      }
+    }, this.idleTimeoutMs)
+    session.idleTimer.unref?.()
+  }
+
+  private settleTurn(
+    session: PersistentClaudeSession,
+    outcome:
+      | {
+          ok: true
+          result: { nativeSessionId: string | null; usage: TurnUsage | null; stopped: boolean }
+        }
+      | { ok: false; error: Error }
+  ): void {
+    const turn = session.activeTurn
+    if (!turn || turn.settled) return
+    turn.settled = true
+    if (turn.handoffTimer) clearTimeout(turn.handoffTimer)
+    for (const pending of turn.awaitingEcho.values()) {
+      pending.reject(new Error('Claude 会话已结束，无法确认补充消息是否送达'))
+    }
+    turn.awaitingEcho.clear()
+    if (turn.interruptFallbackTimer) {
+      clearTimeout(turn.interruptFallbackTimer)
+      turn.interruptFallbackTimer = null
+    }
+    turn.cleanupAbort?.()
+    turn.cleanupAbort = null
+    if (session.activeTurn === turn) {
+      session.activeTurn = null
+    }
+    if (outcome.ok) {
+      turn.resolve(outcome.result)
+    } else {
+      turn.reject(outcome.error)
+    }
+    this.armIdleTimer(session)
+  }
+
+  private disposeSession(session: PersistentClaudeSession, error?: Error): void {
+    if (session.closed) return
+    session.closed = true
+    this.clearIdleTimer(session)
+    if (this.persistentSessions.get(session.threadId) === session) {
+      this.persistentSessions.delete(session.threadId)
+    }
+    const turn = session.activeTurn
+    if (turn && !turn.settled) {
+      if (turn.stopped || turn.request.signal.aborted) {
+        this.settleTurn(session, {
+          ok: true,
+          result: {
+            nativeSessionId: turn.resolvedSessionId ?? session.nativeSessionId,
+            usage: turn.usage,
+            stopped: true
+          }
+        })
+      } else {
+        this.settleTurn(session, {
+          ok: false,
+          error: error ?? new Error('Claude session closed')
+        })
+      }
+    }
+    if (error || turn) {
+      session.queue.fail(error ?? new Error('Claude session closed'))
+    } else {
+      session.queue.end()
+    }
+    session.abortController.abort()
+    try {
+      session.query.close?.()
+    } catch {
+      // Ignore close errors
+    }
+  }
+
+  private async createPersistentSession(input: {
+    threadId: string
+    cwd: string
+    executablePath: string
+    modelId: string | null
+    effort: EffortLevel | null
+    nativeSessionId: string | null
+    claudePerm: ReturnType<typeof resolveClaudePermissionConfig>
+  }): Promise<PersistentClaudeSession> {
+    const queryFn =
+      this.queryFn ??
+      ((await import('@anthropic-ai/claude-agent-sdk')).query as unknown as NonNullable<
+        ClaudeSdkAdapterOptions['queryFn']
+      >)
 
     const env: Record<string, string> = {}
     for (const [key, val] of Object.entries(buildSpawnEnv())) {
@@ -858,90 +1154,30 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
     delete env.CLAUDECODE
     delete env.CLAUDE_CODE_ENTRYPOINT
 
-    const fileHints = request.attachments
-      .filter((a) => a.kind === 'file' && a.path)
-      .map((a) => a.path as string)
+    const abortController = new AbortController()
+    const queue = createClaudeUserMessageQueue()
 
-    const textBody =
-      fileHints.length > 0
-        ? `${request.text}\n\n[Referenced files: ${fileHints.join(', ')}]`
-        : request.text
-
-    // Build prompt input (plain string unless images are attached)
-    const imageAttachments = request.attachments.filter((a) => a.kind === 'image' && a.base64)
-    let promptInput: string | AsyncIterable<unknown> = textBody
-    if (imageAttachments.length > 0) {
-      const contentBlocks: Array<Record<string, unknown>> = imageAttachments.map((img) => ({
-        type: 'image',
-        source: {
-          type: 'base64',
-          media_type: img.mimeType || 'image/png',
-          data: img.base64
-        }
-      }))
-      contentBlocks.push({ type: 'text', text: textBody })
-      promptInput = (async function* () {
-        yield {
-          type: 'user',
-          message: { role: 'user', content: contentBlocks }
-        }
-      })()
-    }
-
-    let resolvedSessionId = request.nativeSessionId
-    let usage: TurnUsage | null = null
-    let streamedAnyDelta = false
-    let accumulatedStepOutputTokens = 0
-    let currentStepOutputTokens = 0
-    const activeTools = new Map<string, ToolCallMeta>()
-    const localCfg = readClaudeLocalConfig()
-    const baseConfiguredWindow = resolveConfiguredClaudeContextWindow(
-      request.modelId,
-      localCfg.env,
-      localCfg.defaultSettingModel
-    )
-    let observedPrimaryModel: string | null = null
-    let effectiveConfiguredWindow = baseConfiguredWindow
-
-    const syncObservedModel = (candidateModel: unknown): void => {
-      if (typeof candidateModel !== 'string' || !candidateModel.trim()) return
-      const trimmedModel = candidateModel.trim()
-      if (!observedPrimaryModel || !trimmedModel.toLowerCase().includes('haiku')) {
-        observedPrimaryModel = trimmedModel
-      }
-      const specWin = parseContextWindowFromModelSpec(trimmedModel)
-      if (specWin && (!effectiveConfiguredWindow || specWin > effectiveConfiguredWindow)) {
-        effectiveConfiguredWindow = specWin
-        return
-      }
-      if (!effectiveConfiguredWindow) {
-        effectiveConfiguredWindow = resolveConfiguredClaudeContextWindow(
-          trimmedModel,
-          localCfg.env,
-          localCfg.defaultSettingModel
-        )
-      }
-    }
-
-    const allowedForThread = this.sessionAlwaysAllowedTools.get(request.threadId) ?? new Set<string>()
-    this.sessionAlwaysAllowedTools.set(request.threadId, allowedForThread)
-    const claudePerm = resolveClaudePermissionConfig({
-      executionMode: request.executionMode,
-      permissionMode: request.permissionMode
-    })
+    let session!: PersistentClaudeSession
 
     const options: Record<string, unknown> = {
-      cwd: request.cwd,
+      cwd: input.cwd,
       env,
-      pathToClaudeCodeExecutable: probe.executablePath,
+      pathToClaudeCodeExecutable: input.executablePath,
       includePartialMessages: true,
+      extraArgs: { 'replay-user-messages': null },
       abortController,
-      permissionMode: claudePerm.sdkPermissionMode,
-      ...(claudePerm.allowDangerouslySkipPermissions ? { allowDangerouslySkipPermissions: true } : {}),
+      permissionMode: input.claudePerm.sdkPermissionMode,
+      ...(input.claudePerm.allowDangerouslySkipPermissions
+        ? { allowDangerouslySkipPermissions: true }
+        : {}),
       canUseTool: async (
         toolName: string,
         toolInput: Record<string, unknown>
       ): Promise<Record<string, unknown>> => {
+        const turn = session.activeTurn
+        if (!turn) {
+          return { behavior: 'deny', message: '当前没有活跃的对话轮次' }
+        }
         if (toolName === 'AskUserQuestion') {
           const parsedQuestions = parseClaudeQuestionTool(toolInput)
           if (parsedQuestions) {
@@ -950,12 +1186,13 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
               questions: parsedQuestions.fields
             }
             const answers = await new Promise<QuestionAnswer[] | null>((resolve) => {
-              request.callbacks.onQuestionRequest(meta, resolve)
+              turn.request.callbacks.onQuestionRequest(meta, resolve)
             })
             if (answers === null) {
               return {
                 behavior: 'deny',
-                message: 'The user dismissed these questions without answering. End your turn and wait for them.'
+                message:
+                  'The user dismissed these questions without answering. End your turn and wait for them.'
               }
             }
             const answersMap: Record<string, string | string[]> = {}
@@ -979,7 +1216,8 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
             if (Object.keys(answersMap).length === 0) {
               return {
                 behavior: 'deny',
-                message: 'The user dismissed these questions without answering. End your turn and wait for them.'
+                message:
+                  'The user dismissed these questions without answering. End your turn and wait for them.'
               }
             }
             return {
@@ -988,7 +1226,7 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
             }
           }
         }
-        if (claudePerm.effectiveMode === 'read_only') {
+        if (turn.claudePerm.effectiveMode === 'read_only') {
           if (isClaudeMutatingTool(toolName) || toolName === 'Bash') {
             return {
               behavior: 'deny',
@@ -998,10 +1236,10 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
           }
           return { behavior: 'allow', updatedInput: toolInput }
         }
-        if (claudePerm.effectiveMode === 'full_access') {
+        if (turn.claudePerm.effectiveMode === 'full_access') {
           return { behavior: 'allow', updatedInput: toolInput }
         }
-        if (allowedForThread.has(toolName)) {
+        if (turn.allowedForThread.has(toolName)) {
           return { behavior: 'allow', updatedInput: toolInput }
         }
         const command = typeof toolInput.command === 'string' ? toolInput.command : undefined
@@ -1015,7 +1253,7 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
           toolName,
           title: `允许 Claude 执行 ${summary.title}`,
           command: summary.command,
-          cwd: request.cwd,
+          cwd: turn.request.cwd,
           options: [
             { id: 'allow_once', label: '允许一次', kind: 'allow_once' },
             { id: 'allow_always', label: '本会话始终允许此类操作', kind: 'allow_always' },
@@ -1024,11 +1262,11 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
         }
 
         const chosen = await new Promise<string>((resolve) => {
-          request.callbacks.onApprovalRequest(approval, resolve)
+          turn.request.callbacks.onApprovalRequest(approval, resolve)
         })
 
         if (chosen === 'allow_always') {
-          allowedForThread.add(toolName)
+          turn.allowedForThread.add(toolName)
           return { behavior: 'allow', updatedInput: toolInput }
         }
         if (chosen === 'allow_once') {
@@ -1038,46 +1276,162 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
       }
     }
 
-    if (request.modelId && request.modelId !== 'default') {
-      options.model = request.modelId
+    if (input.modelId && input.modelId !== 'default') {
+      options.model = input.modelId
     }
-    if (request.effort) {
-      options.effort = request.effort as EffortLevel
+    if (input.effort) {
+      options.effort = input.effort
     }
-    if (request.nativeSessionId) {
-      options.resume = request.nativeSessionId
+    if (input.nativeSessionId) {
+      options.resume = input.nativeSessionId
     }
 
-    const taskTracker = new ClaudeTaskFrameTracker()
-    const subagentModelsSent = new Set<string>()
-    let stream: { stopTask?: (taskId: string) => Promise<void> } & AsyncIterable<unknown>
+    const query = queryFn({
+      prompt: queue.messages,
+      options
+    })
 
+    session = {
+      threadId: input.threadId,
+      cwd: input.cwd,
+      executablePath: input.executablePath,
+      effort: input.effort,
+      modelId: input.modelId,
+      sdkPermissionMode: input.claudePerm.sdkPermissionMode,
+      allowDangerouslySkipPermissions: input.claudePerm.allowDangerouslySkipPermissions,
+      nativeSessionId: input.nativeSessionId,
+      initialized: false,
+      interrupting: false,
+      nextAfterCompaction: false,
+      localCfg: readClaudeLocalConfig(),
+      queue,
+      query,
+      abortController,
+      activeTurn: null,
+      idleTimer: null,
+      closed: false
+    }
+    this.persistentSessions.set(input.threadId, session)
+    void this.pumpSession(session)
+    return session
+  }
+
+  private observeInputReceipt(
+    session: PersistentClaudeSession,
+    turn: ActiveClaudeTurn,
+    msg: Record<string, unknown>
+  ): boolean {
+    if (msg.type === 'command_lifecycle' && typeof msg.command_uuid === 'string') {
+      const pending = turn.awaitingEcho.get(msg.command_uuid)
+      if (pending && (msg.state === 'cancelled' || msg.state === 'discarded' || msg.state === 'refused')) {
+        const error = new Error('Claude 未确认补充消息')
+        turn.awaitingEcho.delete(msg.command_uuid)
+        pending.reject(error)
+        // The interrupted step already ended and the replacement will not run.
+        if (turn.handoffTimer && !turn.awaitingEcho.size) this.disposeSession(session, error)
+      }
+      return false
+    }
+    if (msg.type !== 'user' && msg.type !== 'assistant' && msg.type !== 'stream_event' && msg.type !== 'result') {
+      return true
+    }
+    if (!msg.user_message_uuid && !msg.user_message_uuids && msg.type !== 'user') return true
+    const ids: string[] = Array.isArray(msg.user_message_uuids)
+      ? msg.user_message_uuids.filter(id => typeof id === 'string' && id.length)
+      : []
+    if (typeof msg.user_message_uuid === 'string' && msg.user_message_uuid) ids.push(msg.user_message_uuid)
+    if (!ids.length && msg.type === 'user' && typeof msg.uuid === 'string' && turn.awaitingEcho.has(msg.uuid)) {
+      ids.push(msg.uuid)
+    }
+    // A delayed reply for a previous input must not complete the next turn on a warm session.
+    if (ids.length && !ids.some(id => turn.sentUuids.has(id))) return false
+    for (const id of ids) {
+      const pending = turn.awaitingEcho.get(id)
+      if (!pending) continue
+      turn.awaitingEcho.delete(id)
+      if (msg.type === 'result' && msg.terminal_reason === 'aborted_streaming' && msg.user_message_uuid === id) {
+        pending.reject(new Error('Claude 在处理补充消息前已停止'))
+      } else {
+        pending.resolve()
+      }
+    }
+    if (turn.handoffTimer && !turn.awaitingEcho.size) {
+      clearTimeout(turn.handoffTimer)
+      turn.handoffTimer = null
+    }
+    return true
+  }
+
+  private async pumpSession(session: PersistentClaudeSession): Promise<void> {
     try {
-      stream = sdk.query({
-        prompt: promptInput as never,
-        options: options as never
-      }) as unknown as typeof stream
-      this.activeQueries.set(request.threadId, stream)
-
-      for await (const rawMessage of stream) {
+      for await (const rawMessage of session.query) {
         const msg = asRecord(rawMessage)
         if (!msg) continue
 
-        if (typeof msg.session_id === 'string' && msg.session_id.length > 0) {
-          resolvedSessionId = msg.session_id
-          request.callbacks.onSessionId?.(resolvedSessionId)
+        const msgType = typeof msg.type === 'string' ? msg.type : ''
+        const parentToolUseId = readNonEmptyString(msg.parent_tool_use_id)
+        const turn = session.activeTurn
+        if (!turn || turn.settled) continue
+
+        if (!parentToolUseId) {
+          const sessionId = readNonEmptyString(msg.session_id)
+          const isInit = msgType === 'system' && msg.subtype === 'init'
+          if (!isInit && session.initialized && sessionId && turn.resolvedSessionId && sessionId !== turn.resolvedSessionId) {
+            continue
+          }
+          if (!this.observeInputReceipt(session, turn, msg)) continue
+          if (sessionId && sessionId !== turn.resolvedSessionId) {
+            session.nativeSessionId = sessionId
+            turn.resolvedSessionId = sessionId
+            turn.request.callbacks.onSessionId?.(sessionId)
+          }
+          if (isInit) {
+            session.nextAfterCompaction = nextAfterCompaction(msg.claude_code_version)
+          }
+          if (turn.handoffTimer && msgType === 'system' && msg.subtype === 'session_state_changed' && msg.state === 'idle') {
+            this.disposeSession(session, new Error('Claude 已空闲，未确认补充消息'))
+            return
+          }
+          if (msgType === 'system' && msg.subtype === 'status') {
+            turn.compacting = msg.status === 'compacting'
+          }
+          if (!session.initialized && (isInit || msgType === 'stream_event' || msgType === 'assistant')) {
+            session.initialized = true
+            turn.steerReady = true
+            turn.request.callbacks.onPhaseChange?.('waiting_model')
+            turn.request.callbacks.onSteerReady?.()
+          }
         }
 
-        const msgType = typeof msg.type === 'string' ? msg.type : ''
-        // Non-null on frames produced inside a subagent started by that tool_use.
-        const parentToolUseId = readNonEmptyString(msg.parent_tool_use_id)
+        const syncObservedModel = (candidateModel: unknown): void => {
+          if (typeof candidateModel !== 'string' || !candidateModel.trim()) return
+          const trimmedModel = candidateModel.trim()
+          if (!turn.observedPrimaryModel || !trimmedModel.toLowerCase().includes('haiku')) {
+            turn.observedPrimaryModel = trimmedModel
+          }
+          const specWin = parseContextWindowFromModelSpec(trimmedModel)
+          if (specWin && (!turn.effectiveConfiguredWindow || specWin > turn.effectiveConfiguredWindow)) {
+            turn.effectiveConfiguredWindow = specWin
+            return
+          }
+          if (!turn.effectiveConfiguredWindow) {
+            turn.effectiveConfiguredWindow = resolveConfiguredClaudeContextWindow(
+              trimmedModel,
+              turn.localCfg.env,
+              turn.localCfg.defaultSettingModel
+            )
+          }
+        }
 
         if (msgType === 'system') {
-          for (const frame of taskTracker.handle(msg)) {
+          for (const frame of turn.taskTracker.handle(msg)) {
             if (frame.kind === 'subagent') {
-              request.callbacks.onSubagentUpdate?.({ toolUseId: frame.toolUseId, patch: frame.patch })
+              turn.request.callbacks.onSubagentUpdate?.({
+                toolUseId: frame.toolUseId,
+                patch: frame.patch
+              })
             } else {
-              request.callbacks.onBackgroundTasks?.(frame.tasks)
+              turn.request.callbacks.onBackgroundTasks?.(frame.tasks)
             }
           }
           if (!parentToolUseId) {
@@ -1096,21 +1450,21 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
               ? msg.ttft_ms
               : undefined
           if (eventType === 'message_start') {
-            currentStepOutputTokens = 0
-            request.callbacks.onApiStepEvent?.({ phase: 'start', ttftMs: frameTtftMs })
+            turn.currentStepOutputTokens = 0
+            turn.request.callbacks.onApiStepEvent?.({ phase: 'start', ttftMs: frameTtftMs })
           } else if (eventType === 'content_block_delta') {
             if (frameTtftMs !== undefined) {
-              request.callbacks.onStreamActivity?.(0, { ttftMs: frameTtftMs })
+              turn.request.callbacks.onStreamActivity?.(0, { ttftMs: frameTtftMs })
             }
             const delta = asRecord(event?.delta)
             const deltaType = typeof delta?.type === 'string' ? delta.type : ''
             if (deltaType === 'text_delta' && typeof delta?.text === 'string') {
-              streamedAnyDelta = true
-              request.callbacks.onTextDelta(delta.text)
+              turn.streamedAnyDelta = true
+              turn.request.callbacks.onTextDelta(delta.text)
             } else if (deltaType === 'thinking_delta' && typeof delta?.thinking === 'string') {
-              request.callbacks.onThinkingDelta(delta.thinking)
+              turn.request.callbacks.onThinkingDelta(delta.thinking)
             } else if (deltaType === 'input_json_delta' && typeof delta?.partial_json === 'string') {
-              request.callbacks.onStreamActivity?.(delta.partial_json.length)
+              turn.request.callbacks.onStreamActivity?.(delta.partial_json.length)
             }
           } else if (eventType === 'message_delta') {
             const evUsage = asRecord(event?.usage)
@@ -1118,13 +1472,13 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
               typeof evUsage?.output_tokens === 'number' && evUsage.output_tokens > 0
                 ? evUsage.output_tokens
                 : undefined
-            if (stepOut !== undefined && stepOut > currentStepOutputTokens) {
-              currentStepOutputTokens = stepOut
+            if (stepOut !== undefined && stepOut > turn.currentStepOutputTokens) {
+              turn.currentStepOutputTokens = stepOut
             }
           } else if (eventType === 'message_stop') {
-            accumulatedStepOutputTokens += currentStepOutputTokens
-            currentStepOutputTokens = 0
-            request.callbacks.onApiStepEvent?.({ phase: 'end' })
+            turn.accumulatedStepOutputTokens += turn.currentStepOutputTokens
+            turn.currentStepOutputTokens = 0
+            turn.request.callbacks.onApiStepEvent?.({ phase: 'end' })
           }
           continue
         }
@@ -1137,10 +1491,10 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
           if (
             subagentModel &&
             subagentModel !== '<synthetic>' &&
-            !subagentModelsSent.has(parentToolUseId)
+            !turn.subagentModelsSent.has(parentToolUseId)
           ) {
-            subagentModelsSent.add(parentToolUseId)
-            request.callbacks.onSubagentUpdate?.({
+            turn.subagentModelsSent.add(parentToolUseId)
+            turn.request.callbacks.onSubagentUpdate?.({
               toolUseId: parentToolUseId,
               patch: { model: subagentModel }
             })
@@ -1150,54 +1504,56 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
             const b = asRecord(block)
             if (b?.type !== 'tool_use') continue
             const meta = this.buildToolCallMeta(b, parentToolUseId)
-            activeTools.set(meta.toolCallId!, meta)
-            request.callbacks.onToolCall({ ...meta, status: 'running' })
+            turn.activeTools.set(meta.toolCallId!, meta)
+            turn.request.callbacks.onToolCall({ ...meta, status: 'running' })
           }
           continue
         }
 
         if (msgType === 'assistant') {
+          turn.checkpoint = readNonEmptyString(msg.uuid)
           const inner = asRecord(msg.message)
           syncObservedModel(inner?.model)
           const msgUsage = asRecord(inner?.usage)
           if (msgUsage) {
-            usage = parseClaudeAssistantUsage(msgUsage, usage)
+            turn.usage = parseClaudeAssistantUsage(msgUsage, turn.usage)
             const stepReportedOut =
               typeof msgUsage.output_tokens === 'number' && msgUsage.output_tokens > 0
                 ? msgUsage.output_tokens
                 : 0
-            if (stepReportedOut > currentStepOutputTokens) {
-              currentStepOutputTokens = stepReportedOut
+            if (stepReportedOut > turn.currentStepOutputTokens) {
+              turn.currentStepOutputTokens = stepReportedOut
             }
-            const totalStreamedStepOut = accumulatedStepOutputTokens + currentStepOutputTokens
-            if (totalStreamedStepOut > (usage.outputTokens ?? 0)) {
-              usage = { ...usage, outputTokens: totalStreamedStepOut }
+            const totalStreamedStepOut =
+              turn.accumulatedStepOutputTokens + turn.currentStepOutputTokens
+            if (totalStreamedStepOut > (turn.usage.outputTokens ?? 0)) {
+              turn.usage = { ...turn.usage, outputTokens: totalStreamedStepOut }
             }
             if (
-              effectiveConfiguredWindow &&
-              effectiveConfiguredWindow > 0 &&
-              (usage.contextWindow === undefined ||
-                (usage.contextWindow === CLAUDE_DEFAULT_CONTEXT_WINDOW &&
-                  effectiveConfiguredWindow > CLAUDE_DEFAULT_CONTEXT_WINDOW))
+              turn.effectiveConfiguredWindow &&
+              turn.effectiveConfiguredWindow > 0 &&
+              (turn.usage.contextWindow === undefined ||
+                (turn.usage.contextWindow === CLAUDE_DEFAULT_CONTEXT_WINDOW &&
+                  turn.effectiveConfiguredWindow > CLAUDE_DEFAULT_CONTEXT_WINDOW))
             ) {
-              usage = { ...usage, contextWindow: effectiveConfiguredWindow }
+              turn.usage = { ...turn.usage, contextWindow: turn.effectiveConfiguredWindow }
             }
-            request.callbacks.onUsage?.(usage)
+            turn.request.callbacks.onUsage?.(turn.usage)
           }
           const content = Array.isArray(inner?.content) ? inner.content : []
           for (const block of content) {
             const b = asRecord(block)
             if (!b) continue
-            if (b.type === 'text' && typeof b.text === 'string' && !streamedAnyDelta) {
-              request.callbacks.onTextDelta(b.text)
+            if (b.type === 'text' && typeof b.text === 'string' && !turn.streamedAnyDelta) {
+              turn.request.callbacks.onTextDelta(b.text)
             } else if (b.type === 'tool_use') {
               const meta = this.buildToolCallMeta(b)
-              activeTools.set(meta.toolCallId!, meta)
-              request.callbacks.onToolCall({ ...meta, status: 'running' })
+              turn.activeTools.set(meta.toolCallId!, meta)
+              turn.request.callbacks.onToolCall({ ...meta, status: 'running' })
             }
           }
           // Reset partial delta flag between assistant turns inside a multi-tool loop
-          streamedAnyDelta = false
+          turn.streamedAnyDelta = false
           continue
         }
 
@@ -1208,7 +1564,7 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
           for (const block of content) {
             const b = asRecord(block)
             if (b?.type === 'tool_result' && typeof b.tool_use_id === 'string') {
-              const existing = activeTools.get(b.tool_use_id)
+              const existing = turn.activeTools.get(b.tool_use_id)
               if (existing) {
                 let outputText = ''
                 if (typeof b.content === 'string') {
@@ -1230,8 +1586,8 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
                   ...existing,
                   output: outputText.slice(0, 12_000) || undefined
                 }
-                activeTools.set(b.tool_use_id, updated)
-                request.callbacks.onToolCall({
+                turn.activeTools.set(b.tool_use_id, updated)
+                turn.request.callbacks.onToolCall({
                   ...updated,
                   status: isError ? 'error' : 'completed'
                 })
@@ -1244,42 +1600,295 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
         if (msgType === 'result') {
           // Only the root result belongs to this turn; a subagent's result never ends or fails it.
           if (parentToolUseId) continue
-          const parsedResultUsage = parseClaudeResultUsage(msg, usage, {
-            primaryModel: observedPrimaryModel ?? request.modelId,
-            configuredContextWindow: effectiveConfiguredWindow
+          const parsedResultUsage = parseClaudeResultUsage(msg, turn.usage, {
+            primaryModel: turn.observedPrimaryModel ?? turn.request.modelId,
+            configuredContextWindow: turn.effectiveConfiguredWindow
           })
           if (parsedResultUsage) {
-            const totalStepOut = accumulatedStepOutputTokens + currentStepOutputTokens
-            usage =
+            const totalStepOut = turn.accumulatedStepOutputTokens + turn.currentStepOutputTokens
+            turn.usage =
               totalStepOut > (parsedResultUsage.outputTokens ?? 0)
                 ? { ...parsedResultUsage, outputTokens: totalStepOut }
                 : parsedResultUsage
-            request.callbacks.onUsage?.(usage)
+            turn.request.callbacks.onUsage?.(turn.usage)
           }
-          if (msg.is_error === true && typeof msg.result === 'string' && msg.result.trim()) {
-            throw new Error(msg.result)
+          const stopped = turn.stopped || turn.request.signal.aborted
+          const cutShort = msg.terminal_reason === 'aborted_streaming' || msg.terminal_reason === 'aborted_tools'
+          if (!stopped && turn.awaitingEcho.size && (cutShort || msg.is_error !== true)) {
+            // A priority 'now' message can end the prior step before Claude echoes the new input.
+            // Keep the same Studio turn open, including when a completed result raced the write.
+            turn.checkpoint = undefined
+            turn.compacting = false
+            turn.streamedAnyDelta = false
+            turn.handoffTimer ??= setTimeout(() => {
+              if (session.activeTurn === turn && turn.awaitingEcho.size) {
+                this.disposeSession(session, new Error('Claude 未确认补充消息，已断开会话以防串轮'))
+              }
+            }, CLAUDE_STEER_HANDOFF_TIMEOUT_MS)
+            turn.handoffTimer.unref?.()
+            continue
+          }
+          if (!stopped && msg.is_error === true) {
+            const error = new Error(readNonEmptyString(msg.result) ?? 'Claude 执行失败')
+            if (turn.awaitingEcho.size) this.disposeSession(session, error)
+            else this.settleTurn(session, { ok: false, error })
+          } else {
+            if (!stopped && turn.checkpoint) turn.request.callbacks.onCheckpoint?.(turn.checkpoint)
+            this.settleTurn(session, {
+              ok: true,
+              result: {
+                nativeSessionId: turn.resolvedSessionId ?? session.nativeSessionId,
+                usage: turn.usage,
+                stopped
+              }
+            })
           }
         }
       }
 
-      return {
-        nativeSessionId: resolvedSessionId,
-        usage,
-        stopped: request.signal.aborted
-      }
+      this.disposeSession(session, new Error('Claude session ended unexpectedly'))
     } catch (err) {
-      if (request.signal.aborted) {
-        return {
-          nativeSessionId: resolvedSessionId,
-          usage,
-          stopped: true
+      const error = err instanceof Error ? err : new Error(String(err))
+      this.disposeSession(session, error)
+    }
+  }
+
+  async steerTurn(input: SteerTurnInput): Promise<'accepted' | 'unavailable'> {
+    const session = this.persistentSessions.get(input.threadId)
+    const turn = session?.activeTurn
+    if (!session || session.closed || !turn || !turn.steerReady || turn.stopped || turn.settled) {
+      return 'unavailable'
+    }
+    if (turn.sentUuids.has(input.clientMessageId)) {
+      throw new Error('Claude 补充消息已提交，请勿重复发送')
+    }
+    const message = claudeUserMessage(input, session.nativeSessionId, input.clientMessageId)
+    message.priority = turn.compacting && session.nextAfterCompaction ? 'next' : 'now'
+    turn.checkpoint = undefined
+    turn.sentUuids.add(input.clientMessageId)
+    // The SDK consuming the input iterator only proves a write, not delivery to the turn.
+    await new Promise<void>((resolve, reject) => {
+      turn.awaitingEcho.set(input.clientMessageId, { resolve, reject })
+      void session.queue.push(message).catch((error) => {
+        if (session.activeTurn === turn && turn.awaitingEcho.has(input.clientMessageId)) {
+          this.disposeSession(session, error instanceof Error ? error : new Error(String(error)))
+        }
+      })
+    })
+    return 'accepted'
+  }
+
+  async forkSession(input: { cwd: string; nativeSessionId: string; checkpoint: string }): Promise<string> {
+    if (!input.checkpoint.trim()) throw new Error('Claude 分支缺少消息位置')
+    const { forkSession } = await import('@anthropic-ai/claude-agent-sdk')
+    const { sessionId } = await forkSession(input.nativeSessionId, {
+      dir: input.cwd,
+      upToMessageId: input.checkpoint
+    })
+    if (!sessionId || sessionId === input.nativeSessionId) throw new Error('Claude 未创建独立会话')
+    return sessionId
+  }
+
+  async runTurn(request: AdapterRunTurnRequest): Promise<{
+    nativeSessionId: string | null
+    usage: TurnUsage | null
+    stopped: boolean
+  }> {
+    const probe = this.cachedProbe ?? (await this.probe())
+    if (request.signal.aborted) {
+      return { nativeSessionId: request.nativeSessionId, stopped: true, usage: null }
+    }
+    if (!probe.installed || !probe.executablePath) {
+      throw new Error(`${probe.name} CLI (${probe.command}) 未安装。${probe.installHint}`)
+    }
+
+    const claudePerm = resolveClaudePermissionConfig({
+      executionMode: request.executionMode,
+      permissionMode: request.permissionMode
+    })
+    const requestedEffort = request.effort ?? null
+    const requestedModelId = request.modelId ?? null
+
+    let session = this.persistentSessions.get(request.threadId)
+    if (session?.activeTurn) throw new Error('Claude 已有进行中的回合')
+    let canReuse =
+      session !== undefined &&
+      !session.closed &&
+      !session.interrupting &&
+      session.cwd === request.cwd &&
+      session.executablePath === probe.executablePath &&
+      session.effort === requestedEffort &&
+      session.nativeSessionId === request.nativeSessionId &&
+      claudePerm.allowDangerouslySkipPermissions === session.allowDangerouslySkipPermissions
+
+    if (canReuse && session) {
+      this.clearIdleTimer(session)
+      if (session.sdkPermissionMode !== claudePerm.sdkPermissionMode) {
+        if (typeof session.query.setPermissionMode === 'function') {
+          try {
+            const reply = asRecord(await session.query.setPermissionMode(claudePerm.sdkPermissionMode))
+            if (reply?.mode != null && reply.mode !== claudePerm.sdkPermissionMode) {
+              canReuse = false
+            } else {
+              session.sdkPermissionMode = claudePerm.sdkPermissionMode
+            }
+          } catch {
+            canReuse = false
+          }
+        } else {
+          canReuse = false
         }
       }
-      throw err
-    } finally {
-      request.signal.removeEventListener('abort', onAbort)
-      this.activeQueries.delete(request.threadId)
+      if (canReuse && session.modelId !== requestedModelId) {
+        if (typeof session.query.setModel === 'function') {
+          try {
+            await session.query.setModel(
+              requestedModelId && requestedModelId !== 'default' ? requestedModelId : undefined
+            )
+            session.modelId = requestedModelId
+          } catch {
+            canReuse = false
+          }
+        } else {
+          canReuse = false
+        }
+      }
     }
+
+    if (request.signal.aborted) {
+      if (session) this.armIdleTimer(session)
+      return { nativeSessionId: request.nativeSessionId, stopped: true, usage: null }
+    }
+    if (!canReuse || !session) {
+      if (session) {
+        this.disposeSession(session)
+      }
+      request.callbacks.onPhaseChange?.('connecting')
+      session = await this.createPersistentSession({
+        threadId: request.threadId,
+        cwd: request.cwd,
+        executablePath: probe.executablePath,
+        modelId: requestedModelId,
+        effort: requestedEffort,
+        nativeSessionId: request.nativeSessionId,
+        claudePerm
+      })
+    }
+
+    if (request.signal.aborted) {
+      this.disposeSession(session)
+      return { nativeSessionId: request.nativeSessionId, stopped: true, usage: null }
+    }
+    if (session.closed) throw new Error('Claude session ended before delivery')
+    const uuid = randomUUID()
+    const userMessage = claudeUserMessage(request, session.nativeSessionId, uuid)
+    const localCfg = session.localCfg
+    const baseConfiguredWindow = resolveConfiguredClaudeContextWindow(
+      request.modelId,
+      localCfg.env,
+      localCfg.defaultSettingModel
+    )
+    const allowedForThread =
+      this.sessionAlwaysAllowedTools.get(request.threadId) ?? new Set<string>()
+    this.sessionAlwaysAllowedTools.set(request.threadId, allowedForThread)
+
+    let turnResolve!: (res: {
+      nativeSessionId: string | null
+      usage: TurnUsage | null
+      stopped: boolean
+    }) => void
+    let turnReject!: (err: Error) => void
+    const turnPromise = new Promise<{
+      nativeSessionId: string | null
+      usage: TurnUsage | null
+      stopped: boolean
+    }>((res, rej) => {
+      turnResolve = res
+      turnReject = rej
+    })
+
+    const activeTurn: ActiveClaudeTurn = {
+      sentUuids: new Set([uuid]),
+      awaitingEcho: new Map(),
+      handoffTimer: null,
+      compacting: false,
+      request,
+      claudePerm,
+      allowedForThread,
+      localCfg,
+      resolvedSessionId: session.nativeSessionId ?? request.nativeSessionId,
+      usage: null,
+      streamedAnyDelta: false,
+      accumulatedStepOutputTokens: 0,
+      currentStepOutputTokens: 0,
+      activeTools: new Map(),
+      observedPrimaryModel: null,
+      effectiveConfiguredWindow: baseConfiguredWindow,
+      taskTracker: new ClaudeTaskFrameTracker(),
+      subagentModelsSent: new Set(),
+      steerReady: session.initialized,
+      inputWritten: false,
+      stopped: false,
+      settled: false,
+      interruptFallbackTimer: null,
+      cleanupAbort: null,
+      resolve: turnResolve,
+      reject: turnReject
+    }
+
+    const current = session
+    const onAbort = (): void => {
+      activeTurn.stopped = true
+      // interrupt() alone can leave unconsumed prompts running after Stop.
+      if (activeTurn.awaitingEcho.size || !activeTurn.steerReady || !activeTurn.inputWritten) {
+        this.disposeSession(current)
+        return
+      }
+      if (typeof current.query.interrupt === 'function') {
+        current.interrupting = true
+        void current.query.interrupt().then((receipt) => {
+          const queued = asRecord(receipt)?.still_queued
+          if (Array.isArray(queued) && queued.some(id => activeTurn.sentUuids.has(id))) {
+            this.disposeSession(current)
+          } else {
+            current.interrupting = false
+          }
+        }, () => this.disposeSession(current))
+      } else {
+        this.disposeSession(current)
+        return
+      }
+      if (!activeTurn.interruptFallbackTimer && !activeTurn.settled) {
+        activeTurn.interruptFallbackTimer = setTimeout(() => {
+          activeTurn.interruptFallbackTimer = null
+          if (!activeTurn.settled) {
+            this.disposeSession(current)
+          }
+        }, CLAUDE_INTERRUPT_FALLBACK_MS)
+        activeTurn.interruptFallbackTimer.unref?.()
+      }
+    }
+    request.signal.addEventListener('abort', onAbort, { once: true })
+    activeTurn.cleanupAbort = () => {
+      request.signal.removeEventListener('abort', onAbort)
+    }
+
+    current.activeTurn = activeTurn
+    void current.queue.push(userMessage).then(
+      () => { activeTurn.inputWritten = true },
+      (err) => {
+        if (current.activeTurn === activeTurn) {
+          this.disposeSession(current, err instanceof Error ? err : new Error(String(err)))
+        }
+      }
+    )
+
+    if (session.initialized) {
+      request.callbacks.onPhaseChange?.('waiting_model')
+      request.callbacks.onSteerReady?.()
+    }
+
+    return turnPromise
   }
 
   private buildToolCallMeta(block: Record<string, unknown>, parentToolUseId?: string): ToolCallMeta {
@@ -1313,7 +1922,7 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
   }
 
   async stopTask(threadId: string, taskId: string): Promise<boolean> {
-    const query = this.activeQueries.get(threadId)
+    const query = this.persistentSessions.get(threadId)?.query
     if (!query?.stopTask) return false
     try {
       await query.stopTask(taskId)
@@ -1325,9 +1934,16 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
 
   async disposeThread(threadId: string): Promise<void> {
     this.sessionAlwaysAllowedTools.delete(threadId)
+    const session = this.persistentSessions.get(threadId)
+    if (session) {
+      this.disposeSession(session)
+    }
   }
 
   async disposeAll(): Promise<void> {
     this.sessionAlwaysAllowedTools.clear()
+    for (const session of [...this.persistentSessions.values()]) {
+      this.disposeSession(session)
+    }
   }
 }

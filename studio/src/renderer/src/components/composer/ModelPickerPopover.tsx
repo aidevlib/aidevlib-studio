@@ -19,6 +19,7 @@ interface ModelPickerPopoverProps {
   openExternal?: boolean
   onOpenExternalChange?: (open: boolean) => void
   compact?: boolean
+  disabled?: boolean
   side?: 'top' | 'bottom'
   align?: 'start' | 'end'
   triggerVariant?: 'ghost' | 'pill' | 'compact'
@@ -47,6 +48,7 @@ export function ModelPickerPopover({
   openExternal,
   onOpenExternalChange,
   compact = false,
+  disabled = false,
   side = 'top',
   align = 'start',
   triggerVariant = 'ghost',
@@ -154,10 +156,16 @@ export function ModelPickerPopover({
         : 'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[13px] font-medium text-[var(--text-secondary)] transition-[background-color,color] duration-140 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]'
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={open && !disabled} onOpenChange={setOpen}>
       <PopoverTrigger
         render={
-          <button type="button" className={triggerClass}>
+          <button
+            type="button"
+            disabled={disabled}
+            aria-label={disabled ? triggerLabel : undefined}
+            title={disabled ? `${triggerLabel}（当前回合结束后可切换模型）` : undefined}
+            className={cn(triggerClass, 'min-w-0 disabled:cursor-not-allowed disabled:opacity-65')}
+          >
             <ProviderIcon
               provider={provider}
               className={cn(triggerVariant === 'compact' ? 'size-3' : 'size-3.5', 'shrink-0')}
@@ -165,6 +173,7 @@ export function ModelPickerPopover({
             <span
               className={cn(
                 'truncate',
+                disabled && 'hidden @min-[390px]:inline',
                 triggerVariant === 'compact'
                   ? 'max-w-[148px]'
                   : compact
@@ -184,7 +193,7 @@ export function ModelPickerPopover({
                 · {EFFORT_BADGE_LABELS[effort]}
               </span>
             )}
-            <ChevronDown className="size-3 shrink-0 text-[var(--text-tertiary)]" />
+            {!disabled && <ChevronDown className="size-3 shrink-0 text-[var(--text-tertiary)]" />}
           </button>
         }
       />

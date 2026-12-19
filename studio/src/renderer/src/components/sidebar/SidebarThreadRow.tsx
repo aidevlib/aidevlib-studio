@@ -5,6 +5,7 @@ import {
   Folder,
   FolderGit2,
   FolderInput,
+  GitFork,
   Loader2,
   MessageSquare,
   MoreHorizontal,
@@ -26,6 +27,7 @@ import {
   DropdownMenuTrigger
 } from '@/components/ui/menu'
 import { cn } from '@/lib/cn'
+import { useWorkbenchStore } from '@/store/workbench-store'
 
 interface SidebarThreadRowProps {
   thread: ThreadRecord
@@ -77,6 +79,7 @@ export function SidebarThreadRow({
   onDelete
 }: SidebarThreadRowProps): React.JSX.Element {
   const renameCancelledRef = useRef(false)
+  const waitingCount = useWorkbenchStore(s => s.queueByThread[thread.id]?.length ?? 0)
   const pendingRenameRef = useRef(false)
   const renameRafRef = useRef<number | null>(null)
 
@@ -210,7 +213,11 @@ export function SidebarThreadRow({
             ) : showPinIcon && thread.pinned ? (
               <Pin className="size-3 shrink-0 text-[var(--text-tertiary)]" strokeWidth={1.75} />
             ) : null}
+            {thread.forkedFrom && <GitFork aria-label="对话分支" className="size-3.5 shrink-0 text-[var(--text-tertiary)]" />}
             <span className="truncate text-[13.5px] leading-5">{thread.title}</span>
+            {waitingCount > 0 && (
+              <span className="shrink-0 text-[10.5px] text-[var(--text-secondary)]">待发 {waitingCount}</span>
+            )}
             {hasDraft && !isSelected && (
               <span className="shrink-0 text-[10.5px] font-medium text-amber-600 dark:text-amber-400">
                 草稿

@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react'
 import {
   Check,
   Code2,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   FileText,
@@ -21,7 +22,10 @@ import {
   ZoomOut
 } from 'lucide-react'
 import type { FilePreviewData } from '@shared/ipc-contract'
-import { useWorkbenchStore, type PreviewTarget } from '@/store/workbench-store'
+import { turnItemStore, useWorkbenchStore, type PreviewTarget } from '@/store/workbench-store'
+import { useKeyedEntity } from '@/store/keyed-entity-store'
+import { chatDocuments, documentInfo, wrapMarkdown } from '@/components/markdown/chat-markdown'
+import { downloadMarkdown } from '@/components/markdown/MarkdownDocumentCard'
 import { MarkdownDocumentWithToc } from '@/components/markdown/MarkdownDocumentWithToc'
 import { MermaidBlock } from '@/components/markdown/MermaidBlock'
 import { CodeLinesView, FileViewerPane } from './FileViewerPane'
@@ -382,6 +386,28 @@ function SvgArtifactViewer({
   )
 }
 
+// Subscribe to the chosen document even when its chat row unmounts. Keep
+// the preview nonce stable so streaming preserves scrolling and source mode.
+function LiveMarkdownPreview({
+  target,
+  itemId,
+  startOffset
+}: {
+  target: Extract<PreviewTarget, { kind: 'artifact' }>
+  itemId: string
+  startOffset: number
+}): React.JSX.Element {
+  const item = useDeferredValue(useKeyedEntity(turnItemStore, itemId))
+  const current = useMemo(() => {
+    if (!item) return target
+    const doc = chatDocuments(item.text, item.status === 'streaming')
+      .find((block) => block.startOffset === startOffset)
+    if (!doc) return target
+    return { ...target, title: documentInfo(doc.content).title, content: doc.content }
+  }, [target, item, startOffset])
+  return <ArtifactPreviewBody target={current} />
+}
+
 function ArtifactPreviewBody({
   target
 }: {
@@ -425,9 +451,9 @@ function ArtifactPreviewBody({
   const handleCopy = (): void => {
     void navigator.clipboard.writeText(target.content).then(() => {
       setCopied(true)
-      showToast('内容已复制到剪贴板', 'success')
+      showToast(target.language === 'markdown' ? 'Markdown 已复制' : '内容已复制到剪贴板', 'success')
       setTimeout(() => setCopied(false), 1500)
-    })
+    }).catch(() => showToast('复制失败，请切到源码后手动复制', 'error'))
   }
 
   const handleSendToChat = (): void => {
@@ -436,7 +462,10 @@ function ArtifactPreviewBody({
       draft = `关于「${target.title}」（${target.sourceFilePath}）：\n`
     } else if (target.content.length <= 2400) {
       const fenceLang = target.language === 'code' ? sourceLanguage : target.language
-      draft = `请基于以下「${target.title}」继续修改：\n\`\`\`${fenceLang}\n${target.content}\n\`\`\`\n`
+      const snippet = fenceLang === 'markdown'
+        ? wrapMarkdown(target.content)
+        : `\`\`\`${fenceLang}\n${target.content}\n\`\`\``
+      draft = `请基于以下「${target.title}」继续修改：\n${snippet}\n`
     } else {
       draft = `请基于「${target.title}」继续修改：\n`
     }
@@ -458,7 +487,7 @@ function ArtifactPreviewBody({
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[var(--surface-canvas)]">
       {/* Single slim 40px Canvas / Document reader header — zero extra path sub-bar */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-2.5 border-b border-[var(--border-whisper)] bg-[var(--surface-canvas)] px-3.5">
+      <div className="@container flex h-10 shrink-0 items-center justify-between gap-2.5 border-b border-[var(--border-whisper)] bg-[var(--surface-canvas)] px-3.5">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <LangIcon className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
           <Tooltip
@@ -471,7 +500,7 @@ function ArtifactPreviewBody({
               {target.title}
             </span>
           </Tooltip>
-          <span className="shrink-0 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10px] font-normal tracking-wide text-[var(--text-tertiary)] uppercase">
+          <span className="hidden shrink-0 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10px] font-normal tracking-wide text-[var(--text-tertiary)] uppercase @min-[540px]:block">
             {langBadge}
           </span>
         </div>
@@ -508,10 +537,10 @@ function ArtifactPreviewBody({
             </div>
           )}
 
-          <Tooltip content="复制全文" side="bottom">
+          <Tooltip content={target.language === 'markdown' ? '复制 Markdown' : '复制全文'} side="bottom">
             <button
               type="button"
-              aria-label="复制全文"
+              aria-label={target.language === 'markdown' ? '复制 Markdown' : '复制全文'}
               onClick={handleCopy}
               className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2 text-xs text-[var(--text-secondary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
             >
@@ -520,9 +549,22 @@ function ArtifactPreviewBody({
               ) : (
                 <Copy className="size-3.5" />
               )}
-              <span>复制</span>
+              <span className="hidden @min-[440px]:inline">复制</span>
             </button>
           </Tooltip>
+
+          {target.language === 'markdown' && (
+            <Tooltip content="下载 .md" side="bottom">
+              <button
+                type="button"
+                aria-label="下载 .md"
+                onClick={() => void downloadMarkdown(target.title, target.content)}
+                className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+              >
+                <Download className="size-3.5" />
+              </button>
+            </Tooltip>
+          )}
 
           <Tooltip content="填入对话输入框" side="bottom">
             <button
@@ -532,7 +574,7 @@ function ArtifactPreviewBody({
               className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg px-2 text-xs text-[var(--text-secondary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
             >
               <MessageSquarePlus className="size-3.5" />
-              <span>填入对话</span>
+              <span className="hidden @min-[490px]:inline">填入对话</span>
             </button>
           </Tooltip>
 
@@ -611,6 +653,7 @@ export function PreviewWorkspaceTab({ target }: PreviewWorkspaceTabProps): React
     case 'file':
       return <FilePreviewBody target={target} />
     case 'artifact':
+      if (target.liveMarkdown) return <LiveMarkdownPreview target={target} {...target.liveMarkdown} />
       return <ArtifactPreviewBody target={target} />
   }
 }

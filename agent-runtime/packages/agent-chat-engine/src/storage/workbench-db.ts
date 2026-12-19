@@ -48,6 +48,7 @@ import type {
   PrototypeRecord,
   PrototypeRevisionRecord,
   ProviderId,
+  QueuedMessage,
   ReorderWorkItemEntry,
   SpecPackageFilter,
   SpecPackageRecord,
@@ -589,6 +590,7 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   defaultEffort: 'high',
   defaultPermissionMode: 'auto',
   sendKey: 'enter',
+  queueFollowUps: true,
   fontSize: 'default',
   chatWidth: 'wide',
   showContextUsage: true,
@@ -626,6 +628,7 @@ export class WorkbenchDb {
     this.migrateSchemaV4()
     this.migrateSchemaV5()
     this.migrateSchemaV6()
+    this.migrateSchemaV7()
   }
 
   private withTransaction<T>(fn: () => T): T {
@@ -774,6 +777,29 @@ export class WorkbenchDb {
       if (Number(versionRow?.user_version ?? 0) < 6) {
         this.db.exec('PRAGMA user_version = 6;')
       }
+    })
+  }
+
+  private migrateSchemaV7(): void {
+    this.withTransaction(() => {
+      if (!this.hasColumn('threads', 'fork_json')) {
+        this.db.exec('ALTER TABLE threads ADD COLUMN fork_json TEXT')
+      }
+      if (!this.hasColumn('turns', 'checkpoint_json')) {
+        this.db.exec('ALTER TABLE turns ADD COLUMN checkpoint_json TEXT')
+      }
+      // Consumed rows keep only the unique receipt, never a second copy of the prompt.
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS chat_messages (
+          thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+          id TEXT NOT NULL, position INTEGER NOT NULL, payload TEXT,
+          PRIMARY KEY (thread_id,id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_chat_waiting ON chat_messages(thread_id,position)
+          WHERE payload IS NOT NULL;
+      `)
+      const version = this.db.prepare('PRAGMA user_version').get()
+      if (Number(version?.user_version) < 7) this.db.exec('PRAGMA user_version = 7')
     })
   }
 
@@ -1246,6 +1272,170 @@ export class WorkbenchDb {
   }
 
   // ---- Turns & Turn Items ----
+
+  hasMessage(threadId: string, id: string): boolean {
+    return Boolean(
+      this.db.prepare('SELECT 1 FROM chat_messages WHERE thread_id=? AND id=?').get(threadId, id)
+    )
+  }
+
+  listQueuedMessages(threadId?: string): QueuedMessage[] {
+    const sql = 'SELECT payload FROM chat_messages WHERE payload IS NOT NULL'
+    const rows =
+      threadId === undefined
+        ? this.db.prepare(sql + ' ORDER BY thread_id,position').all()
+        : this.db.prepare(sql + ' AND thread_id=? ORDER BY position').all(threadId)
+    return rows.map((row) => JSON.parse(String(row.payload)) as QueuedMessage)
+  }
+
+  enqueueMessage(message: QueuedMessage): boolean {
+    const result = this.db
+      .prepare(
+        `
+      INSERT INTO chat_messages(thread_id,id,position,payload)
+      SELECT ?,?,COALESCE(MAX(position),0)+1,? FROM chat_messages
+      WHERE thread_id=? AND payload IS NOT NULL
+      ON CONFLICT(thread_id,id) DO NOTHING
+    `
+      )
+      .run(message.threadId, message.id, JSON.stringify(message), message.threadId)
+    return result.changes === 1
+  }
+
+  updateQueuedMessage(message: QueuedMessage): void {
+    this.db
+      .prepare(
+        'UPDATE chat_messages SET payload=? WHERE thread_id=? AND id=? AND payload IS NOT NULL'
+      )
+      .run(JSON.stringify(message), message.threadId, message.id)
+  }
+
+  reorderMessages(threadId: string, messages: QueuedMessage[]): void {
+    this.withTransaction(() => {
+      const move = this.db.prepare('UPDATE chat_messages SET position=? WHERE thread_id=? AND id=?')
+      messages.forEach((message, i) => move.run(i + 1, threadId, message.id))
+    })
+  }
+
+  consumeMessage<T>(threadId: string, id: string, write: () => T): T {
+    return this.withTransaction(() => {
+      // An idle submission only needs its receipt. Queued submissions release the
+      // payload atomically with writing the user turn or the confirmed supplement.
+      const result = this.db
+        .prepare(
+          `
+        INSERT INTO chat_messages(thread_id,id,position,payload) VALUES(?,?,0,NULL)
+        ON CONFLICT(thread_id,id) DO UPDATE SET payload=NULL WHERE payload IS NOT NULL
+      `
+        )
+        .run(threadId, id)
+      if (!result.changes) throw new Error('这条消息已经处理')
+      return write()
+    })
+  }
+
+  saveCheckpoint(turnId: string, nativeSessionId: string, checkpoint: string): void {
+    this.db
+      .prepare('UPDATE turns SET checkpoint_json=? WHERE id=?')
+      .run(JSON.stringify({ nativeSessionId, checkpoint }), turnId)
+  }
+
+  // Locate the branch point without loading attachments and tool output into JS.
+  findForkTarget(
+    threadId: string,
+    assistantTurnId?: string
+  ): { id: string; provider: string } | null {
+    const row = this.db
+      .prepare(
+        `
+      SELECT t.id, t.provider FROM turns t
+      WHERE t.thread_id=? AND t.role='assistant' AND t.status='completed'
+        AND (? IS NULL OR t.id=?) AND t.seq > (
+          SELECT COALESCE(MAX(seq),0) FROM turns
+          WHERE thread_id=? AND role='system' AND user_text='context_cleared'
+        ) AND EXISTS (
+          SELECT 1 FROM turn_items WHERE turn_id=t.id AND kind='text'
+            AND length(trim(text, char(9,10,13,32))) > 0
+        )
+      ORDER BY t.seq DESC LIMIT 1
+    `
+      )
+      .get(threadId, assistantTurnId ?? null, assistantTurnId ?? null, threadId)
+    return row ? { id: String(row.id), provider: String(row.provider) } : null
+  }
+
+  getCheckpoint(turnId: string): { nativeSessionId: string; checkpoint: string } | null {
+    const row = this.db.prepare('SELECT checkpoint_json FROM turns WHERE id=?').get(turnId)
+    return parseJson(row?.checkpoint_json, null)
+  }
+
+  forkThread(
+    source: ThreadRecord,
+    throughTurnId: string,
+    nativeSessionId: string | null
+  ): ThreadRecord {
+    return this.withTransaction(() => {
+      const current = this.getThread(source.id)
+      if (!current || current.projectId !== source.projectId || current.threadKind !== 'chat') {
+        throw new Error('原对话已移动或不可用')
+      }
+      if (
+        nativeSessionId &&
+        this.db
+          .prepare('SELECT 1 FROM threads WHERE provider=? AND native_session_id=?')
+          .get(source.provider, nativeSessionId)
+      )
+        throw new Error('分支未取得独立会话')
+      const rows = this.db
+        .prepare(
+          `
+        SELECT id, status, role FROM turns WHERE thread_id=? AND seq > (
+          SELECT COALESCE(MAX(seq),0) FROM turns WHERE thread_id=? AND role='system' AND user_text='context_cleared'
+        ) AND seq <= (SELECT seq FROM turns WHERE thread_id=? AND id=?) ORDER BY seq
+      `
+        )
+        .all(source.id, source.id, source.id, throughTurnId)
+      const last = rows.at(-1)
+      if (last?.status !== 'completed' || last.role !== 'assistant') {
+        throw new Error('请选择当前上下文中已完成的助手回复')
+      }
+      const child = this.createThread({
+        projectId: current.projectId,
+        provider: source.provider,
+        modelId: source.modelId,
+        effort: source.effort,
+        permissionMode: current.permissionMode,
+        title: current.title
+      })
+      const forkedFrom = {
+        threadId: source.id,
+        turnId: throughTurnId,
+        mode: nativeSessionId ? 'native' : 'history'
+      }
+      this.db
+        .prepare('UPDATE threads SET native_session_id=?, fork_json=? WHERE id=?')
+        .run(nativeSessionId, JSON.stringify(forkedFrom), child.id)
+      const copyTurn = this.db.prepare(`
+        INSERT INTO turns(id,thread_id,seq,role,provider,model_id,effort,status,user_text,prompt_text,
+          attachments_json,duration_ms,usage_json,created_at,completed_at)
+        SELECT ?,?,?,role,provider,model_id,effort,status,user_text,prompt_text,
+          attachments_json,duration_ms,usage_json,created_at,completed_at FROM turns WHERE id=?
+      `)
+      const copyItems = this.db.prepare(`
+        INSERT INTO turn_items(id,turn_id,seq,kind,status,text,meta_json,updated_at)
+        SELECT lower(hex(randomblob(16))),?,seq,kind,status,text,meta_json,updated_at
+        FROM turn_items WHERE turn_id=? AND status NOT IN ('running','streaming','waiting_approval','waiting_question')
+      `)
+      let seq = 0
+      for (const row of rows) {
+        if (row.status === 'streaming') continue
+        const id = randomUUID()
+        copyTurn.run(id, child.id, ++seq, row.id!)
+        copyItems.run(id, row.id!)
+      }
+      return this.getThread(child.id)!
+    })
+  }
 
   createTurn(input: {
     threadId: string
@@ -3741,6 +3931,9 @@ export class WorkbenchDb {
 
   private mapThread(row: Record<string, unknown>): ThreadRecord {
     return {
+      ...(row.fork_json
+        ? { forkedFrom: parseJson<ThreadRecord['forkedFrom']>(row.fork_json, undefined) }
+        : {}),
       id: String(row.id),
       projectId: typeof row.project_id === 'string' ? row.project_id : null,
       title: String(row.title),

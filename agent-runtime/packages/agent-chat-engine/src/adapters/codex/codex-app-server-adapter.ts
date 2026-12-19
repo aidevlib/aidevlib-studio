@@ -1,6 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { tmpdir } from 'node:os'
 import type {
   ApprovalMeta,
   ChatAttachment,
@@ -22,10 +21,11 @@ import {
   probeProviderBinary,
   resolveSafeSpawnCwd,
   type AdapterRunTurnRequest,
+  type SteerTurnInput,
   type StructuredAgentAdapter
 } from '../adapter-contract.js'
 import { parseAcpFormElicitation } from '../acp/acp-form-elicitation.js'
-import { AcpJsonRpcPeer } from '../acp/acp-json-rpc-peer.js'
+import { AcpJsonRpcPeer, JsonRpcError } from '../acp/acp-json-rpc-peer.js'
 
 const CODEX_FALLBACK_MODELS: readonly ModelOption[] = [
   {
@@ -337,16 +337,481 @@ export function parseCodexModelListResult(raw: unknown): ModelOption[] {
   return models
 }
 
+const DEFAULT_CODEX_IDLE_TIMEOUT_MS = 10 * 60 * 1000
+
+export interface CodexAppServerAdapterOptions {
+  spawnFn?: typeof spawn
+  probeFn?: () => Promise<ProviderProbeInfo>
+  idleTimeoutMs?: number
+}
+
+interface ActiveCodexTurn {
+  workbenchThreadId: string
+  codexThreadId: string
+  request: AdapterRunTurnRequest
+  codexPerm: ReturnType<typeof resolveCodexPermissionConfig>
+  latestUsage: TurnUsage | null
+  codexUsageTracker: CodexUsageTracker
+  activeTurnId: string | null
+  openingEvents: Array<{ method: string; params: Record<string, unknown> }> | null
+  interrupting: boolean
+  stopped: boolean
+  settled: boolean
+  resolve: () => void
+  reject: (err: Error) => void
+}
+
+interface SharedCodexServer {
+  executablePath: string
+  child: ChildProcessWithoutNullStreams
+  peer: AcpJsonRpcPeer
+  initialized: Promise<void>
+  closed: boolean
+  activeTurnsByCodexThreadId: Map<string, ActiveCodexTurn>
+  activeTurnsByWorkbenchThreadId: Map<string, ActiveCodexTurn>
+  loadedCodexThreads: Map<string, { cwd: string; mode: PermissionMode }>
+  idleTimer: ReturnType<typeof setTimeout> | null
+}
+
+function codexTurnId(params: Record<string, unknown> | null): string | null {
+  const id = params?.turnId ?? params?.turn_id ?? asRecord(params?.turn)?.id
+  return typeof id === 'string' && id.length > 0 ? id : null
+}
+
+// Read summaries only. Older app-servers without paginated history use the local handoff.
+async function codexForkHistory(
+  peer: AcpJsonRpcPeer,
+  threadId: string,
+  boundary: { through: string } | { maxLength: number }
+): Promise<string[]> {
+  const ids: string[] = []
+  const seen = new Set<string>()
+  let cursor: string | null = null
+  do {
+    const page = asRecord(await peer.request('thread/turns/list', {
+      threadId, cursor, sortDirection: 'asc', limit: 100, itemsView: 'summary'
+    }, 10_000))
+    if (!Array.isArray(page?.data)) throw new Error('无法读取 Codex 对话历史')
+    for (const entry of page.data) {
+      const turn = asRecord(entry)
+      if (typeof turn?.id !== 'string' || !turn.id) throw new Error('无法确认 Codex 回合 ID')
+      ids.push(turn.id)
+      if ('through' in boundary && turn.id === boundary.through) {
+        if (turn.status === 'inProgress') throw new Error('该回合尚未结束')
+        return ids
+      }
+      if ('maxLength' in boundary && ids.length > boundary.maxLength) {
+        throw new Error('Codex 分支包含目标回合之后的消息')
+      }
+    }
+    if (page.nextCursor == null) break
+    if (typeof page.nextCursor !== 'string' || !page.nextCursor || seen.has(page.nextCursor)) {
+      throw new Error('无法确认 Codex 分支范围')
+    }
+    cursor = page.nextCursor
+    seen.add(cursor)
+  } while (cursor)
+  if ('through' in boundary) throw new Error('找不到所选的 Codex 回合')
+  return ids
+}
+
+function isCodexThreadNotLoadedError(err: unknown): boolean {
+  if (err instanceof JsonRpcError) {
+    return /not found|not loaded|unknown thread|no such thread|missing thread|invalid thread/i.test(
+      err.message
+    )
+  }
+  if (err instanceof Error) {
+    return /not found|not loaded|unknown thread|no such thread|missing thread/i.test(err.message)
+  }
+  return false
+}
+
 export class CodexAppServerAdapter implements StructuredAgentAdapter {
   readonly providerId = 'codex' as const
+  private readonly spawnFn: typeof spawn
+  private readonly probeFn?: () => Promise<ProviderProbeInfo>
+  private readonly idleTimeoutMs: number
   private cachedProbe: ProviderProbeInfo | null = null
+  private probing: Promise<ProviderProbeInfo> | null = null
   private cachedModels: ModelOption[] | null = null
   private cachedModelsAt = 0
-  private readonly activeChildren = new Map<string, ChildProcessWithoutNullStreams>()
+  private sharedServer: SharedCodexServer | null = null
+  private readonly workbenchToCodexThreadId = new Map<string, string>()
+
+  constructor(options: CodexAppServerAdapterOptions = {}) {
+    this.spawnFn = options.spawnFn ?? spawn
+    this.probeFn = options.probeFn
+    this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_CODEX_IDLE_TIMEOUT_MS
+  }
 
   async probe(): Promise<ProviderProbeInfo> {
-    this.cachedProbe = await probeProviderBinary('codex')
-    return this.cachedProbe
+    if (!this.probing) {
+      this.probing = this.probeFn ? this.probeFn() : probeProviderBinary(this.providerId)
+    }
+    try {
+      this.cachedProbe = await this.probing
+      return this.cachedProbe
+    } finally {
+      this.probing = null
+    }
+  }
+
+  private clearIdleTimer(server: SharedCodexServer): void {
+    if (server.idleTimer) {
+      clearTimeout(server.idleTimer)
+      server.idleTimer = null
+    }
+  }
+
+  private armIdleTimer(server: SharedCodexServer): void {
+    this.clearIdleTimer(server)
+    if (
+      server.closed ||
+      server.peer.closed ||
+      server.activeTurnsByWorkbenchThreadId.size > 0 ||
+      this.idleTimeoutMs <= 0
+    ) {
+      return
+    }
+    server.idleTimer = setTimeout(() => {
+      server.idleTimer = null
+      if (server.activeTurnsByWorkbenchThreadId.size === 0) {
+        this.closeServer(server)
+      }
+    }, this.idleTimeoutMs)
+    server.idleTimer.unref?.()
+  }
+
+  private closeServer(server: SharedCodexServer, error?: Error): void {
+    if (server.closed) return
+    server.closed = true
+    this.clearIdleTimer(server)
+    if (this.sharedServer === server) {
+      this.sharedServer = null
+    }
+    for (const turn of [...server.activeTurnsByWorkbenchThreadId.values()]) {
+      if (turn.settled) continue
+      turn.settled = true
+      if (turn.stopped || turn.request.signal.aborted) {
+        turn.resolve()
+      } else {
+        turn.reject(error ?? new Error('Codex app-server exited unexpectedly'))
+      }
+    }
+    server.activeTurnsByWorkbenchThreadId.clear()
+    server.activeTurnsByCodexThreadId.clear()
+    server.loadedCodexThreads.clear()
+    server.peer.close(error)
+    try {
+      server.child.kill('SIGTERM')
+    } catch {
+      // Ignore already exited child
+    }
+  }
+
+  private resolveTargetTurn(
+    server: SharedCodexServer,
+    params: Record<string, unknown> | null
+  ): ActiveCodexTurn | null {
+    const threadId =
+      typeof params?.threadId === 'string'
+        ? params.threadId
+        : typeof params?.thread_id === 'string'
+          ? params.thread_id
+          : null
+    const turn = threadId !== null
+      ? server.activeTurnsByCodexThreadId.get(threadId)
+      : server.activeTurnsByCodexThreadId.size === 1
+        ? server.activeTurnsByCodexThreadId.values().next().value
+        : null
+    const id = codexTurnId(params)
+    if (!turn || (turn.activeTurnId && id && id !== turn.activeTurnId)) return null
+    return turn
+  }
+
+  private handleServerNotification(
+    server: SharedCodexServer,
+    method: string,
+    params: unknown
+  ): void {
+    const rec = asRecord(params)
+    if (!rec) return
+    const turn = this.resolveTargetTurn(server, rec)
+    if (!turn || turn.settled) return
+    // Notifications may precede turn/start's response, including frames from the previous turn.
+    if (turn.openingEvents) {
+      turn.openingEvents.push({ method, params: rec })
+      return
+    }
+    if (turn.stopped && method !== 'turn/completed') return
+
+    if (method === 'item/agentMessage/delta' || method === 'codex/event/agent_message_delta') {
+      const delta = typeof rec.delta === 'string' ? rec.delta : ''
+      if (delta) turn.request.callbacks.onTextDelta(delta)
+    } else if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
+      const delta = typeof rec.delta === 'string' ? rec.delta : ''
+      if (delta) turn.request.callbacks.onThinkingDelta(delta)
+    } else if (method === 'thread/tokenUsage/updated' || method === 'codex/event/token_count') {
+      const parsed = parseCodexUsageNotification(rec, turn.latestUsage, turn.codexUsageTracker)
+      if (parsed) {
+        turn.latestUsage = parsed
+        turn.request.callbacks.onUsage?.(turn.latestUsage)
+      }
+    } else if (method === 'item/started' || method === 'item/completed') {
+      const item = asRecord(rec.item)
+      const itemType = typeof item?.type === 'string' ? item.type : ''
+      if (itemType === 'commandExecution' || itemType === 'fileChange') {
+        const cmd = typeof item?.command === 'string' ? item.command : undefined
+        turn.request.callbacks.onToolCall({
+          toolCallId: typeof item?.id === 'string' ? item.id : randomUUID(),
+          toolName: itemType,
+          title: cmd ? `运行命令: ${cmd.slice(0, 60)}` : '修改文件',
+          kind: itemType === 'commandExecution' ? 'execute' : 'edit',
+          command: cmd,
+          output: typeof item?.aggregatedOutput === 'string' ? item.aggregatedOutput : undefined,
+          status: method === 'item/completed' ? 'completed' : 'running'
+        })
+      }
+    } else if (method === 'turn/completed') {
+      const parsed = parseCodexUsageNotification(rec, turn.latestUsage, turn.codexUsageTracker)
+      if (parsed) {
+        turn.latestUsage = parsed
+        turn.request.callbacks.onUsage?.(turn.latestUsage)
+      }
+      turn.settled = true
+      const completed = asRecord(rec.turn)
+      if (completed?.status === 'failed' && !turn.stopped) {
+        const message = asRecord(completed.error)?.message
+        turn.reject(new Error(typeof message === 'string' ? message : 'Codex 回合执行失败'))
+      } else {
+        turn.stopped ||= completed?.status === 'interrupted'
+        turn.resolve()
+      }
+    } else if (method === 'error' && !rec.willRetry) {
+      const message = rec.message ?? asRecord(rec.error)?.message
+      const msg = typeof message === 'string' ? message : 'Codex turn error'
+      turn.settled = true
+      turn.reject(new Error(msg))
+    }
+  }
+
+  private handleServerRequest(
+    server: SharedCodexServer,
+    method: string,
+    params: unknown
+  ): Promise<unknown> | unknown {
+    const rec = asRecord(params)
+    const target = this.resolveTargetTurn(server, rec)
+    const turn = target && !target.stopped && !target.openingEvents ? target : null
+
+    if (method === 'item/tool/requestUserInput') {
+      if (!turn || turn.settled) {
+        return { answers: {} }
+      }
+      const rawQuestions = Array.isArray(rec?.questions) ? rec.questions : []
+      const fields: QuestionField[] = []
+      for (let i = 0; i < rawQuestions.length; i++) {
+        const q = asRecord(rawQuestions[i])
+        if (!q) continue
+        const id = typeof q.id === 'string' && q.id.trim() ? q.id.trim() : `q${i + 1}`
+        const prompt = typeof q.question === 'string' && q.question.trim() ? q.question.trim() : ''
+        if (!prompt) continue
+        const header = typeof q.header === 'string' && q.header.trim() ? q.header.trim() : undefined
+        const rawOpts = Array.isArray(q.options) ? q.options : []
+        const options: QuestionOption[] = []
+        for (let j = 0; j < rawOpts.length; j++) {
+          const o = asRecord(rawOpts[j])
+          const label = typeof o?.label === 'string' ? o.label.trim() : ''
+          if (!label) continue
+          const description =
+            typeof o?.description === 'string' && o.description.trim()
+              ? o.description.trim()
+              : undefined
+          options.push({
+            id: `o${j + 1}`,
+            label,
+            ...(description ? { description } : {})
+          })
+        }
+        fields.push({
+          id,
+          ...(header ? { header } : {}),
+          prompt,
+          multiSelect: false,
+          options,
+          allowOther: q.isOther === true || options.length === 0,
+          required: true
+        })
+      }
+      if (fields.length === 0) {
+        return { answers: {} }
+      }
+      const meta: QuestionRequestMeta = {
+        requestId: randomUUID(),
+        questions: fields
+      }
+      return new Promise((resolve) => {
+        turn.request.callbacks.onQuestionRequest(meta, (answers: QuestionAnswer[] | null) => {
+          if (!answers) {
+            resolve({ answers: {} })
+            return
+          }
+          const mapped: Record<string, { answers: string[] }> = {}
+          for (const field of fields) {
+            const ans = answers.find((a) => a.questionId === field.id)
+            if (!ans) continue
+            const other = ans.otherText?.trim()
+            const selectedLabel = ans.optionIds
+              .map((optId) => field.options.find((opt) => opt.id === optId)?.label)
+              .find((lbl): lbl is string => Boolean(lbl))
+            const value = other || selectedLabel
+            if (value) {
+              mapped[field.id] = { answers: [value] }
+            }
+          }
+          resolve({ answers: mapped })
+        })
+      })
+    }
+
+    if (method === 'mcpServer/elicitation/request') {
+      if (turn && !turn.settled && rec?.mode === 'form') {
+        const parsed = parseAcpFormElicitation(params)
+        if (parsed) {
+          const meta: QuestionRequestMeta = {
+            requestId: randomUUID(),
+            ...(parsed.title ? { title: parsed.title } : {}),
+            questions: parsed.questions
+          }
+          return new Promise((resolve) => {
+            turn.request.callbacks.onQuestionRequest(meta, (answers) => {
+              resolve({ ...parsed.formatReply(answers), _meta: null })
+            })
+          })
+        }
+      }
+      return { action: 'decline', content: null, _meta: null }
+    }
+
+    if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
+      if (!turn || turn.settled) {
+        return { decision: 'decline' }
+      }
+      if (turn.codexPerm.effectiveMode === 'read_only' && method === 'item/fileChange/requestApproval') {
+        return { decision: 'decline' }
+      }
+      if (turn.codexPerm.effectiveMode === 'full_access') {
+        return { decision: 'acceptForSession' }
+      }
+      const requestId = randomUUID()
+      const approval: ApprovalMeta = {
+        requestId,
+        title: method.includes('command') ? '允许 Codex 执行命令' : '允许 Codex 修改文件',
+        command: typeof rec?.command === 'string' ? rec.command : undefined,
+        cwd: typeof rec?.cwd === 'string' ? rec.cwd : undefined,
+        options: [
+          { id: 'accept', label: '允许一次', kind: 'allow_once' },
+          { id: 'acceptForSession', label: '本会话始终允许', kind: 'allow_always' },
+          { id: 'decline', label: '拒绝', kind: 'deny' }
+        ]
+      }
+      return new Promise((resolve) => {
+        turn.request.callbacks.onApprovalRequest(approval, (optionId) => {
+          resolve({ decision: optionId === '__cancelled__' ? 'decline' : optionId })
+        })
+      })
+    }
+
+    return null
+  }
+
+  private async ensureSharedServer(
+    executablePath: string,
+    cwd: string
+  ): Promise<{ server: SharedCodexServer; reused: boolean }> {
+    const existing = this.sharedServer
+    if (
+      existing &&
+      !existing.closed &&
+      !existing.peer.closed &&
+      existing.executablePath === executablePath
+    ) {
+      this.clearIdleTimer(existing)
+      await existing.initialized
+      if (!existing.closed && !existing.peer.closed) {
+        return { server: existing, reused: true }
+      }
+    }
+
+    if (existing) {
+      this.closeServer(existing)
+    }
+
+    const safeCwd = resolveSafeSpawnCwd(cwd)
+    const child = this.spawnFn(executablePath, ['app-server'], {
+      cwd: safeCwd,
+      env: buildSpawnEnv(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      shell: needsWindowsCmdShell(executablePath)
+    })
+    child.stdin.on('error', () => {
+      // Ignore EPIPE on early exit
+    })
+
+    let server!: SharedCodexServer
+    const peer = new AcpJsonRpcPeer(child.stdout, child.stdin, {
+      onNotification: (method, params) => this.handleServerNotification(server, method, params),
+      onRequest: (method, params) => this.handleServerRequest(server, method, params),
+      onClose: (err) => this.closeServer(server, err)
+    })
+
+    const initialized = (async () => {
+      await peer.request(
+        'initialize',
+        { clientInfo: { name: 'aidevlib-studio', version: '0.1.0' }, capabilities: { experimentalApi: true } },
+        15_000
+      )
+      peer.notify('initialized', {})
+    })()
+
+    server = {
+      executablePath,
+      child,
+      peer,
+      initialized,
+      closed: false,
+      activeTurnsByCodexThreadId: new Map(),
+      activeTurnsByWorkbenchThreadId: new Map(),
+      loadedCodexThreads: new Map(),
+      idleTimer: null
+    }
+    this.sharedServer = server
+
+    child.on('error', (err) => {
+      this.closeServer(server, err)
+    })
+    child.once('exit', () => {
+      this.closeServer(server)
+    })
+
+    try {
+      await initialized
+    } catch (err) {
+      this.closeServer(server, err instanceof Error ? err : new Error(String(err)))
+      throw err
+    }
+
+    return { server, reused: false }
+  }
+
+  async warmup(cwd?: string): Promise<void> {
+    if (this.sharedServer && !this.sharedServer.peer.closed) return
+    const probe = this.cachedProbe ?? (await this.probe())
+    if (!probe.installed || !probe.executablePath) return
+    const { server } = await this.ensureSharedServer(probe.executablePath, resolveSafeSpawnCwd(cwd))
+    this.armIdleTimer(server)
   }
 
   async listModels(cwd?: string): Promise<ModelOption[]> {
@@ -361,29 +826,12 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
     if (!probe.installed || !probe.executablePath) {
       return [...CODEX_FALLBACK_MODELS]
     }
-    const safeCwd = resolveSafeSpawnCwd(cwd ?? tmpdir())
-    const child = spawn(probe.executablePath, ['app-server'], {
-      cwd: safeCwd,
-      env: buildSpawnEnv(),
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-      shell: needsWindowsCmdShell(probe.executablePath)
-    })
-    child.stdin.on('error', () => {
-      // Ignore EPIPE on early exit
-    })
-    const peer = new AcpJsonRpcPeer(child.stdout, child.stdin)
-    child.on('error', () => {
-      peer.close()
-    })
+    const safeCwd = resolveSafeSpawnCwd(cwd)
+    let server: SharedCodexServer | null = null
     try {
-      await peer.request(
-        'initialize',
-        { clientInfo: { name: 'aidevlib-studio', version: '0.1.0' } },
-        8_000
-      )
-      peer.notify('initialized', {})
-      const result = await peer.request('model/list', { includeHidden: false }, 8_000)
+      const ensured = await this.ensureSharedServer(probe.executablePath, safeCwd)
+      server = ensured.server
+      const result = await server.peer.request('model/list', { includeHidden: false }, 8_000)
       const parsed = parseCodexModelListResult(result)
       if (parsed.length > 0) {
         this.cachedModels = parsed
@@ -393,14 +841,101 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
     } catch {
       // Fall back to static defaults when codex CLI is offline or unauthenticated
     } finally {
-      peer.close()
-      try {
-        child.kill('SIGTERM')
-      } catch {
-        // Ignore
+      if (server) {
+        this.armIdleTimer(server)
       }
     }
     return [...CODEX_FALLBACK_MODELS]
+  }
+
+  async forkSession(input: { cwd: string; nativeSessionId: string; checkpoint: string }): Promise<string> {
+    const probe = this.cachedProbe ?? (await this.probe())
+    if (!probe.installed || !probe.executablePath) throw new Error('Codex CLI 未安装')
+    const { server } = await this.ensureSharedServer(probe.executablePath, input.cwd)
+    try {
+      const prefix = await codexForkHistory(server.peer, input.nativeSessionId, {
+        through: input.checkpoint
+      })
+      const copy = asRecord(await server.peer.request('thread/fork', {
+        threadId: input.nativeSessionId,
+        lastTurnId: input.checkpoint,
+        excludeTurns: true,
+        threadSource: 'user',
+        cwd: input.cwd
+      }, 15_000))
+      const id = asRecord(copy?.thread)?.id
+      if (typeof id !== 'string' || !id.trim() || id === input.nativeSessionId ||
+          server.loadedCodexThreads.has(id)) {
+        throw new Error('Codex 未返回独立的会话副本')
+      }
+      // Some versions ignore lastTurnId and copy the full conversation.
+      const captured = await codexForkHistory(server.peer, id, { maxLength: prefix.length })
+      if (captured.length !== prefix.length || captured.some((turn, i) => turn !== prefix[i])) {
+        throw new Error('Codex 分支未保留所选回合的完整历史')
+      }
+      return id
+    } finally {
+      this.armIdleTimer(server)
+    }
+  }
+
+  async steerTurn(input: SteerTurnInput): Promise<'accepted' | 'unavailable'> {
+    const server = this.sharedServer
+    const turn = server?.activeTurnsByWorkbenchThreadId.get(input.threadId)
+    if (
+      !server || server.peer.closed || !turn?.activeTurnId ||
+      turn.settled || turn.stopped || turn.request.signal.aborted
+    ) return 'unavailable'
+
+    const expectedTurnId = turn.activeTurnId
+    const { input: items } = buildCodexTurnStartParams({
+      ...input,
+      permissionMode: turn.codexPerm.effectiveMode
+    })
+    try {
+      const reply = asRecord(await server.peer.request('turn/steer', {
+        threadId: turn.codexThreadId,
+        expectedTurnId,
+        clientUserMessageId: input.clientMessageId,
+        input: items
+      }, 15_000))
+      if (codexTurnId(reply) !== expectedTurnId) {
+        throw new Error('Codex 未确认补充消息的目标回合')
+      }
+      return 'accepted'
+    } catch (error) {
+      // A transport failure may have happened after delivery. Never replay it automatically.
+      if (error instanceof JsonRpcError && (
+        [-32600, -32601, -32602].includes(error.code) ||
+        asRecord(asRecord(error.data)?.codexErrorInfo)?.activeTurnNotSteerable ||
+        /no active turn|turn (?:is )?not running|cannot steer/i.test(error.message)
+      )) return 'unavailable'
+      throw error
+    }
+  }
+
+  private interrupt(server: SharedCodexServer, turn: ActiveCodexTurn): void {
+    turn.stopped = true
+    // If Stop won the race with turn/start, the start reply will supply the missing id.
+    if (!turn.activeTurnId || turn.settled || turn.interrupting) return
+    turn.interrupting = true
+    void server.peer.request('turn/interrupt', {
+      threadId: turn.codexThreadId,
+      turnId: turn.activeTurnId
+    }, 5_000).then(() => {
+      if (turn.settled) return
+      turn.settled = true
+      turn.resolve()
+    }, (error) => {
+      if (turn.settled) return
+      turn.settled = true
+      server.loadedCodexThreads.delete(turn.codexThreadId)
+      if (error instanceof JsonRpcError && error.code === -32600) {
+        turn.resolve()
+      } else {
+        turn.reject(new Error('Codex 未确认当前回合已停止', { cause: error }))
+      }
+    })
   }
 
   async runTurn(request: AdapterRunTurnRequest): Promise<{
@@ -408,23 +943,94 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
     usage: TurnUsage | null
     stopped: boolean
   }> {
+    const cancelled = { nativeSessionId: request.nativeSessionId, usage: null, stopped: true }
+    if (request.signal.aborted) return cancelled
     const probe = this.cachedProbe ?? (await this.probe())
     if (!probe.installed || !probe.executablePath) {
       throw new Error(`${probe.name} CLI (${probe.command}) 未安装。${probe.installHint}`)
     }
 
-    const safeCwd = resolveSafeSpawnCwd(request.cwd)
-    const child = spawn(probe.executablePath, ['app-server'], {
-      cwd: safeCwd,
-      env: buildSpawnEnv(),
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-      shell: needsWindowsCmdShell(probe.executablePath)
+    if (request.signal.aborted) return cancelled
+    const existingServer = this.sharedServer
+    const needsColdConnect =
+      !existingServer ||
+      existingServer.closed ||
+      existingServer.peer.closed ||
+      existingServer.executablePath !== probe.executablePath
+    if (needsColdConnect) {
+      request.callbacks.onPhaseChange?.('connecting')
+    }
+
+    const { server } = await this.ensureSharedServer(probe.executablePath, request.cwd)
+    try {
+      if (request.signal.aborted) return cancelled
+      return await this.runServerTurn(server, request)
+    } finally {
+      this.armIdleTimer(server)
+    }
+  }
+
+  private async runServerTurn(server: SharedCodexServer, request: AdapterRunTurnRequest) {
+    const cancelled = { nativeSessionId: request.nativeSessionId, usage: null, stopped: true }
+    let resolvedThreadId = request.nativeSessionId
+    const codexPerm = resolveCodexPermissionConfig({
+      executionMode: request.executionMode,
+      permissionMode: request.permissionMode
     })
-    this.activeChildren.set(request.threadId, child)
-    child.stdin.on('error', () => {
-      // Ignore EPIPE on early exit
-    })
+
+    const resumeCodexThread = async (threadIdToResume: string): Promise<string> => {
+      const resumed = asRecord(
+        await server.peer.request(
+          'thread/resume',
+          {
+            threadId: threadIdToResume,
+            cwd: request.cwd,
+            sandbox: codexPerm.sandbox,
+            approvalPolicy: codexPerm.approvalPolicy
+          },
+          15_000
+        )
+      )
+      const threadObj = asRecord(resumed?.thread)
+      const finalId = typeof threadObj?.id === 'string' ? threadObj.id : threadIdToResume
+      server.loadedCodexThreads.set(finalId, { cwd: request.cwd, mode: codexPerm.effectiveMode })
+      return finalId
+    }
+
+    let skippedResume = false
+    if (resolvedThreadId) {
+      const loaded = server.loadedCodexThreads.get(resolvedThreadId)
+      if (loaded && loaded.cwd === request.cwd && loaded.mode === codexPerm.effectiveMode) {
+        skippedResume = true
+      } else {
+        resolvedThreadId = await resumeCodexThread(resolvedThreadId)
+      }
+    } else {
+      const started = asRecord(
+        await server.peer.request(
+          'thread/start',
+          buildCodexThreadStartParams({
+            cwd: request.cwd,
+            modelId: request.modelId,
+            executionMode: request.executionMode,
+            permissionMode: request.permissionMode
+          }),
+          15_000
+        )
+      )
+      const threadObj = asRecord(started?.thread)
+      if (typeof threadObj?.id !== 'string' || !threadObj.id) throw new Error('Codex 未返回会话 ID')
+      resolvedThreadId = threadObj.id
+      server.loadedCodexThreads.set(resolvedThreadId, { cwd: request.cwd, mode: codexPerm.effectiveMode })
+    }
+    if (request.signal.aborted) return cancelled
+    if (server.activeTurnsByCodexThreadId.has(resolvedThreadId) ||
+        server.activeTurnsByWorkbenchThreadId.has(request.threadId)) {
+      throw new Error('Codex 当前会话仍在生成中')
+    }
+
+    this.workbenchToCodexThreadId.set(request.threadId, resolvedThreadId)
+    request.callbacks.onSessionId?.(resolvedThreadId)
 
     let turnDoneResolve!: () => void
     let turnDoneReject!: (err: Error) => void
@@ -432,293 +1038,123 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
       turnDoneResolve = res
       turnDoneReject = rej
     })
-    child.on('error', (err) => {
-      turnDoneReject(err)
-    })
 
-    let resolvedThreadId = request.nativeSessionId
-    let activeTurnId: string | null = null
-    let stopped = false
-    let latestUsage: TurnUsage | null = null
-    const codexUsageTracker: CodexUsageTracker = { turnBaselineTotalOutput: null }
+    // Connection loss can reject both turn/start and turnDone in the same tick.
+    void turnDone.catch(() => {})
 
-    const codexPerm = resolveCodexPermissionConfig({
-      executionMode: request.executionMode,
-      permissionMode: request.permissionMode
-    })
-
-    const peer = new AcpJsonRpcPeer(child.stdout, child.stdin, {
-      onNotification: (method, params) => {
-        const rec = asRecord(params)
-        if (!rec) return
-        // Subagent (child thread) frames share this connection; they must not stream into the
-        // main reply, move its usage, or end/fail the parent turn.
-        if (isForeignCodexThreadNotification(rec, resolvedThreadId)) return
-        if (method === 'item/agentMessage/delta' || method === 'codex/event/agent_message_delta') {
-          const delta = typeof rec.delta === 'string' ? rec.delta : ''
-          if (delta) request.callbacks.onTextDelta(delta)
-        } else if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
-          const delta = typeof rec.delta === 'string' ? rec.delta : ''
-          if (delta) request.callbacks.onThinkingDelta(delta)
-        } else if (method === 'thread/tokenUsage/updated' || method === 'codex/event/token_count') {
-          const parsed = parseCodexUsageNotification(rec, latestUsage, codexUsageTracker)
-          if (parsed) {
-            latestUsage = parsed
-            request.callbacks.onUsage?.(latestUsage)
-          }
-        } else if (method === 'item/started' || method === 'item/completed') {
-          const item = asRecord(rec.item)
-          const itemType = typeof item?.type === 'string' ? item.type : ''
-          if (itemType === 'commandExecution' || itemType === 'fileChange') {
-            const cmd = typeof item?.command === 'string' ? item.command : undefined
-            request.callbacks.onToolCall({
-              toolCallId: typeof item?.id === 'string' ? item.id : randomUUID(),
-              toolName: itemType,
-              title: cmd ? `运行命令: ${cmd.slice(0, 60)}` : '修改文件',
-              kind: itemType === 'commandExecution' ? 'execute' : 'edit',
-              command: cmd,
-              output: typeof item?.aggregatedOutput === 'string' ? item.aggregatedOutput : undefined,
-              status: method === 'item/completed' ? 'completed' : 'running'
-            })
-          }
-        } else if (method === 'turn/completed') {
-          const parsed = parseCodexUsageNotification(rec, latestUsage, codexUsageTracker)
-          if (parsed) {
-            latestUsage = parsed
-            request.callbacks.onUsage?.(latestUsage)
-          }
-          turnDoneResolve()
-        } else if (method === 'error') {
-          const msg = typeof rec.message === 'string' ? rec.message : 'Codex turn error'
-          turnDoneReject(new Error(msg))
-        }
-      },
-      onRequest: (method, params) => {
-        if (method === 'item/tool/requestUserInput') {
-          const rec = asRecord(params)
-          const rawQuestions = Array.isArray(rec?.questions) ? rec.questions : []
-          const fields: QuestionField[] = []
-          for (let i = 0; i < rawQuestions.length; i++) {
-            const q = asRecord(rawQuestions[i])
-            if (!q) continue
-            const id = typeof q.id === 'string' && q.id.trim() ? q.id.trim() : `q${i + 1}`
-            const prompt = typeof q.question === 'string' && q.question.trim() ? q.question.trim() : ''
-            if (!prompt) continue
-            const header = typeof q.header === 'string' && q.header.trim() ? q.header.trim() : undefined
-            const rawOpts = Array.isArray(q.options) ? q.options : []
-            const options: QuestionOption[] = []
-            for (let j = 0; j < rawOpts.length; j++) {
-              const o = asRecord(rawOpts[j])
-              const label = typeof o?.label === 'string' ? o.label.trim() : ''
-              if (!label) continue
-              const description =
-                typeof o?.description === 'string' && o.description.trim()
-                  ? o.description.trim()
-                  : undefined
-              options.push({
-                id: `o${j + 1}`,
-                label,
-                ...(description ? { description } : {})
-              })
-            }
-            fields.push({
-              id,
-              ...(header ? { header } : {}),
-              prompt,
-              multiSelect: false,
-              options,
-              allowOther: q.isOther === true || options.length === 0,
-              required: true
-            })
-          }
-          if (fields.length === 0) {
-            return { answers: {} }
-          }
-          const meta: QuestionRequestMeta = {
-            requestId: randomUUID(),
-            questions: fields
-          }
-          return new Promise((resolve) => {
-            request.callbacks.onQuestionRequest(meta, (answers: QuestionAnswer[] | null) => {
-              if (!answers) {
-                resolve({ answers: {} })
-                return
-              }
-              const mapped: Record<string, { answers: string[] }> = {}
-              for (const field of fields) {
-                const ans = answers.find((a) => a.questionId === field.id)
-                if (!ans) continue
-                const other = ans.otherText?.trim()
-                const selectedLabel = ans.optionIds
-                  .map((optId) => field.options.find((opt) => opt.id === optId)?.label)
-                  .find((lbl): lbl is string => Boolean(lbl))
-                const value = other || selectedLabel
-                if (value) {
-                  mapped[field.id] = { answers: [value] }
-                }
-              }
-              resolve({ answers: mapped })
-            })
-          })
-        }
-        if (method === 'mcpServer/elicitation/request') {
-          const rec = asRecord(params)
-          if (rec?.mode === 'form') {
-            const parsed = parseAcpFormElicitation(params)
-            if (parsed) {
-              const meta: QuestionRequestMeta = {
-                requestId: randomUUID(),
-                ...(parsed.title ? { title: parsed.title } : {}),
-                questions: parsed.questions
-              }
-              return new Promise((resolve) => {
-                request.callbacks.onQuestionRequest(meta, (answers) => {
-                  resolve({ ...parsed.formatReply(answers), _meta: null })
-                })
-              })
-            }
-          }
-          return { action: 'decline', content: null, _meta: null }
-        }
-        if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
-          if (codexPerm.effectiveMode === 'read_only' && method === 'item/fileChange/requestApproval') {
-            return { decision: 'decline' }
-          }
-          if (codexPerm.effectiveMode === 'full_access') {
-            return { decision: 'acceptForSession' }
-          }
-          const rec = asRecord(params)
-          const requestId = randomUUID()
-          const approval: ApprovalMeta = {
-            requestId,
-            title: method.includes('command') ? '允许 Codex 执行命令' : '允许 Codex 修改文件',
-            command: typeof rec?.command === 'string' ? rec.command : undefined,
-            cwd: typeof rec?.cwd === 'string' ? rec.cwd : undefined,
-            options: [
-              { id: 'accept', label: '允许一次', kind: 'allow_once' },
-              { id: 'acceptForSession', label: '本会话始终允许', kind: 'allow_always' },
-              { id: 'decline', label: '拒绝', kind: 'deny' }
-            ]
-          }
-          return new Promise((resolve) => {
-            request.callbacks.onApprovalRequest(approval, (optionId) => {
-              resolve({ decision: optionId === '__cancelled__' ? 'decline' : optionId })
-            })
-          })
-        }
-        return null
-      },
-      onClose: () => {
-        turnDoneResolve()
-      }
-    })
-
-    const onAbort = (): void => {
-      stopped = true
-      if (resolvedThreadId && activeTurnId) {
-        peer.notify('turn/interrupt', { threadId: resolvedThreadId, turnId: activeTurnId })
-      }
-      turnDoneResolve()
+    const activeTurn: ActiveCodexTurn = {
+      workbenchThreadId: request.threadId,
+      codexThreadId: resolvedThreadId,
+      request,
+      codexPerm,
+      latestUsage: null,
+      codexUsageTracker: { turnBaselineTotalOutput: null },
+      activeTurnId: null,
+      openingEvents: [],
+      interrupting: false,
+      stopped: false,
+      settled: false,
+      resolve: turnDoneResolve,
+      reject: turnDoneReject
     }
+
+    server.activeTurnsByWorkbenchThreadId.set(request.threadId, activeTurn)
+    server.activeTurnsByCodexThreadId.set(resolvedThreadId, activeTurn)
+
+    const onAbort = (): void => this.interrupt(server, activeTurn)
     request.signal.addEventListener('abort', onAbort, { once: true })
 
-    try {
-      await peer.request(
-        'initialize',
-        { clientInfo: { name: 'aidevlib-studio', version: '0.1.0' } },
+    const startTurnRpc = (codexThreadId: string): Promise<unknown> =>
+      server.peer.request(
+        'turn/start',
+        buildCodexTurnStartParams({
+          threadId: codexThreadId,
+          text: request.text,
+          attachments: request.attachments,
+          modelId: request.modelId,
+          effort: request.effort,
+          executionMode: request.executionMode,
+          permissionMode: request.permissionMode
+        }),
         15_000
       )
-      peer.notify('initialized', {})
 
-      if (resolvedThreadId) {
-        const resumed = asRecord(
-          await peer.request(
-            'thread/resume',
-            {
-              threadId: resolvedThreadId,
-              cwd: request.cwd,
-              sandbox: codexPerm.sandbox,
-              approvalPolicy: codexPerm.approvalPolicy
-            },
-            15_000
-          )
-        )
-        const threadObj = asRecord(resumed?.thread)
-        if (typeof threadObj?.id === 'string') {
-          resolvedThreadId = threadObj.id
+    try {
+      if (request.signal.aborted) return cancelled
+      request.callbacks.onPhaseChange?.('waiting_model')
+      if (request.signal.aborted) return cancelled
+      let rawTurnResult: unknown
+      try {
+        rawTurnResult = await startTurnRpc(resolvedThreadId)
+      } catch (err) {
+        if (activeTurn.stopped) return cancelled
+        if (skippedResume && isCodexThreadNotLoadedError(err)) {
+          server.loadedCodexThreads.delete(resolvedThreadId)
+          const reResumedId = await resumeCodexThread(resolvedThreadId)
+          if (reResumedId !== resolvedThreadId) {
+            server.activeTurnsByCodexThreadId.delete(resolvedThreadId)
+            resolvedThreadId = reResumedId
+            activeTurn.codexThreadId = resolvedThreadId
+            this.workbenchToCodexThreadId.set(request.threadId, resolvedThreadId)
+            server.activeTurnsByCodexThreadId.set(resolvedThreadId, activeTurn)
+            request.callbacks.onSessionId?.(resolvedThreadId)
+          }
+          if (activeTurn.stopped) return cancelled
+          rawTurnResult = await startTurnRpc(resolvedThreadId)
+        } else {
+          throw err
         }
-      } else {
-        const started = asRecord(
-          await peer.request(
-            'thread/start',
-            buildCodexThreadStartParams({
-              cwd: request.cwd,
-              modelId: request.modelId,
-              executionMode: request.executionMode,
-              permissionMode: request.permissionMode
-            }),
-            15_000
-          )
-        )
-        const threadObj = asRecord(started?.thread)
-        resolvedThreadId = typeof threadObj?.id === 'string' ? threadObj.id : randomUUID()
       }
-
-      request.callbacks.onSessionId?.(resolvedThreadId)
-
-      const turnResult = asRecord(
-        await peer.request(
-          'turn/start',
-          buildCodexTurnStartParams({
-            threadId: resolvedThreadId,
-            text: request.text,
-            attachments: request.attachments,
-            modelId: request.modelId,
-            effort: request.effort,
-            executionMode: request.executionMode,
-            permissionMode: request.permissionMode
-          }),
-          15_000
-        )
-      )
-      const turnObj = asRecord(turnResult?.turn)
-      activeTurnId = typeof turnObj?.id === 'string' ? turnObj.id : null
+      activeTurn.activeTurnId = codexTurnId(asRecord(rawTurnResult))
+      if (!activeTurn.activeTurnId) throw new Error('Codex 未返回回合 ID')
+      const early = activeTurn.openingEvents
+      activeTurn.openingEvents = null
+      for (const event of early ?? []) {
+        this.handleServerNotification(server, event.method, event.params)
+      }
+      if (activeTurn.stopped) {
+        this.interrupt(server, activeTurn)
+      } else {
+        request.callbacks.onCheckpoint?.(activeTurn.activeTurnId)
+        if (!activeTurn.settled) request.callbacks.onSteerReady?.()
+      }
 
       await turnDone
       return {
         nativeSessionId: resolvedThreadId,
-        usage: latestUsage,
-        stopped
+        usage: activeTurn.latestUsage,
+        stopped: activeTurn.stopped
       }
     } finally {
       request.signal.removeEventListener('abort', onAbort)
-      peer.close()
-      try {
-        child.kill('SIGTERM')
-      } catch {
-        // Ignore
+      if (server.activeTurnsByWorkbenchThreadId.get(request.threadId) === activeTurn) {
+        server.activeTurnsByWorkbenchThreadId.delete(request.threadId)
       }
-      if (this.activeChildren.get(request.threadId) === child) {
-        this.activeChildren.delete(request.threadId)
+      if (server.activeTurnsByCodexThreadId.get(activeTurn.codexThreadId) === activeTurn) {
+        server.activeTurnsByCodexThreadId.delete(activeTurn.codexThreadId)
       }
     }
   }
 
   async disposeThread(threadId: string): Promise<void> {
-    const child = this.activeChildren.get(threadId)
-    if (child) {
-      this.activeChildren.delete(threadId)
-      try {
-        child.kill('SIGTERM')
-      } catch {
-        // Ignore
-      }
+    const server = this.sharedServer
+    const codexThreadId = this.workbenchToCodexThreadId.get(threadId)
+    this.workbenchToCodexThreadId.delete(threadId)
+    if (!server) return
+
+    const activeTurn = server.activeTurnsByWorkbenchThreadId.get(threadId)
+    if (activeTurn) this.interrupt(server, activeTurn)
+    const targetCodexId = codexThreadId ?? activeTurn?.codexThreadId
+    if (targetCodexId) {
+      server.loadedCodexThreads.delete(targetCodexId)
     }
+    this.armIdleTimer(server)
   }
 
   async disposeAll(): Promise<void> {
-    for (const id of [...this.activeChildren.keys()]) {
-      await this.disposeThread(id)
+    this.workbenchToCodexThreadId.clear()
+    if (this.sharedServer) {
+      this.closeServer(this.sharedServer)
     }
   }
 }

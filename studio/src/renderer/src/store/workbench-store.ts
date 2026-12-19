@@ -7,6 +7,10 @@ import type {
   AppSettings,
   BackgroundTaskInfo,
   ChatAttachment,
+  ChangeQueuedMessageInput,
+  ChatDelivery,
+  QueuedMessage,
+  SendTurnInput,
   ClearThreadContextResult,
   EffortLevel,
   EngineStreamEvent,
@@ -20,6 +24,7 @@ import type {
   ResolveQuestionInput,
   ThreadRecord,
   TurnItemRecord,
+  TurnPhase,
   TurnRecord
 } from '@aidevlib/agent-chat-engine'
 import type {
@@ -78,6 +83,7 @@ export type PreviewTarget =
       title: string
       language: 'markdown' | 'svg' | 'html' | 'mermaid' | 'code'
       content: string
+      liveMarkdown?: { itemId: string; startOffset: number }
       sourceFilePath?: string
       nonce: number
     }
@@ -130,6 +136,9 @@ interface WorkbenchState {
   turnCountByThread: Record<string, number>
 
   runningThreads: Record<string, boolean>
+  queueByThread: Record<string, QueuedMessage[]>
+  forkingThreads: Record<string, boolean>
+  turnPhaseByThread: Record<string, TurnPhase>
   threadLiveActivity: Record<string, ThreadLiveActivity>
   pendingApprovalThreads: Record<string, number>
   pendingQuestionThreads: Record<string, number>
@@ -205,8 +214,11 @@ interface WorkbenchState {
   sendTurn: (
     text: string,
     attachments?: ChatAttachment[],
-    displayText?: string
+    displayText?: string,
+    delivery?: ChatDelivery
   ) => Promise<void>
+  changeQueuedMessage: (input: ChangeQueuedMessageInput) => Promise<void>
+  forkThread: (threadId: string, assistantTurnId?: string) => Promise<void>
   stopActiveTurn: () => Promise<void>
   stopBackgroundTask: (threadId: string, taskId: string) => Promise<boolean>
   clearActiveThreadContext: () => Promise<ClearThreadContextResult>
@@ -243,6 +255,7 @@ interface WorkbenchState {
     title: string
     language: 'markdown' | 'svg' | 'html' | 'mermaid' | 'code'
     content: string
+    liveMarkdown?: { itemId: string; startOffset: number }
     sourceFilePath?: string
   }) => void
   closePreview: () => void
@@ -421,6 +434,26 @@ function generalChatReset(s: {
 export interface ComposerDraftEntry {
   text: string
   attachments: ChatAttachment[]
+}
+
+// Reuse the receipt when the same unedited draft is retried after a lost IPC
+// reply, including when the initial composer has already been remounted.
+const draftMessageIds = new WeakMap<ComposerDraftEntry, string>()
+
+function activeAssistantId(state: WorkbenchState, threadId: string): string | undefined {
+  const last = state.activeTurns.at(-1)
+  return last?.threadId === threadId && last.role === 'assistant' && last.status === 'streaming'
+    ? last.id
+    : undefined
+}
+
+function insertTurnItemId(ids: string[], item: TurnItemRecord): string[] {
+  // Most items arrive in order. A steer can be confirmed after later output.
+  const result = [...ids]
+  let index = ids.length
+  while (index > 0 && (turnItemStore.get(ids[index - 1]!)?.seq ?? 0) > item.seq) index--
+  result.splice(index, 0, item.id)
+  return result
 }
 
 export function getComposerDraftKey(threadId: string | null, projectId: string | null): string {
@@ -710,6 +743,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   turnCountByThread: {},
 
   runningThreads: {},
+  queueByThread: {},
+  forkingThreads: {},
+  turnPhaseByThread: {},
   threadLiveActivity: {},
   pendingApprovalThreads: {},
   pendingQuestionThreads: {},
@@ -749,6 +785,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   bootstrap: async () => {
     const data = await window.workbenchApi.bootstrap()
+    const queueByThread: Record<string, QueuedMessage[]> = {}
+    for (const message of data.queuedMessages ?? []) {
+      ;(queueByThread[message.threadId] ??= []).push(message)
+    }
+    set({
+      queueByThread,
+      runningThreads: Object.fromEntries((data.runningThreadIds ?? []).map((id) => [id, true]))
+    })
     applyDocumentTheme(data.settings.theme)
     applyDocumentFontSize(data.settings.fontSize)
     applyDocumentChatWidth(data.settings.chatWidth)
@@ -1100,7 +1144,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   moveThreadToProject: async (threadId, projectId) => {
-    const updated = await window.workbenchApi.moveThreadToProject(threadId, projectId)
+    const updated = await window.workbenchApi
+      .moveThreadToProject(threadId, projectId)
+      .catch((err) => {
+        showToast(err instanceof Error ? err.message : '移动对话失败', 'error')
+        return null
+      })
     if (!updated) return null
     set((s) => {
       const nextThreads = sortThreads(s.threads.map((t) => (t.id === updated.id ? updated : t)))
@@ -1283,7 +1332,32 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     })
   },
 
-  sendTurn: async (text, attachments = [], displayText) => {
+  changeQueuedMessage: (input) => window.workbenchApi.changeQueuedMessage({
+    ...input,
+    expectedTurnId: input.action === 'now' || input.action === 'interrupt'
+      ? activeAssistantId(get(), input.threadId)
+      : undefined
+  }),
+
+  forkThread: async (threadId, assistantTurnId) => {
+    if (get().forkingThreads[threadId]) return
+    set((s) => ({ forkingThreads: { ...s.forkingThreads, [threadId]: true } }))
+    try {
+      const child = await window.workbenchApi.forkThread(threadId, assistantTurnId)
+      get().upsertThreadRecord(child)
+      if (get().activeThreadId === threadId) {
+        await get().selectThread(child.id)
+      }
+      showToast(
+        child.forkedFrom?.mode === 'native' ? '已创建独立会话分支' : '已从本地历史创建分支',
+        'success'
+      )
+    } finally {
+      set((s) => ({ forkingThreads: { ...s.forkingThreads, [threadId]: false } }))
+    }
+  },
+
+  sendTurn: async (text, attachments = [], displayText, delivery) => {
     const trimmed = text.trim()
     if (!trimmed && attachments.length === 0) return
 
@@ -1291,7 +1365,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const { activeProjectId, draftPermissionModeByScope, preferencesByProject, settings } = get()
     const scopeKey = activeProjectId ?? '__general__'
     const draftPerm = draftPermissionModeByScope[scopeKey]
-    const preSendDraftKey = getComposerDraftKey(activeThreadId, activeProjectId)
+    let preSendDraftKey = getComposerDraftKey(activeThreadId, activeProjectId)
+    const draftAtSubmit = get().composerDraftsByKey[preSendDraftKey]
     if (!activeThreadId) {
       const projectPref = activeProjectId ? preferencesByProject[activeProjectId] : undefined
       const initialPerm: PermissionMode =
@@ -1300,6 +1375,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         permissionMode: initialPerm
       })
       activeThreadId = created.id
+      // The first submission binds a project draft to its new chat. Keep it
+      // visible there on transport failure and preserve edits made during IPC.
+      const drafts = get().composerDraftsByKey
+      const current = drafts[preSendDraftKey]
+      if (current && draftAtSubmit && !drafts[created.id]) {
+        const next = { ...drafts, [created.id]: current }
+        delete next[preSendDraftKey]
+        preSendDraftKey = created.id
+        set({ composerDraftsByKey: next })
+        schedulePersistComposerDrafts(next)
+      }
       if (draftPerm) {
         set((s) => {
           const next = { ...s.draftPermissionModeByScope }
@@ -1312,11 +1398,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const thread = get().threads.find((t) => t.id === activeThreadId)
     const projectPref = activeProjectId ? preferencesByProject[activeProjectId] : undefined
     const effectivePermissionMode: PermissionMode =
-      thread?.permissionMode ?? draftPerm ?? projectPref?.permissionMode ?? settings.defaultPermissionMode ?? 'auto'
+      thread?.permissionMode ??
+      draftPerm ??
+      projectPref?.permissionMode ??
+      settings.defaultPermissionMode ??
+      'auto'
 
     const trimmedDisplay = displayText?.trim()
     const isNativePlanTurn = /^\/plan(?:\s|$)/i.test(trimmed)
-    await window.workbenchApi.sendTurn({
+    const input: SendTurnInput = {
       threadId: activeThreadId,
       text: trimmed,
       ...(trimmedDisplay ? { displayText: trimmedDisplay } : {}),
@@ -1326,11 +1416,27 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       effort: thread?.effort,
       permissionMode: effectivePermissionMode,
       ...(isNativePlanTurn ? { executionMode: 'plan' as const } : {})
-    })
+    }
+    if (thread?.threadKind === 'chat') {
+      const draft = draftAtSubmit?.text.trim() === trimmed ? draftAtSubmit : undefined
+      const clientMessageId = (draft && draftMessageIds.get(draft)) ?? crypto.randomUUID()
+      if (draft) draftMessageIds.set(draft, clientMessageId)
+      await window.workbenchApi.submitMessage({
+        ...input,
+        clientMessageId,
+        expectedTurnId: activeAssistantId(get(), activeThreadId),
+        delivery: delivery ?? (settings.queueFollowUps === false ? 'now' : 'next')
+      })
+    } else {
+      await window.workbenchApi.sendTurn(input)
+    }
     const sentThreadId = activeThreadId
     set((s) => {
-      let nextDrafts = normalizeDraftsMap(s.composerDraftsByKey, preSendDraftKey, null)
-      nextDrafts = normalizeDraftsMap(nextDrafts, sentThreadId, null)
+      const nextDrafts =
+        draftAtSubmit?.text.trim() === trimmed &&
+        s.composerDraftsByKey[preSendDraftKey] === draftAtSubmit
+          ? normalizeDraftsMap(s.composerDraftsByKey, preSendDraftKey, null)
+          : s.composerDraftsByKey
       if (nextDrafts !== s.composerDraftsByKey) {
         schedulePersistComposerDrafts(nextDrafts)
       }
@@ -1383,10 +1489,26 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const resendText = prevUserTurn.promptText || prevUserTurn.userText
       if (resendText) {
         const displayText =
-          prevUserTurn.promptText && prevUserTurn.userText && prevUserTurn.userText !== prevUserTurn.promptText
+          prevUserTurn.promptText &&
+          prevUserTurn.userText &&
+          prevUserTurn.userText !== prevUserTurn.promptText
             ? prevUserTurn.userText
             : undefined
-        await get().sendTurn(resendText, prevUserTurn.attachments, displayText)
+        const additions = activeTurns[idx]!.itemIds.map((id) => turnItemStore.get(id)).filter(
+          (item): item is TurnItemRecord => item?.kind === 'steer'
+        )
+        const combined = [
+          resendText,
+          ...additions.map((item) => item.meta?.promptText ?? item.text)
+        ].join('\n\n')
+        const attachments = additions.flatMap((item) =>
+          Array.isArray(item.meta?.attachments) ? (item.meta.attachments as ChatAttachment[]) : []
+        )
+        await get().sendTurn(
+          combined,
+          [...prevUserTurn.attachments, ...attachments],
+          displayText && [displayText, ...additions.map((item) => item.text)].join('\n\n')
+        )
       }
     }
   },
@@ -1638,6 +1760,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         title: input.title,
         language: input.language,
         content: input.content,
+        liveMarkdown: input.liveMarkdown,
         sourceFilePath: input.sourceFilePath,
         nonce: nextPreviewNonce()
       },
@@ -1993,6 +2116,25 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
 
   setComposerDraftText: (draftKey, text) => {
+    const state = get()
+    if (
+      text &&
+      !state.composerDraftsByKey[draftKey]?.text &&
+      draftKey === getComposerDraftKey(state.activeThreadId, state.activeProjectId)
+    ) {
+      const thread = state.threads.find((t) => t.id === state.activeThreadId)
+      const pref = state.activeProjectId
+        ? state.preferencesByProject[state.activeProjectId]
+        : undefined
+      const provider = thread?.provider ?? pref?.provider ?? state.settings.defaultProvider
+      if (
+        (!thread || (thread.threadKind === 'chat' && !state.runningThreads[thread.id])) &&
+        (provider === 'antigravity' || provider === 'codex')
+      ) {
+        // Warm the local transport only. No draft text or attachment leaves the renderer.
+        void window.workbenchApi.warmupChat?.(provider, state.activeProjectId).catch(() => {})
+      }
+    }
     set((s) => {
       const prev = s.composerDraftsByKey[draftKey]
       if ((prev?.text ?? '') === text) return s
@@ -2072,6 +2214,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const state = get()
 
     switch (event.type) {
+      case 'queue.updated': {
+        set((s) => ({ queueByThread: { ...s.queueByThread, [event.threadId]: event.messages } }))
+        return
+      }
       case 'thread.updated': {
         set((s) => {
           const exists = s.threads.some((t) => t.id === event.thread.id)
@@ -2128,6 +2274,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             : s.unreadThreads
           return {
             runningThreads: { ...s.runningThreads, [event.threadId]: true },
+            turnPhaseByThread: { ...s.turnPhaseByThread, [event.threadId]: 'connecting' },
             unreadThreads: nextUnread,
             ...(nextActivity
               ? {
@@ -2144,6 +2291,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             ...(s.activeThreadId === event.threadId ? { activeTurns: nextActiveTurns } : {})
           }
         })
+        return
+      }
+
+      case 'turn.phase': {
+        set((s) => ({
+          turnPhaseByThread: {
+            ...s.turnPhaseByThread,
+            [event.threadId]: event.phase
+          }
+        }))
         return
       }
 
@@ -2172,7 +2329,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                 ? {
                     activeTurns: s.activeTurns.map((t) =>
                       t.id === event.turnId && !t.itemIds.includes(event.item.id)
-                        ? { ...t, itemIds: [...t.itemIds, event.item.id] }
+                        ? { ...t, itemIds: insertTurnItemId(t.itemIds, event.item) }
                         : t
                     )
                   }
@@ -2372,6 +2529,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         set((s) => {
           const nextRunning = { ...s.runningThreads }
           delete nextRunning[event.threadId]
+          const nextPhases = { ...s.turnPhaseByThread }
+          delete nextPhases[event.threadId]
           const settled = settleThreadLiveActivity(s.threadLiveActivity[event.threadId], 'resting')
           const nextPendingApprovals = { ...s.pendingApprovalThreads }
           delete nextPendingApprovals[event.threadId]
@@ -2385,6 +2544,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             : s.unreadThreads
           return {
             runningThreads: nextRunning,
+            turnPhaseByThread: nextPhases,
             ...(settled
               ? {
                   threadLiveActivity: {
@@ -2441,6 +2601,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         set((s) => {
           const nextRunning = { ...s.runningThreads }
           delete nextRunning[event.threadId]
+          const nextPhases = { ...s.turnPhaseByThread }
+          delete nextPhases[event.threadId]
           const settled = settleThreadLiveActivity(s.threadLiveActivity[event.threadId], 'blocked')
           const nextPendingApprovals = { ...s.pendingApprovalThreads }
           delete nextPendingApprovals[event.threadId]
@@ -2454,6 +2616,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             : s.unreadThreads
           return {
             runningThreads: nextRunning,
+            turnPhaseByThread: nextPhases,
             ...(settled
               ? {
                   threadLiveActivity: {

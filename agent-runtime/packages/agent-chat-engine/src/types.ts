@@ -94,6 +94,7 @@ export interface ProjectPreference {
 }
 
 export interface ThreadRecord {
+  forkedFrom?: { threadId: string; turnId: string; mode: 'native' | 'history' }
   id: string
   projectId: string | null
   title: string
@@ -861,7 +862,7 @@ export interface TurnRecord {
   completedAt: number | null
 }
 
-export type TurnItemKind = 'text' | 'thinking' | 'tool_call' | 'approval' | 'question' | 'error'
+export type TurnItemKind = 'text' | 'thinking' | 'tool_call' | 'approval' | 'question' | 'error' | 'steer'
 
 export type TurnItemStatus =
   | 'streaming'
@@ -1013,6 +1014,7 @@ export interface AppSettings {
   defaultEffort: EffortLevel | null
   defaultPermissionMode?: PermissionMode
   sendKey: 'enter' | 'mod-enter'
+  queueFollowUps?: boolean
   fontSize: 'default' | 'comfortable'
   chatWidth: ChatWidthPreset
   showContextUsage: boolean
@@ -1047,6 +1049,8 @@ export interface SlashCommandItem {
 
 export type TurnExecutionMode = 'default' | 'plan'
 
+export type TurnPhase = 'connecting' | 'waiting_model'
+
 export interface SendTurnInput {
   threadId: string
   text: string
@@ -1059,6 +1063,31 @@ export interface SendTurnInput {
   executionMode?: TurnExecutionMode
   /** When false, never overwrite project/global default preferences (background/role threads default false). */
   persistPreference?: boolean
+}
+
+export type ChatDelivery = 'now' | 'next' | 'interrupt'
+
+export interface SubmitMessageInput extends SendTurnInput {
+  clientMessageId: string
+  expectedTurnId?: string
+  delivery: ChatDelivery
+}
+
+export interface QueuedMessage extends SendTurnInput {
+  targetTurnId?: string
+  id: string
+  delivery: ChatDelivery
+  state: 'waiting' | 'sending' | 'paused' | 'unknown'
+  createdAt: number
+  reason?: string
+}
+
+export interface ChangeQueuedMessageInput {
+  threadId: string
+  id: string
+  expectedTurnId?: string
+  action: 'edit' | 'remove' | 'up' | 'down' | 'now' | 'interrupt' | 'pause' | 'resume' | 'resumeAll'
+  text?: string
 }
 
 export interface ResolveApprovalInput {
@@ -1075,11 +1104,18 @@ export interface ResolveQuestionInput {
 }
 
 export type EngineStreamEvent =
+  | { type: 'queue.updated'; threadId: string; messages: QueuedMessage[] }
   | {
       type: 'turn.started'
       threadId: string
       userTurn: TurnRecord
       assistantTurn: TurnRecord
+    }
+  | {
+      type: 'turn.phase'
+      threadId: string
+      turnId: string
+      phase: TurnPhase
     }
   | {
       type: 'item.updated'

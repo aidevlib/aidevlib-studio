@@ -12,6 +12,9 @@ import type {
   BotMessageRecord,
   BotRecord,
   ClearThreadContextResult,
+  ChangeQueuedMessageInput,
+  QueuedMessage,
+  SubmitMessageInput,
   CreateBotEscalationInput,
   CreateBotInput,
   CreateBotMessageInput,
@@ -75,6 +78,7 @@ import type {
 } from './types.js'
 import { WorkbenchDb } from './storage/workbench-db.js'
 import { ProviderRegistry } from './adapters/provider-registry.js'
+import { ChatDeliveryQueue, type ChatRun } from './chat-delivery.js'
 import { summarizeQuestionAnswers } from './adapters/acp/acp-form-elicitation.js'
 import { createDeltaCoalescer } from './coalescer/delta-coalescer.js'
 import { buildCrossAgentHandoffPrompt, sliceActiveContextTurns } from './handoff.js'
@@ -107,11 +111,10 @@ interface PendingQuestionEntry {
   reply: (answers: QuestionAnswer[] | null) => void
 }
 
-interface ActiveRunState {
+interface ActiveRunState extends ChatRun {
+  done?: Promise<void>
+  liveItem?: TurnItemRecord
   threadId: string
-  turnId: string
-  provider: ProviderId
-  abortController: AbortController
   startedAt: number
 }
 
@@ -122,6 +125,7 @@ function deriveInitialThreadTitle(text: string): string {
 }
 
 export class AgentChatEngine {
+  private readonly queue: ChatDeliveryQueue
   private readonly db: WorkbenchDb
   private readonly registry: ProviderRegistry
   private readonly listeners = new Set<(event: EngineStreamEvent) => void>()
@@ -132,6 +136,26 @@ export class AgentChatEngine {
   constructor(options: AgentChatEngineOptions) {
     this.db = new WorkbenchDb(options.dbPath)
     this.registry = new ProviderRegistry()
+    this.queue = new ChatDeliveryQueue(this.db, {
+      emit: (event) => this.emit(event),
+      running: (id) => this.activeRuns.get(id),
+      blocked: (id) =>
+        [...this.pendingQuestions.values(), ...this.pendingApprovals.values()].some(
+          (p) => p.threadId === id
+        ),
+      interrupt: (id) => this.cancelRun(id),
+      start: (message) => this.startTurn(message, message.id),
+      steer: async (message, run) => {
+        const adapter = this.registry.get(run.provider)
+        if (!adapter.steerTurn) return 'unavailable'
+        return adapter.steerTurn({
+          threadId: message.threadId,
+          text: message.text,
+          attachments: message.attachments ?? [],
+          clientMessageId: message.id
+        })
+      }
+    })
   }
 
   onEvent(listener: (event: EngineStreamEvent) => void): () => void {
@@ -181,6 +205,7 @@ export class AgentChatEngine {
     for (const thread of threads) {
       await this.stopTurn(thread.id)
       await this.registry.disposeThread(thread.id)
+      await this.activeRuns.get(thread.id)?.done
     }
     this.db.removeProject(projectId)
   }
@@ -311,12 +336,15 @@ export class AgentChatEngine {
     if (existing.projectId === projectId) {
       return existing
     }
+    if (this.activeRuns.has(threadId)) throw new Error('请先停止生成再移动对话')
+    this.queue.pause(threadId, '工作目录已变更，请确认后继续')
 
     const hasTurns = this.db.countThreadTurns(threadId) > 0
     const adoptedPref =
       !hasTurns && projectId !== null ? this.getEffectiveProjectPreference(projectId) : null
 
     // Moving a thread changes its effective cwd, so clear nativeSessionId safely.
+    void this.registry.disposeThread(threadId)
     const updated = this.db.updateThread(threadId, {
       projectId,
       nativeSessionId: null,
@@ -351,6 +379,11 @@ export class AgentChatEngine {
 
     // Changing provider resets nativeSessionId because sessions are provider-scoped
     const providerChanged = existing.provider !== selection.provider
+    if (providerChanged && this.activeRuns.has(threadId))
+      throw new Error('请先停止生成再切换 Agent')
+    if (providerChanged) {
+      void this.registry.disposeThread(threadId)
+    }
     const updated = this.db.updateThread(threadId, {
       provider: selection.provider,
       modelId: selection.modelId,
@@ -413,7 +446,9 @@ export class AgentChatEngine {
   async deleteThread(threadId: string): Promise<void> {
     await this.stopTurn(threadId)
     await this.registry.disposeThread(threadId)
+    await this.activeRuns.get(threadId)?.done
     this.db.deleteThread(threadId)
+    this.emit({ type: 'queue.updated', threadId, messages: [] })
   }
 
   async clearThreadContext(threadId: string): Promise<ClearThreadContextResult> {
@@ -445,6 +480,7 @@ export class AgentChatEngine {
     }
 
     await this.registry.disposeThread(threadId)
+    this.queue.pause(threadId, '上下文已清空，请确认后继续')
     const updatedThread = this.db.updateThread(threadId, { nativeSessionId: null }) ?? thread
     const dividerTurn = this.db.createTurn({
       threadId,
@@ -463,7 +499,19 @@ export class AgentChatEngine {
   }
 
   getThreadTranscript(threadId: string): ThreadTranscript | null {
-    return this.db.getThreadTranscript(threadId)
+    const transcript = this.db.getThreadTranscript(threadId)
+    // Only the open text/thinking block lives outside SQLite. Switching back to
+    // a streaming conversation must show it even if the next token takes minutes.
+    const item = this.activeRuns.get(threadId)?.liveItem
+    if (transcript && item) {
+      const turn = transcript.turns.findLast((turn) => turn.id === item.turnId)
+      if (turn) {
+        turn.items.push(item)
+        // Background tool calls can be persisted while the text block is open.
+        if ((turn.items.at(-2)?.seq ?? 0) > item.seq) turn.items.sort((a, b) => a.seq - b.seq)
+      }
+    }
+    return transcript
   }
 
   // ---- Plans ----
@@ -734,6 +782,11 @@ export class AgentChatEngine {
     return this.registry.listModels(providerId, cwd)
   }
 
+  async warmupChat(provider: ProviderId, projectId: string | null): Promise<void> {
+    const cwd = projectId ? this.db.getProject(projectId)?.rootPath : homedir()
+    if (cwd) await this.registry.get(provider).warmup?.(cwd)
+  }
+
   listSlashCommands(providerId: ProviderId, cwd?: string): Promise<SlashCommandItem[]> {
     return this.registry.listCommands(providerId, cwd)
   }
@@ -750,9 +803,58 @@ export class AgentChatEngine {
     return this.activeRuns.has(threadId)
   }
 
+  submitMessage(input: SubmitMessageInput): void {
+    this.queue.submit(input)
+  }
+
+  listQueuedMessages(threadId?: string): QueuedMessage[] {
+    return this.db.listQueuedMessages(threadId)
+  }
+
+  changeQueuedMessage(input: ChangeQueuedMessageInput): void {
+    this.queue.change(input)
+  }
+
+  async forkThread(threadId: string, assistantTurnId?: string): Promise<ThreadRecord> {
+    const source = this.db.getThread(threadId)
+    if (source?.threadKind !== 'chat') throw new Error('只能从普通聊天创建对话分支')
+    const target = this.db.findForkTarget(threadId, assistantTurnId)
+    if (!target) throw new Error('当前上下文中没有可分支的已完成回复')
+    const saved = this.db.getCheckpoint(target.id)
+    const adapter = this.registry.get(source.provider)
+    let nativeId: string | null = null
+    if (
+      saved &&
+      saved.nativeSessionId === source.nativeSessionId &&
+      target.provider === source.provider &&
+      adapter.forkSession &&
+      !this.activeRuns.has(threadId)
+    ) {
+      const cwd = source.projectId ? this.db.getProject(source.projectId)?.rootPath : homedir()
+      if (cwd) {
+        try {
+          const copied = await adapter.forkSession({ cwd, ...saved })
+          if (copied?.trim() && copied !== source.nativeSessionId) nativeId = copied
+        } catch {
+          // Old CLI versions and expired provider transcripts can still use local history.
+        }
+      }
+    }
+    const child = this.db.forkThread(source, target.id, nativeId)
+    this.emit({ type: 'thread.updated', thread: child })
+    return child
+  }
+
   // ---- Turn Execution with 60ms Delta Coalescer & Lifecycle Barriers ----
 
   async sendTurn(input: SendTurnInput): Promise<{ userTurnId: string; assistantTurnId: string }> {
+    return this.startTurn(input)
+  }
+
+  private startTurn(
+    input: SendTurnInput,
+    messageId?: string
+  ): { userTurnId: string; assistantTurnId: string } {
     const thread = this.db.getThread(input.threadId)
     if (!thread) {
       throw new Error(`Thread not found: ${input.threadId}`)
@@ -816,36 +918,47 @@ export class AgentChatEngine {
     this.emit({ type: 'thread.updated', thread: updatedThread })
 
     const attachments = input.attachments ?? []
-    const userTurn = this.db.createTurn({
-      threadId: thread.id,
-      role: 'user',
-      provider: null,
-      modelId: null,
-      effort: null,
-      status: 'completed',
-      userText: resolvedDisplayText,
-      promptText: storedPromptText,
-      attachments
-    })
+    const createPair = () => {
+      const userTurn = this.db.createTurn({
+        threadId: thread.id,
+        role: 'user',
+        provider: null,
+        modelId: null,
+        effort: null,
+        status: 'completed',
+        userText: resolvedDisplayText,
+        promptText: storedPromptText,
+        attachments
+      })
 
-    const assistantTurn = this.db.createTurn({
-      threadId: thread.id,
-      role: 'assistant',
-      provider,
-      modelId,
-      effort,
-      status: 'streaming'
-    })
+      const assistantTurn = this.db.createTurn({
+        threadId: thread.id,
+        role: 'assistant',
+        provider,
+        modelId,
+        effort,
+        status: 'streaming'
+      })
+      return { userTurn, assistantTurn }
+    }
+    const { userTurn, assistantTurn } = messageId
+      ? this.db.consumeMessage(thread.id, messageId, createPair)
+      : createPair()
 
     const abortController = new AbortController()
     const startedAt = Date.now()
-    this.activeRuns.set(thread.id, {
+    const active: ActiveRunState = {
       threadId: thread.id,
       turnId: assistantTurn.id,
       provider,
       abortController,
-      startedAt
-    })
+      startedAt,
+      modelId,
+      effort,
+      permissionMode: threadPermissionMode,
+      executionMode: input.executionMode ?? 'default'
+    }
+    this.activeRuns.set(thread.id, active)
 
     this.emit({
       type: 'turn.started',
@@ -855,27 +968,14 @@ export class AgentChatEngine {
     })
 
     const cwd = project ? project.rootPath : homedir()
-    let promptText = input.text
-    if (!updatedThread.nativeSessionId) {
-      const priorTurns = sliceActiveContextTurns(
-        (this.db.getThreadTranscript(thread.id)?.turns ?? []).filter(
-          (t) => t.id !== userTurn.id && t.id !== assistantTurn.id
-        )
-      )
-      if (priorTurns.length > 0) {
-        promptText = buildCrossAgentHandoffPrompt({
-          priorTurns,
-          currentUserText: input.text
-        })
-      }
-    }
 
     // Launch background turn execution so IPC caller gets immediate IDs
-    void this.executeAssistantTurn({
+    active.done = this.executeAssistantTurn({
       thread: updatedThread,
       cwd,
       assistantTurnId: assistantTurn.id,
-      text: promptText,
+      text: input.text,
+      userTurnSeq: userTurn.seq,
       attachments,
       provider,
       modelId,
@@ -890,8 +990,14 @@ export class AgentChatEngine {
   }
 
   async stopTurn(threadId: string): Promise<void> {
+    this.queue.pause(threadId, '已停止生成')
+    this.cancelRun(threadId)
+  }
+
+  private cancelRun(threadId: string): void {
     const active = this.activeRuns.get(threadId)
     if (!active) return
+    active.closing = true
     // Cancel any pending approvals belonging to this thread
     for (const [reqId, pending] of this.pendingApprovals) {
       if (pending.threadId === threadId) {
@@ -958,6 +1064,7 @@ export class AgentChatEngine {
     })
 
     pending.reply(cancelled ? null : input.answers!)
+    this.queue.pump(input.threadId)
     return true
   }
 
@@ -994,14 +1101,17 @@ export class AgentChatEngine {
     })
 
     pending.reply(input.optionId)
+    this.queue.pump(input.threadId)
     return true
   }
 
   async dispose(): Promise<void> {
+    this.queue.dispose()
     for (const threadId of [...this.activeRuns.keys()]) {
       await this.stopTurn(threadId)
     }
     await this.registry.disposeAll()
+    await Promise.all([...this.activeRuns.values()].map((run) => run.done))
     this.db.close()
   }
 
@@ -1010,6 +1120,7 @@ export class AgentChatEngine {
     cwd: string
     assistantTurnId: string
     text: string
+    userTurnSeq: number
     attachments: SendTurnInput['attachments']
     provider: ProviderId
     modelId: string | null
@@ -1033,6 +1144,10 @@ export class AgentChatEngine {
     } = args
 
     let nextItemSeq = 1
+    const active = this.activeRuns.get(thread.id)!
+    let checkpoint: string | undefined
+    let sessionId = thread.nativeSessionId
+    let firstDelta = true
     let activeTextItemId: string | null = null
     let activeThinkingItemId: string | null = null
     let thinkingStartedAt: number | null = null
@@ -1041,8 +1156,10 @@ export class AgentChatEngine {
       string,
       { itemId: string; seq: number; meta: ToolCallMeta; status: 'running' | 'completed' | 'error' }
     >()
-    const liveItemMeta = new Map<string, { kind: TurnItemRecord['kind']; seq: number; meta: Record<string, unknown> | null }>()
-    const latestTexts = new Map<string, string>()
+    const liveItemMeta = new Map<
+      string,
+      { kind: TurnItemRecord['kind']; seq: number; meta: Record<string, unknown> | null }
+    >()
     let finalUsage: TurnUsage | null = null
     const timing = new TurnTimingTracker({ startedAt })
     // Subagent state per spawning tool call id. The spawning call may return long before the
@@ -1095,7 +1212,6 @@ export class AgentChatEngine {
       emit: (itemId, text) => {
         const info = liveItemMeta.get(itemId)
         if (!info) return
-        latestTexts.set(itemId, text)
         const now = Date.now()
         const meta =
           info.kind === 'thinking' && thinkingStartedAt
@@ -1111,6 +1227,7 @@ export class AgentChatEngine {
           meta,
           updatedAt: now
         }
+        active.liveItem = item
         this.emit({
           type: 'item.updated',
           threadId: thread.id,
@@ -1134,7 +1251,7 @@ export class AgentChatEngine {
 
       for (const candidate of candidates) {
         const info = liveItemMeta.get(candidate.id)
-        const text = coalescer.snapshot(candidate.id)?.text ?? latestTexts.get(candidate.id) ?? ''
+        const text = coalescer.snapshot(candidate.id)?.text ?? ''
         const meta =
           candidate.kind === 'thinking' && thinkingStartedAt
             ? { ...(info?.meta ?? {}), durationMs: Date.now() - thinkingStartedAt }
@@ -1152,12 +1269,40 @@ export class AgentChatEngine {
           meta
         })
         coalescer.forget(candidate.id)
+        liveItemMeta.delete(candidate.id)
+        active.liveItem = undefined
         this.emit({
           type: 'item.updated',
           threadId: thread.id,
           turnId: assistantTurnId,
           item: persisted
         })
+      }
+    }
+
+    active.reserveSteer = () => {
+      sealActiveStreamingItems()
+      const seq = nextItemSeq++
+      return (message) => {
+        const item = this.db.consumeMessage(thread.id, message.id, () =>
+          this.db.upsertTurnItem({
+            turnId: assistantTurnId,
+            seq,
+            kind: 'steer',
+            status: 'completed',
+            text: message.displayText ?? message.text,
+            meta: { attachments: message.attachments ?? [], promptText: message.text }
+          })
+        )
+        this.emit({ type: 'item.updated', threadId: thread.id, turnId: assistantTurnId, item })
+      }
+    }
+
+    const appendDelta = (id: string, delta: string) => {
+      coalescer.append(id, delta)
+      if (firstDelta && delta) {
+        firstDelta = false
+        coalescer.flush(id)
       }
     }
 
@@ -1187,10 +1332,20 @@ export class AgentChatEngine {
 
     try {
       const adapter = this.registry.get(provider)
+      const getHandoffText = () => {
+        if (args.userTurnSeq <= 1) return args.text
+        const turns = this.db.getThreadTranscript(thread.id)?.turns ?? []
+        return buildCrossAgentHandoffPrompt({
+          priorTurns: turns.filter((turn) => turn.seq < args.userTurnSeq),
+          fork: Boolean(thread.forkedFrom),
+          currentUserText: args.text
+        })
+      }
       const result = await adapter.runTurn({
         threadId: thread.id,
         cwd,
-        text: args.text,
+        text: thread.nativeSessionId ? args.text : getHandoffText(),
+        getHandoffText,
         attachments: args.attachments ?? [],
         modelId,
         effort,
@@ -1199,10 +1354,26 @@ export class AgentChatEngine {
         nativeSessionId: thread.nativeSessionId,
         signal: abortController.signal,
         callbacks: {
+          onSteerReady: () => {
+            active.steerReady = true
+            queueMicrotask(() => this.queue.pump(thread.id))
+          },
+          onCheckpoint: (id) => {
+            checkpoint = id
+          },
           onSessionId: (nativeSessionId) => {
-            if (nativeSessionId && nativeSessionId !== thread.nativeSessionId) {
+            if (nativeSessionId && nativeSessionId !== sessionId) {
+              sessionId = nativeSessionId
               this.db.updateThread(thread.id, { nativeSessionId })
             }
+          },
+          onPhaseChange: (phase) => {
+            this.emit({
+              type: 'turn.phase',
+              threadId: thread.id,
+              turnId: assistantTurnId,
+              phase
+            })
           },
           onThinkingDelta: (delta) => {
             timing.onStreamDelta(delta.length)
@@ -1219,7 +1390,7 @@ export class AgentChatEngine {
                 meta: {}
               })
             }
-            coalescer.append(activeThinkingItemId, delta)
+            appendDelta(activeThinkingItemId, delta)
           },
           onTextDelta: (delta) => {
             timing.onStreamDelta(delta.length)
@@ -1234,7 +1405,7 @@ export class AgentChatEngine {
                 meta: null
               })
             }
-            coalescer.append(activeTextItemId, delta)
+            appendDelta(activeTextItemId, delta)
           },
           onStreamActivity: (chars, meta) => {
             timing.onStreamDelta(chars, meta)
@@ -1399,6 +1570,12 @@ export class AgentChatEngine {
         }
       })
 
+      active.closing = true
+      if (active.steering) await active.steering
+      const checkpointSession = result.nativeSessionId ?? sessionId
+      if (checkpoint && checkpointSession && !result.stopped) {
+        this.db.saveCheckpoint(assistantTurnId, checkpointSession, checkpoint)
+      }
       sealActiveStreamingItems()
       sealRunningToolCalls(result.stopped ? 'error' : 'completed')
       sealRunningSubagents(result.stopped)
@@ -1432,6 +1609,9 @@ export class AgentChatEngine {
         usage
       })
     } catch (error) {
+      active.closing = true
+      if (active.steering) await active.steering
+      this.queue.pause(thread.id, '上一轮失败，请确认后继续')
       sealActiveStreamingItems()
       sealRunningToolCalls('error')
       sealRunningSubagents(abortController.signal.aborted)
@@ -1487,6 +1667,7 @@ export class AgentChatEngine {
       }
       if (this.activeRuns.get(thread.id)?.turnId === assistantTurnId) {
         this.activeRuns.delete(thread.id)
+        this.queue.pump(thread.id)
       }
     }
   }

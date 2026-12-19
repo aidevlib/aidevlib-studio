@@ -599,7 +599,11 @@ describe('ClaudeSdkAdapter subagent stream handling', () => {
     const adapter = adapterWithProbe()
     expect(await adapter.stopTask('th', 't1')).toBe(false)
     let stopped: boolean | undefined
-    sdkMessages.current = [{ type: 'system', subtype: 'init', session_id: 's' }]
+    // Stopping a task leaves the parent query running until its own result.
+    sdkMessages.current = [
+      { type: 'system', subtype: 'init', session_id: 's' },
+      { type: 'result', session_id: 's', parent_tool_use_id: null, is_error: false, result: 'ok' }
+    ]
     // onSessionId fires while the query is live, so the stop goes through it.
     const run = adapter.runTurn({
       threadId: 'th',

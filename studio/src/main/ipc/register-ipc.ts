@@ -4,6 +4,7 @@ import { stat } from 'node:fs/promises'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { saveMarkdown } from '../services/save-markdown'
 import { CORE_PROVIDER_IDS } from '../../shared/ipc-contract'
 import { getPlatformInstallCommand } from '../../shared/cli-install-catalog'
 import type {
@@ -32,6 +33,8 @@ import type {
   StopBackgroundTaskInput,
   ResolveQuestionInput,
   SendTurnInput,
+  SubmitMessageInput,
+  ChangeQueuedMessageInput,
   SpecPackageFilter,
   ThreadKind,
   UpdateBotPatch,
@@ -234,6 +237,8 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
       projects,
       preferences,
       threads,
+      queuedMessages: engine.listQueuedMessages(),
+      runningThreadIds: threads.filter(t => engine.isThreadRunning(t.id)).map(t => t.id),
       providers,
       settings,
       dataDir,
@@ -350,7 +355,23 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
   )
 
   // Chat streaming
+  ipcMain.handle('chat:saveMarkdown', (_e, title: string, content: string) =>
+    saveMarkdown(title, content, (options) => {
+      const win = getWindow()
+      return win ? dialog.showSaveDialog(win, options) : dialog.showSaveDialog(options)
+    })
+  )
   ipcMain.handle('chat:sendTurn', (_e, input: SendTurnInput) => engine.sendTurn(input))
+  ipcMain.handle('chat:submitMessage', (_e, input: SubmitMessageInput) => engine.submitMessage(input))
+  ipcMain.handle('chat:warmup', (_e, provider: ProviderId, projectId: string | null) =>
+    engine.warmupChat(provider, projectId)
+  )
+  ipcMain.handle('chat:changeQueuedMessage', (_e, input: ChangeQueuedMessageInput) =>
+    engine.changeQueuedMessage(input)
+  )
+  ipcMain.handle('threads:fork', (_e, threadId: string, assistantTurnId?: string) =>
+    engine.forkThread(threadId, assistantTurnId)
+  )
   ipcMain.handle('chat:stopTurn', (_e, threadId: string) => engine.stopTurn(threadId))
   ipcMain.handle('chat:stopBackgroundTask', (_e, input: StopBackgroundTaskInput) =>
     engine.stopBackgroundTask(input)

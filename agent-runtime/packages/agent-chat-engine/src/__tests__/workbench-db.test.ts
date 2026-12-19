@@ -552,7 +552,7 @@ describe('WorkbenchDb (node:sqlite WAL)', () => {
 
       const inspect = new DatabaseSync(dbPath)
       const version = inspect.prepare('PRAGMA user_version;').get() as { user_version: number }
-      expect(version.user_version).toBe(6)
+      expect(version.user_version).toBe(7)
 
       const tables = (
         inspect
@@ -1193,7 +1193,7 @@ describe('WorkbenchDb (node:sqlite WAL)', () => {
 
       const inspect = new DatabaseSync(dbPath)
       const version = inspect.prepare('PRAGMA user_version;').get() as { user_version: number }
-      expect(version.user_version).toBe(6)
+      expect(version.user_version).toBe(7)
       const tables = (
         inspect
           .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
@@ -1788,7 +1788,7 @@ describe('WorkbenchDb (node:sqlite WAL)', () => {
 
       const inspect = new DatabaseSync(dbPath)
       const version = inspect.prepare('PRAGMA user_version;').get() as { user_version: number }
-      expect(version.user_version).toBe(6)
+      expect(version.user_version).toBe(7)
       const cols = (
         inspect.prepare('PRAGMA table_info(turns);').all() as Array<{ name: string }>
       ).map((c) => c.name)

@@ -17,6 +17,8 @@ import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 import { ArrowUpRight, Check, Copy, FileText, ImageOff } from 'lucide-react'
 import { splitTopLevelMarkdownBlocks } from './markdown-blocks'
+import { chatMarkdownBlocks, type ChatMarkdownBlock } from './chat-markdown'
+import { MarkdownDocumentCard } from './MarkdownDocumentCard'
 import { remarkSafeBr } from './remark-safe-br'
 import { CodeBlockView } from './CodeBlockView'
 import { MermaidBlock } from './MermaidBlock'
@@ -466,13 +468,18 @@ const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
 export const StreamingMarkdown = memo(function StreamingMarkdown({
   content,
   streaming = false,
+  chatItemId,
   className
 }: {
   content: string
   streaming?: boolean
+  chatItemId?: string
   className?: string
 }): React.JSX.Element {
-  const blocks = useMemo(() => splitTopLevelMarkdownBlocks(content), [content])
+  const blocks = useMemo<ChatMarkdownBlock[]>(
+    () => chatItemId ? chatMarkdownBlocks(content, streaming) : splitTopLevelMarkdownBlocks(content),
+    [chatItemId, content, streaming]
+  )
   const [lightboxImage, setLightboxImage] = useState<LightboxPayload | null>(null)
   const contentRef = useRef(content)
   useEffect(() => {
@@ -488,7 +495,15 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({
     <ImageLightboxContext.Provider value={handleOpenImage}>
       <MessageTextContext.Provider value={getMessageText}>
         <div className={cn('wb-prose', className)}>
-          {blocks.map((block, index) => (
+          {blocks.map((block, index) => block.document && chatItemId ? (
+            <MarkdownDocumentCard
+              key={block.key}
+              itemId={chatItemId}
+              content={block.content}
+              startOffset={block.startOffset}
+              pending={Boolean(block.pending)}
+            />
+          ) : (
             <MemoMarkdownBlock
               key={block.key}
               content={block.content}

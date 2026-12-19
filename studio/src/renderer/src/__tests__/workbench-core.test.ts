@@ -184,6 +184,7 @@ describe('useWorkbenchStore.createThreadInProject empty-chat deduplication', () 
         deleteThread: vi.fn(async () => undefined),
         getThreadTranscript: getThreadTranscriptMock,
         sendTurn: sendTurnMock,
+        submitMessage: sendTurnMock,
         resolveQuestion: vi.fn(async () => true),
         listProviderModels: listProviderModelsMock,
         getGitStatus: getGitStatusMock
@@ -244,6 +245,67 @@ describe('useWorkbenchStore.createThreadInProject empty-chat deduplication', () 
     expect(p1.id).toBe('created-2')
     expect(p2.id).toBe('created-2')
     expect(createThreadMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the first draft on failure and a newer draft on a delayed queue receipt', async () => {
+    const store = useWorkbenchStore.getState()
+    store.setComposerDraftText(getComposerDraftKey(null, null), '初稿')
+    sendTurnMock.mockRejectedValueOnce(new Error('offline'))
+    await expect(store.sendTurn('初稿')).rejects.toThrow('offline')
+    const threadId = useWorkbenchStore.getState().activeThreadId!
+    expect(useWorkbenchStore.getState().composerDraftsByKey[threadId]?.text).toBe('初稿')
+    const sending = store.sendTurn('初稿', [], undefined, 'now')
+    store.setComposerDraftText(threadId, '新草稿')
+    await sending
+    expect(sendTurnMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        threadId,
+        text: '初稿',
+        delivery: 'now',
+        clientMessageId: sendTurnMock.mock.calls[0]![0].clientMessageId
+      })
+    )
+    expect(useWorkbenchStore.getState().composerDraftsByKey[threadId]?.text).toBe('新草稿')
+  })
+
+  it('orders late supplement receipts before later output and includes them in regeneration', async () => {
+    const store = useWorkbenchStore.getState()
+    const thread = await store.createThreadInProject(null)
+    const threadId = thread.id
+    const userTurn = makeTurn({ threadId, id: 'user', userText: '第一条' })
+    const assistantTurn = makeTurn({ threadId, id: 'assistant', role: 'assistant', seq: 2 })
+    store.handleEngineEvent({ type: 'turn.started', threadId, userTurn, assistantTurn })
+    for (const [seq, kind, text] of [
+      [1, 'text', '回复'],
+      [3, 'text', '后续内容'],
+      [2, 'steer', '补充']
+    ] as const) {
+      const turnId = assistantTurn.id
+      store.handleEngineEvent({
+        type: 'item.updated',
+        threadId,
+        turnId,
+        item: {
+          id: 'item-' + seq,
+          turnId,
+          seq,
+          kind,
+          text,
+          status: 'completed',
+          meta: null,
+          updatedAt: Date.now()
+        }
+      })
+    }
+    expect(useWorkbenchStore.getState().activeTurns[1]?.itemIds).toEqual([
+      'item-1',
+      'item-2',
+      'item-3'
+    ])
+    store.setComposerDraftText(threadId, '保留的草稿')
+    await store.regenerateTurn(assistantTurn.id)
+    expect(sendTurnMock).toHaveBeenCalledWith(expect.objectContaining({ text: '第一条\n\n补充' }))
+    expect(useWorkbenchStore.getState().composerDraftsByKey[threadId]?.text).toBe('保留的草稿')
   })
 
   it('maintains general (null) and project (proj_1) empty threads independently and never reuses prototype threads', async () => {

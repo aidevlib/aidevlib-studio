@@ -1,6 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { tmpdir } from 'node:os'
 import type {
   ApprovalMeta,
   ApprovalOption,
@@ -16,6 +15,7 @@ import type {
   SlashCommandItem,
   ToolCallMeta,
   TurnExecutionMode,
+  TurnPhase,
   TurnUsage
 } from '../../types.js'
 import { parseAcpFormElicitation } from './acp-form-elicitation.js'
@@ -27,9 +27,10 @@ import {
   probeProviderBinary,
   resolveSafeSpawnCwd,
   type AdapterRunTurnRequest,
+  type SteerTurnInput,
   type StructuredAgentAdapter
 } from '../adapter-contract.js'
-import { AcpJsonRpcPeer } from './acp-json-rpc-peer.js'
+import { AcpJsonRpcPeer, JsonRpcError } from './acp-json-rpc-peer.js'
 
 const EFFORT_ORDER: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh']
 const EFFORT_LABELS: Readonly<Record<EffortLevel, string>> = {
@@ -179,7 +180,39 @@ interface RawAvailableModel {
   name?: string
 }
 
+const DEFAULT_ACP_IDLE_TIMEOUT_MS = 15 * 60 * 1000
+
+export interface AcpAgentAdapterOptions {
+  spawnFn?: typeof spawn
+  probeFn?: () => Promise<ProviderProbeInfo>
+  idleTimeoutMs?: number
+}
+
+interface OpenedAcpSession {
+  resumed: boolean
+  sessionId: string
+  sessionResult: Record<string, unknown>
+}
+
+interface SharedAcpProcess {
+  cwd: string
+  executablePath: string
+  child: ChildProcessWithoutNullStreams
+  peer: AcpJsonRpcPeer
+  initCaps: Record<string, unknown> | null
+  initialized: Promise<void>
+  sessionsBySessionId: Map<string, ActiveAcpSession>
+  standbySession: Promise<OpenedAcpSession> | null
+  openingSession: Promise<OpenedAcpSession> | null
+  acquiringSessions: number
+  abandonedSessions: Set<string>
+  idleTimer: ReturnType<typeof setTimeout> | null
+  closed: boolean
+}
+
 interface ActiveAcpSession {
+  threadId: string
+  process: SharedAcpProcess
   child: ChildProcessWithoutNullStreams
   peer: AcpJsonRpcPeer
   sessionId: string
@@ -192,11 +225,149 @@ interface ActiveAcpSession {
   defaultModeValue: string | null
   lastAppliedExecutionMode: TurnExecutionMode | null
   currentPermissionMode: PermissionMode
+  running: boolean
+  needsHandoff: boolean
+  prompts: AcpTurnPrompts | null
   activeTurnCallbacks: AdapterRunTurnRequest['callbacks'] | null
   activeUsage: TurnUsage | null
   lastAppliedModel: string | null
   lastAppliedEffort: EffortLevel | null
   toolTitles: Map<string, ToolCallMeta>
+}
+
+function promptBlocks(
+  input: Pick<SteerTurnInput, 'text' | 'attachments'>,
+  mode: TurnExecutionMode
+): Array<Record<string, unknown>> {
+  const blocks: Array<Record<string, unknown>> = []
+  const files: string[] = []
+  for (const attachment of input.attachments) {
+    if (attachment.kind === 'image' && attachment.base64) {
+      blocks.push({ type: 'image', mimeType: attachment.mimeType || 'image/png', data: attachment.base64 })
+    } else if (attachment.kind === 'file' && attachment.path) {
+      files.push(attachment.path)
+    }
+  }
+  const text = files.length ? `${input.text}\n\n[Referenced files: ${files.join(', ')}]` : input.text
+  blocks.push({ type: 'text', text: applyAcpPlanPromptPrefix(text, mode) })
+  return blocks
+}
+
+interface AcpSteerReceipt {
+  resolve: (value: 'accepted' | 'unavailable') => void
+  reject: (error: unknown) => void
+}
+
+// agy may answer either overlapping prompt first. Keep one callback owner until both are done.
+class AcpTurnPrompts {
+  private readonly pending = new Map<number, AcpSteerReceipt | null>()
+  private serial = 0
+  private yielded = false
+  private stopped = false
+  private failure: unknown
+  private finish!: () => void
+  private stopTimer?: ReturnType<typeof setTimeout>
+  private readonly done = new Promise<void>(resolve => { this.finish = resolve })
+
+  constructor(
+    private readonly session: ActiveAcpSession,
+    private readonly mode: TurnExecutionMode,
+    private readonly onCancelTimeout: () => void
+  ) {}
+
+  async run(request: AdapterRunTurnRequest, canSteer: boolean): Promise<boolean> {
+    request.signal.addEventListener('abort', this.cancel, { once: true })
+    try {
+      this.send(request, null)
+      if (canSteer) request.callbacks.onSteerReady?.()
+      await this.done
+      if (this.failure && !this.stopped) throw this.failure
+      return this.stopped
+    } finally {
+      clearTimeout(this.stopTimer)
+      request.signal.removeEventListener('abort', this.cancel)
+    }
+  }
+
+  steer(input: SteerTurnInput): Promise<'accepted' | 'unavailable'> {
+    if (!this.pending.size || this.stopped || this.failure) return Promise.resolve('unavailable')
+    return new Promise((resolve, reject) => this.send(input, { resolve, reject }))
+  }
+
+  // Once the previous prompt yielded, fresh output from the remaining prompt confirms delivery.
+  onOutput(): void {
+    if (!this.yielded || this.stopped || this.pending.size !== 1) return
+    for (const [id, receipt] of this.pending) {
+      if (receipt) {
+        receipt.resolve('accepted')
+        this.pending.set(id, null)
+      }
+    }
+  }
+
+  get cancelled(): boolean {
+    return this.stopped
+  }
+
+  readonly cancel = (): void => {
+    if (this.stopTimer || !this.pending.size) return
+    this.stopped = true
+    this.notifyCancel()
+    this.stopTimer = setTimeout(() => {
+      for (const receipt of this.pending.values()) receipt?.reject(new Error('未确认补充消息是否送达'))
+      this.pending.clear()
+      this.onCancelTimeout()
+      this.finish()
+    }, 5_000)
+    this.stopTimer.unref?.()
+  }
+
+  private notifyCancel(): void {
+    this.session.peer.notify('session/cancel', { sessionId: this.session.sessionId })
+  }
+
+  private send(input: Pick<SteerTurnInput, 'text' | 'attachments'>, receipt: AcpSteerReceipt | null): void {
+    const id = ++this.serial
+    this.pending.set(id, receipt)
+    void this.session.peer.request('session/prompt', {
+      sessionId: this.session.sessionId,
+      prompt: promptBlocks(input, this.mode)
+    }, null).then(
+      result => this.settle(id, asRecord(result)),
+      error => this.settle(id, null, error)
+    )
+  }
+
+  private settle(id: number, response: Record<string, unknown> | null, error?: unknown): void {
+    const receipt = this.pending.get(id)
+    if (receipt === undefined) return
+    this.pending.delete(id)
+    if (error) {
+      if (receipt) {
+        if (error instanceof JsonRpcError && [-32600, -32601, -32602].includes(error.code)) {
+          receipt.resolve('unavailable')
+        } else {
+          receipt.reject(error)
+        }
+      } else {
+        this.failure = error
+      }
+    } else {
+      const usage = asRecord(response?.usage)
+      if (usage) this.session.activeUsage = parseAcpPromptResponseUsage(usage, this.session.activeUsage)
+      const cancelled = response?.stopReason === 'cancelled'
+      if (response?.stopReason === 'end_turn') this.yielded = true
+      // A cancelled older prompt need not cancel the replacement that is already running.
+      if (cancelled && (id === this.serial || (!this.pending.size && !this.yielded))) this.stopped = true
+      if (receipt) {
+        if (cancelled || this.stopped || !response?.stopReason) receipt.reject(new Error('无法确认补充消息已送达'))
+        else receipt.resolve('accepted')
+      }
+    }
+    if (!this.pending.size) this.finish()
+    else if (this.stopTimer) this.notifyCancel()
+    else if (this.stopped) this.cancel()
+  }
 }
 
 const ACP_PLAN_PROMPT_PREFIX =
@@ -638,267 +809,135 @@ export async function applyAcpModelAndEffort(args: {
 export class AcpAgentAdapter implements StructuredAgentAdapter {
   readonly providerId: AcpProviderLaunchConfig['providerId']
   private readonly config: AcpProviderLaunchConfig
+  private readonly spawnFn: typeof spawn
+  private readonly probeFn?: () => Promise<ProviderProbeInfo>
+  private readonly idleTimeoutMs: number
   private cachedProbe: ProviderProbeInfo | null = null
+  private probing: Promise<ProviderProbeInfo> | null = null
   private cachedModels: ModelOption[] | null = null
   private cachedModelsAt = 0
   private cachedLiveCommands: SlashCommandItem[] = []
+  private readonly sharedProcesses = new Map<string, SharedAcpProcess>()
   private readonly sessions = new Map<string, ActiveAcpSession>()
 
-  constructor(providerId: AcpProviderLaunchConfig['providerId']) {
+  constructor(
+    providerId: AcpProviderLaunchConfig['providerId'],
+    options: AcpAgentAdapterOptions = {}
+  ) {
     this.providerId = providerId
     this.config = ACP_LAUNCH_CONFIGS[providerId]
+    this.spawnFn = options.spawnFn ?? spawn
+    this.probeFn = options.probeFn
+    this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_ACP_IDLE_TIMEOUT_MS
   }
 
   async probe(): Promise<ProviderProbeInfo> {
-    this.cachedProbe = await probeProviderBinary(this.providerId)
-    return this.cachedProbe
-  }
-
-  async listModels(cwd?: string): Promise<ModelOption[]> {
-    if (
-      this.cachedModels &&
-      this.cachedModels.length > 0 &&
-      Date.now() - this.cachedModelsAt < MODEL_CACHE_TTL_MS
-    ) {
-      return this.cachedModels
-    }
-    const probe = this.cachedProbe ?? (await this.probe())
-    if (!probe.installed || !probe.executablePath) {
-      return [...this.config.fallbackModels]
+    if (!this.probing) {
+      this.probing = this.probeFn ? this.probeFn() : probeProviderBinary(this.providerId)
     }
     try {
-      const captured: SlashCommandItem[] = []
-      const { child, peer, sessionResult } = await this.spawnAndHandshake(
-        probe.executablePath,
-        cwd || tmpdir(),
-        null,
-        (method, params) => {
-          const parsedCmds = this.parseAvailableCommandsNotification(method, params)
-          if (parsedCmds.length > 0) {
-            captured.splice(0, captured.length, ...parsedCmds)
-          }
-        }
-      )
-      // Give CLI a tiny 180ms grace beat to emit available_commands_update right after session/new
-      if (captured.length === 0) {
-        await new Promise((r) => setTimeout(r, 180))
-      }
-      if (captured.length > 0) {
-        this.cachedLiveCommands = captured
-      }
-      const parsed = parseModelsFromSessionResult(this.providerId, sessionResult)
-      peer.close()
-      child.kill('SIGTERM')
-      if (parsed.models.length > 0) {
-        this.cachedModels = parsed.models
-        this.cachedModelsAt = Date.now()
-        return parsed.models
-      }
-    } catch {
-      // Fall back to static defaults when offline or locked keyring
-    }
-    return [...this.config.fallbackModels]
-  }
-
-  async listCommands(cwd?: string): Promise<SlashCommandItem[]> {
-    return discoverLocalSlashCommands(this.providerId, cwd, this.cachedLiveCommands)
-  }
-
-  async runTurn(request: AdapterRunTurnRequest): Promise<{
-    nativeSessionId: string | null
-    usage: TurnUsage | null
-    stopped: boolean
-  }> {
-    const probe = this.cachedProbe ?? (await this.probe())
-    if (!probe.installed || !probe.executablePath) {
-      throw new Error(`${probe.name} CLI (${probe.command}) 未安装。${probe.installHint}`)
-    }
-
-    const session = await this.ensureSession(
-      request.threadId,
-      probe.executablePath,
-      request.cwd,
-      request.nativeSessionId
-    )
-    request.callbacks.onSessionId?.(session.sessionId)
-
-    await this.applyModelAndEffort(session, request.modelId, request.effort)
-    const effectivePermissionMode = resolveAcpEffectivePermissionMode(
-      request.executionMode,
-      request.permissionMode
-    )
-    session.currentPermissionMode = effectivePermissionMode
-    const effectiveExecMode: TurnExecutionMode =
-      effectivePermissionMode === 'read_only' ? 'plan' : 'default'
-    const appliedModeOverRpc = await this.applyExecutionMode(session, effectiveExecMode)
-
-    session.activeTurnCallbacks = request.callbacks
-    session.activeUsage = null
-
-    let aborted = false
-    const onAbort = (): void => {
-      aborted = true
-      session.peer.notify('session/cancel', { sessionId: session.sessionId })
-    }
-    request.signal.addEventListener('abort', onAbort, { once: true })
-
-    try {
-      const promptBlocks: Array<Record<string, unknown>> = []
-      const fileHints: string[] = []
-      for (const attachment of request.attachments) {
-        if (attachment.kind === 'image' && attachment.base64) {
-          promptBlocks.push({
-            type: 'image',
-            mimeType: attachment.mimeType || 'image/png',
-            data: attachment.base64
-          })
-        } else if (attachment.kind === 'file' && attachment.path) {
-          fileHints.push(attachment.path)
-        }
-      }
-      const rawPromptText =
-        fileHints.length > 0
-          ? `${request.text}\n\n[Referenced files: ${fileHints.join(', ')}]`
-          : request.text
-      const promptText = appliedModeOverRpc
-        ? rawPromptText
-        : applyAcpPlanPromptPrefix(rawPromptText, effectiveExecMode)
-      promptBlocks.push({ type: 'text', text: promptText })
-
-      const response = (await session.peer.request(
-        'session/prompt',
-        {
-          sessionId: session.sessionId,
-          prompt: promptBlocks
-        },
-        null
-      )) as Record<string, unknown> | undefined
-
-      const stopReason = typeof response?.stopReason === 'string' ? response.stopReason : ''
-      const usageRec = asRecord(response?.usage)
-      if (usageRec) {
-        session.activeUsage = parseAcpPromptResponseUsage(usageRec, session.activeUsage)
-      }
-
-      return {
-        nativeSessionId: session.sessionId,
-        usage: session.activeUsage,
-        stopped: aborted || stopReason === 'cancelled'
-      }
-    } catch (error) {
-      if (aborted || request.signal.aborted) {
-        return {
-          nativeSessionId: session.sessionId,
-          usage: session.activeUsage,
-          stopped: true
-        }
-      }
-      throw error
+      this.cachedProbe = await this.probing
+      return this.cachedProbe
     } finally {
-      request.signal.removeEventListener('abort', onAbort)
-      session.activeTurnCallbacks = null
+      this.probing = null
     }
   }
 
-  async disposeThread(threadId: string): Promise<void> {
-    const existing = this.sessions.get(threadId)
-    if (!existing) return
-    this.sessions.delete(threadId)
-    existing.peer.close()
+  private clearIdleTimer(proc: SharedAcpProcess): void {
+    if (proc.idleTimer) {
+      clearTimeout(proc.idleTimer)
+      proc.idleTimer = null
+    }
+  }
+
+  private isBusy(proc: SharedAcpProcess): boolean {
+    if (proc.acquiringSessions || proc.openingSession) return true
+    for (const session of proc.sessionsBySessionId.values()) {
+      if (session.running) return true
+    }
+    return false
+  }
+
+  private armIdleTimer(proc: SharedAcpProcess): void {
+    this.clearIdleTimer(proc)
+    if (proc.closed || proc.peer.closed || this.isBusy(proc)) {
+      return
+    }
+    if (proc.abandonedSessions.size) {
+      this.closeSharedProcess(proc)
+      return
+    }
+    if (this.idleTimeoutMs <= 0) {
+      return
+    }
+    proc.idleTimer = setTimeout(() => {
+      proc.idleTimer = null
+      if (!this.isBusy(proc)) {
+        this.closeSharedProcess(proc)
+      }
+    }, this.idleTimeoutMs)
+    proc.idleTimer.unref?.()
+  }
+
+  private closeSharedProcess(proc: SharedAcpProcess, error?: Error): void {
+    if (proc.closed) return
+    proc.closed = true
+    this.clearIdleTimer(proc)
+    if (this.sharedProcesses.get(proc.cwd) === proc) {
+      this.sharedProcesses.delete(proc.cwd)
+    }
+    for (const session of [...proc.sessionsBySessionId.values()]) {
+      if (this.sessions.get(session.threadId) === session) {
+        this.sessions.delete(session.threadId)
+      }
+    }
+    proc.sessionsBySessionId.clear()
+    proc.standbySession = null
+    proc.peer.close(error)
     try {
-      existing.child.kill('SIGTERM')
+      proc.child.kill('SIGTERM')
     } catch {
       // Ignore already exited process
     }
   }
 
-  async disposeAll(): Promise<void> {
-    const ids = [...this.sessions.keys()]
-    await Promise.all(ids.map((id) => this.disposeThread(id)))
+  private detachSession(threadId: string): void {
+    const existing = this.sessions.get(threadId)
+    if (!existing) return
+    this.sessions.delete(threadId)
+    existing.prompts?.cancel()
+    existing.activeTurnCallbacks = null
+    existing.process.sessionsBySessionId.delete(existing.sessionId)
+    this.armIdleTimer(existing.process)
   }
 
-  private async ensureSession(
-    threadId: string,
+  private async ensureSharedProcess(
     executablePath: string,
-    cwd: string,
-    nativeSessionId: string | null
-  ): Promise<ActiveAcpSession> {
-    const existing = this.sessions.get(threadId)
+    safeCwd: string
+  ): Promise<SharedAcpProcess> {
+    const existing = this.sharedProcesses.get(safeCwd)
     if (
       existing &&
+      !existing.closed &&
       !existing.peer.closed &&
-      existing.cwd === cwd &&
-      nativeSessionId !== null &&
-      existing.sessionId === nativeSessionId
+      existing.executablePath === executablePath
     ) {
-      return existing
-    }
-    if (existing) {
-      await this.disposeThread(threadId)
-    }
-
-    const { child, peer, sessionId, sessionResult } = await this.spawnAndHandshake(
-      executablePath,
-      cwd,
-      nativeSessionId,
-      (method, params) => this.handleNotification(threadId, method, params),
-      (method, params) => this.handleIncomingRequest(threadId, method, params)
-    )
-
-    const parsed = parseModelsFromSessionResult(this.providerId, sessionResult)
-    if (parsed.models.length > 0) {
-      this.cachedModels = parsed.models
-      this.cachedModelsAt = Date.now()
-    }
-
-    const session: ActiveAcpSession = {
-      child,
-      peer,
-      sessionId,
-      cwd,
-      hasModelConfigOption: parsed.hasModelConfigOption,
-      hasThoughtLevelOption: parsed.hasThoughtLevelOption,
-      hasModeConfigOption: parsed.hasModeConfigOption,
-      modeConfigId: parsed.modeConfigId,
-      planModeValue: parsed.planModeValue,
-      defaultModeValue: parsed.defaultModeValue,
-      lastAppliedExecutionMode: null,
-      currentPermissionMode: 'auto',
-      activeTurnCallbacks: null,
-      activeUsage: null,
-      lastAppliedModel: null,
-      lastAppliedEffort: null,
-      toolTitles: new Map()
-    }
-    this.sessions.set(threadId, session)
-
-    child.once('exit', () => {
-      if (this.sessions.get(threadId) === session) {
-        this.sessions.delete(threadId)
+      this.clearIdleTimer(existing)
+      await existing.initialized
+      if (!existing.closed && !existing.peer.closed) {
+        return existing
       }
-    })
+    }
 
-    return session
-  }
+    if (existing) {
+      this.closeSharedProcess(existing)
+    }
 
-  private async spawnAndHandshake(
-    executablePath: string,
-    cwd: string,
-    resumeSessionId: string | null,
-    onNotification?: (method: string, params: unknown) => void,
-    onRequest?: (method: string, params: unknown) => Promise<unknown>
-  ): Promise<{
-    child: ChildProcessWithoutNullStreams
-    peer: AcpJsonRpcPeer
-    sessionId: string
-    sessionResult: Record<string, unknown>
-  }> {
-    const safeCwd = resolveSafeSpawnCwd(cwd)
     const env: NodeJS.ProcessEnv = buildSpawnEnv({
       AGY_CLI_DISABLE_AUTO_UPDATE: '1'
     })
     const launchArgs = resolveAcpLaunchArgs(this.providerId, executablePath)
-    const child = spawn(executablePath, launchArgs, {
+    const child = this.spawnFn(executablePath, launchArgs, {
       cwd: safeCwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -916,81 +955,14 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       // Ignore EPIPE when child exits before stdin flush
     })
 
+    let proc!: SharedAcpProcess
     const peer = new AcpJsonRpcPeer(child.stdout, child.stdin, {
-      onNotification,
-      onRequest
+      onNotification: (method, params) => this.handleNotification(proc, method, params),
+      onRequest: (method, params) => this.handleIncomingRequest(proc, method, params),
+      onClose: (err) => this.closeSharedProcess(proc, err)
     })
 
-    child.on('error', (err) => {
-      spawnError = err
-      peer.close()
-    })
-
-    try {
-      if (spawnError) throw spawnError
-      const initResult = (await peer.request(
-        'initialize',
-        {
-          protocolVersion: 1,
-          clientCapabilities: {
-            fs: { readTextFile: false, writeTextFile: false },
-            terminal: false,
-            ...(this.config.supportsFormElicitation ? { elicitation: { form: {} } } : {})
-          },
-          clientInfo: { name: 'aidevlib-studio', version: '0.1.0' }
-        },
-        20_000
-      )) as Record<string, unknown>
-
-      const caps = asRecord(initResult?.agentCapabilities)
-      const sessionCaps = asRecord(caps?.sessionCapabilities)
-      let sessionResult: Record<string, unknown> | null = null
-      let sessionId: string | null = null
-
-      if (resumeSessionId) {
-        if (caps?.loadSession === true || sessionCaps?.load != null) {
-          try {
-            sessionResult = (await peer.request(
-              'session/load',
-              { cwd: safeCwd, sessionId: resumeSessionId, mcpServers: [] },
-              20_000
-            )) as Record<string, unknown>
-            sessionId = resumeSessionId
-          } catch {
-            // Fall through to create new session if old session expired
-          }
-        } else if (sessionCaps?.resume != null) {
-          try {
-            sessionResult = (await peer.request(
-              'session/resume',
-              { cwd: safeCwd, sessionId: resumeSessionId, mcpServers: [] },
-              20_000
-            )) as Record<string, unknown>
-            sessionId = resumeSessionId
-          } catch {
-            // Fall through
-          }
-        }
-      }
-
-      if (!sessionResult || !sessionId) {
-        sessionResult = (await peer.request(
-          'session/new',
-          { cwd: safeCwd, mcpServers: [] },
-          20_000
-        )) as Record<string, unknown>
-        sessionId =
-          typeof sessionResult?.sessionId === 'string' ? sessionResult.sessionId : randomUUID()
-      }
-
-      return { child, peer, sessionId, sessionResult }
-    } catch (err) {
-      peer.close()
-      try {
-        child.kill('SIGTERM')
-      } catch {
-        // Ignore if child failed to spawn
-      }
+    const formatStartError = (err: unknown): Error => {
       const rootErr = spawnError ?? err
       const errMsg = rootErr instanceof Error ? rootErr.message : String(rootErr)
       const combined = `${errMsg}\n${stderrTail}`
@@ -1007,8 +979,341 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
           ? '（未登录或认证已失效，请先在终端完成对应 CLI 登录）'
           : ''
       const detail = stderrTail.trim() ? ` (${stderrTail.trim().slice(0, 300)})` : ''
-      throw new Error(`${this.providerId} ACP 启动失败${hint}: ${errMsg}${detail}`)
+      return new Error(`${this.providerId} ACP 启动失败${hint}: ${errMsg}${detail}`)
     }
+
+    const initialized = (async () => {
+      try {
+        if (spawnError) throw spawnError
+        const initResult = (await peer.request(
+          'initialize',
+          {
+            protocolVersion: 1,
+            clientCapabilities: {
+              fs: { readTextFile: false, writeTextFile: false },
+              terminal: false,
+              ...(this.config.supportsFormElicitation ? { elicitation: { form: {} } } : {})
+            },
+            clientInfo: { name: 'aidevlib-studio', version: '0.1.0' }
+          },
+          20_000
+        )) as Record<string, unknown>
+        proc.initCaps = asRecord(initResult?.agentCapabilities)
+      } catch (err) {
+        const formatted = formatStartError(err)
+        this.closeSharedProcess(proc, formatted)
+        throw formatted
+      }
+    })()
+
+    proc = {
+      cwd: safeCwd,
+      executablePath,
+      child,
+      peer,
+      initCaps: null,
+      initialized,
+      sessionsBySessionId: new Map(),
+      standbySession: null,
+      openingSession: null,
+      acquiringSessions: 0,
+      abandonedSessions: new Set(),
+      idleTimer: null,
+      closed: false
+    }
+    this.sharedProcesses.set(safeCwd, proc)
+
+    child.on('error', (err) => {
+      spawnError = err
+      this.closeSharedProcess(proc, err)
+    })
+    child.once('exit', () => {
+      this.closeSharedProcess(proc)
+    })
+
+    await initialized
+    return proc
+  }
+
+  private newAcpSession(proc: SharedAcpProcess): Promise<OpenedAcpSession> {
+    const opening = proc.peer.request('session/new', { cwd: proc.cwd, mcpServers: [] }, 20_000)
+      .then(result => {
+        const sessionResult = asRecord(result)
+        const sessionId = sessionResult?.sessionId
+        if (!sessionResult || typeof sessionId !== 'string' || !sessionId) {
+          throw new Error('ACP 未返回会话 ID')
+        }
+        return { sessionId, sessionResult, resumed: false }
+      })
+    proc.openingSession = opening
+    const clear = () => {
+      if (proc.openingSession === opening) proc.openingSession = null
+    }
+    void opening.then(clear, () => {
+      clear()
+      if (proc.standbySession === opening) proc.standbySession = null
+    })
+    return opening
+  }
+
+  private async openOrResumeAcpSession(
+    proc: SharedAcpProcess,
+    resumeSessionId: string | null
+  ): Promise<OpenedAcpSession> {
+    const caps = proc.initCaps
+    const sessionCaps = asRecord(caps?.sessionCapabilities)
+    if (resumeSessionId) {
+      if (proc.sessionsBySessionId.has(resumeSessionId) || proc.abandonedSessions.has(resumeSessionId)) {
+        throw new Error('该 ACP 会话已被占用或尚未确认停止')
+      }
+      const methods: string[] = []
+      if (caps?.loadSession === true || sessionCaps?.load) methods.push('session/load')
+      if (sessionCaps?.resume) methods.push('session/resume')
+      for (const method of methods) {
+        try {
+          const sessionResult = asRecord(await proc.peer.request(
+            method,
+            { cwd: proc.cwd, sessionId: resumeSessionId, mcpServers: [] },
+            20_000
+          ))
+          if (sessionResult) return { sessionId: resumeSessionId, sessionResult, resumed: true }
+        } catch (error) {
+          if (proc.peer.closed) throw error
+          // No prompt has been sent. Try the other advertised method before local handoff.
+        }
+      }
+    }
+
+    if (proc.standbySession) {
+      const standby = proc.standbySession
+      proc.standbySession = null
+      return standby
+    }
+    return this.newAcpSession(proc)
+  }
+
+  async warmup(cwd?: string): Promise<void> {
+    if (this.providerId !== 'antigravity') return
+    const safeCwd = resolveSafeSpawnCwd(cwd)
+    const probe = this.cachedProbe ?? (await this.probe())
+    if (!probe.installed || !probe.executablePath || this.sharedProcesses.has(safeCwd)) return
+    // Bound speculative work across project switches. Never evict a chat or an in-flight request.
+    for (const other of this.sharedProcesses.values()) {
+      if (other.sessionsBySessionId.size) continue
+      if (!other.standbySession || this.isBusy(other)) return
+      this.closeSharedProcess(other)
+    }
+
+    const proc = await this.ensureSharedProcess(probe.executablePath, safeCwd)
+    try {
+      if (proc.sessionsBySessionId.size || this.isBusy(proc) || proc.standbySession) return
+      proc.standbySession = this.newAcpSession(proc)
+      await proc.standbySession
+    } finally {
+      this.armIdleTimer(proc)
+    }
+  }
+
+  async listModels(cwd?: string): Promise<ModelOption[]> {
+    if (
+      this.cachedModels &&
+      this.cachedModels.length > 0 &&
+      Date.now() - this.cachedModelsAt < MODEL_CACHE_TTL_MS
+    ) {
+      return this.cachedModels
+    }
+    const probe = this.cachedProbe ?? (await this.probe())
+    if (!probe.installed || !probe.executablePath) {
+      return [...this.config.fallbackModels]
+    }
+    const safeCwd = resolveSafeSpawnCwd(cwd)
+    let proc: SharedAcpProcess | null = null
+    try {
+      proc = await this.ensureSharedProcess(probe.executablePath, safeCwd)
+      // Discovery and the first send often race. Only a chat claims the standby session.
+      const opening = proc.standbySession ?? proc.openingSession
+      const loading = opening ?? this.newAcpSession(proc)
+      if (!opening) proc.standbySession = loading
+      const { sessionResult } = await loading
+      if (!opening && this.cachedLiveCommands.length === 0) {
+        await new Promise((r) => setTimeout(r, 180))
+      }
+      const parsed = parseModelsFromSessionResult(this.providerId, sessionResult)
+      if (parsed.models.length > 0) {
+        this.cachedModels = parsed.models
+        this.cachedModelsAt = Date.now()
+        return parsed.models
+      }
+    } catch {
+      // Fall back to static defaults when offline or locked keyring
+    } finally {
+      if (proc) {
+        this.armIdleTimer(proc)
+      }
+    }
+    return [...this.config.fallbackModels]
+  }
+
+  async listCommands(cwd?: string): Promise<SlashCommandItem[]> {
+    return discoverLocalSlashCommands(this.providerId, cwd, this.cachedLiveCommands)
+  }
+
+  async steerTurn(input: SteerTurnInput): Promise<'accepted' | 'unavailable'> {
+    if (this.providerId !== 'antigravity') return 'unavailable'
+    const session = this.sessions.get(input.threadId)
+    if (!session?.prompts || session.peer.closed) return 'unavailable'
+    return session.prompts.steer(input)
+  }
+
+  async runTurn(request: AdapterRunTurnRequest): Promise<{
+    nativeSessionId: string | null
+    usage: TurnUsage | null
+    stopped: boolean
+  }> {
+    const cancelled = { nativeSessionId: request.nativeSessionId, usage: null, stopped: true }
+    if (request.signal.aborted) return cancelled
+    const probe = this.cachedProbe ?? (await this.probe())
+    if (request.signal.aborted) return cancelled
+    if (!probe.installed || !probe.executablePath) {
+      throw new Error(`${probe.name} CLI (${probe.command}) 未安装。${probe.installHint}`)
+    }
+
+    const session = await this.ensureSession(
+      request.threadId,
+      probe.executablePath,
+      request.cwd,
+      request.nativeSessionId,
+      request.callbacks.onPhaseChange
+    )
+    if (session.running) throw new Error('当前 ACP 会话仍在生成中')
+    session.running = true
+    const stopped = () => request.signal.aborted || this.sessions.get(request.threadId) !== session
+    try {
+      if (stopped()) return cancelled
+      await this.applyModelAndEffort(session, request.modelId, request.effort)
+      if (stopped()) return cancelled
+      session.currentPermissionMode = resolveAcpEffectivePermissionMode(
+        request.executionMode, request.permissionMode
+      )
+      const mode = session.currentPermissionMode === 'read_only' ? 'plan' : 'default'
+      const applied = await this.applyExecutionMode(session, mode)
+      if (stopped()) return cancelled
+
+      // A new process may allocate the same ID as the old one. Only a successful
+      // load/resume or a live session proves that the previous context is present.
+      const prompt = session.needsHandoff && request.getHandoffText
+        ? { ...request, text: request.getHandoffText() }
+        : request
+      request.callbacks.onSessionId?.(session.sessionId)
+      request.callbacks.onPhaseChange?.('waiting_model')
+      if (stopped()) return cancelled
+      session.activeTurnCallbacks = request.callbacks
+      session.activeUsage = null
+      const prompts = new AcpTurnPrompts(session, applied ? 'default' : mode, () => {
+        session.process.abandonedSessions.add(session.sessionId)
+        if (this.sessions.get(request.threadId) === session) this.detachSession(request.threadId)
+      })
+      session.prompts = prompts
+      const interrupted = await prompts.run(prompt, this.providerId === 'antigravity')
+      session.needsHandoff = false
+      return {
+        nativeSessionId: session.sessionId,
+        usage: session.activeUsage,
+        stopped: interrupted || request.signal.aborted
+      }
+    } finally {
+      session.running = false
+      session.activeTurnCallbacks = null
+      session.prompts = null
+      this.armIdleTimer(session.process)
+    }
+  }
+
+  async disposeThread(threadId: string): Promise<void> {
+    this.detachSession(threadId)
+  }
+
+  async disposeAll(): Promise<void> {
+    for (const proc of [...this.sharedProcesses.values()]) {
+      this.closeSharedProcess(proc)
+    }
+    this.sessions.clear()
+  }
+
+  private async ensureSession(
+    threadId: string,
+    executablePath: string,
+    cwd: string,
+    nativeSessionId: string | null,
+    onPhaseChange?: (phase: TurnPhase) => void
+  ): Promise<ActiveAcpSession> {
+    const safeCwd = resolveSafeSpawnCwd(cwd)
+    const existing = this.sessions.get(threadId)
+    if (
+      existing &&
+      !existing.process.closed &&
+      !existing.peer.closed &&
+      existing.process.executablePath === executablePath &&
+      existing.cwd === safeCwd &&
+      existing.sessionId === nativeSessionId
+    ) {
+      this.clearIdleTimer(existing.process)
+      return existing
+    }
+    if (existing) {
+      this.detachSession(threadId)
+    }
+
+    onPhaseChange?.('connecting')
+    const proc = await this.ensureSharedProcess(executablePath, safeCwd)
+    proc.acquiringSessions++
+    let opened: OpenedAcpSession | undefined
+    try {
+      opened = await this.openOrResumeAcpSession(proc, nativeSessionId)
+    } finally {
+      proc.acquiringSessions--
+      if (!opened) this.armIdleTimer(proc)
+    }
+    const { sessionId, sessionResult } = opened
+    if (proc.closed || proc.sessionsBySessionId.has(sessionId) || proc.abandonedSessions.has(sessionId)) {
+      this.armIdleTimer(proc)
+      throw new Error('无法为当前对话分配独立的 ACP 会话')
+    }
+
+    const parsed = parseModelsFromSessionResult(this.providerId, sessionResult)
+    if (parsed.models.length > 0) {
+      this.cachedModels = parsed.models
+      this.cachedModelsAt = Date.now()
+    }
+
+    const session: ActiveAcpSession = {
+      threadId,
+      process: proc,
+      child: proc.child,
+      peer: proc.peer,
+      sessionId,
+      cwd: safeCwd,
+      hasModelConfigOption: parsed.hasModelConfigOption,
+      hasThoughtLevelOption: parsed.hasThoughtLevelOption,
+      hasModeConfigOption: parsed.hasModeConfigOption,
+      modeConfigId: parsed.modeConfigId,
+      planModeValue: parsed.planModeValue,
+      defaultModeValue: parsed.defaultModeValue,
+      lastAppliedExecutionMode: null,
+      currentPermissionMode: 'auto',
+      running: false,
+      needsHandoff: Boolean(nativeSessionId) && !opened.resumed,
+      prompts: null,
+      activeTurnCallbacks: null,
+      activeUsage: null,
+      lastAppliedModel: null,
+      lastAppliedEffort: null,
+      toolTitles: new Map()
+    }
+    this.sessions.set(threadId, session)
+    proc.sessionsBySessionId.set(sessionId, session)
+
+    return session
   }
 
   private async applyModelAndEffort(
@@ -1077,16 +1382,36 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     return items
   }
 
-  private handleNotification(threadId: string, method: string, params: unknown): void {
+  private resolveSessionForParams(
+    target: SharedAcpProcess | string,
+    params: unknown
+  ): ActiveAcpSession | null {
+    if (typeof target === 'string') {
+      return this.sessions.get(target) ?? null
+    }
+    const rec = asRecord(params)
+    const sessionId = typeof rec?.sessionId === 'string' ? rec.sessionId : null
+    if (sessionId) {
+      return target.sessionsBySessionId.get(sessionId) ?? null
+    }
+    if (target.abandonedSessions.size || target.sessionsBySessionId.size > 1) return null
+    return target.sessionsBySessionId.values().next().value ?? null
+  }
+
+  private handleNotification(
+    target: SharedAcpProcess | string,
+    method: string,
+    params: unknown
+  ): void {
     if (method !== 'session/update') return
     const acpCmds = this.parseAvailableCommandsNotification(method, params)
     if (acpCmds.length > 0) {
       this.cachedLiveCommands = acpCmds
       return
     }
-    const session = this.sessions.get(threadId)
+    const session = this.resolveSessionForParams(target, params)
     const callbacks = session?.activeTurnCallbacks
-    if (!session || !callbacks) return
+    if (!session || !callbacks || session.prompts?.cancelled) return
 
     const rec = asRecord(params)
     const update = asRecord(rec?.update)
@@ -1096,6 +1421,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     if (kind === 'agent_message_chunk') {
       const content = asRecord(update.content)
       if (content?.type === 'text' && typeof content.text === 'string' && content.text.length > 0) {
+        session.prompts?.onOutput()
         callbacks.onTextDelta(content.text)
       }
       return
@@ -1104,12 +1430,14 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     if (kind === 'agent_thought_chunk') {
       const content = asRecord(update.content)
       if (content?.type === 'text' && typeof content.text === 'string' && content.text.length > 0) {
+        session.prompts?.onOutput()
         callbacks.onThinkingDelta(content.text)
       }
       return
     }
 
     if (kind === 'tool_call' || kind === 'tool_call_update') {
+      if (kind === 'tool_call') session.prompts?.onOutput()
       const toolCallId =
         typeof update.toolCallId === 'string' ? update.toolCallId : randomUUID()
       const existing = session.toolTitles.get(toolCallId)
@@ -1153,13 +1481,13 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
   }
 
   private handleIncomingRequest(
-    threadId: string,
+    target: SharedAcpProcess | string,
     method: string,
     params: unknown
   ): Promise<unknown> {
-    const session = this.sessions.get(threadId)
+    const session = this.resolveSessionForParams(target, params)
     const callbacks = session?.activeTurnCallbacks
-    if (!session || !callbacks) {
+    if (!session || !callbacks || session.prompts?.cancelled) {
       return Promise.resolve(
         method === 'elicitation/create'
           ? { action: 'cancel' }

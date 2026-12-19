@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { generateText } from '@tiptap/react'
+import { generateText, getSchema } from '@tiptap/react'
 import { StarterKit } from '@tiptap/starter-kit'
 import {
   CommandFlagChip,
@@ -9,6 +9,7 @@ import {
   isLikelyFileMentionPath,
   parsePlainTextToComposerContent,
   parseWorkbenchCommandInput,
+  serializeComposerDocToText,
   type SlashCommandCategory
 } from '../composer-token-nodes'
 
@@ -199,5 +200,69 @@ describe('composer-token-nodes', () => {
       prompt: '优化缓存'
     })
     expect(parseWorkbenchCommandInput('普通聊天内容')).toBeNull()
+  })
+
+  it('recognizes /dev as a workbench chip and prevents chip-to-text sticking on serialization', () => {
+    const devDoc = parsePlainTextToComposerContent('/dev --by=impl --auto 重点兼容旧接口')
+    expect(devDoc.content[0]?.content?.slice(0, 5)).toEqual([
+      { type: 'slashCommandChip', attrs: { name: 'dev', category: 'workbench' } },
+      { type: 'text', text: ' ' },
+      { type: 'commandFlagChip', attrs: { flag: '--by=impl', command: 'dev' } },
+      { type: 'text', text: ' ' },
+      { type: 'commandFlagChip', attrs: { flag: '--auto', command: 'dev' } }
+    ])
+
+    const schema = getSchema([StarterKit, SlashCommandChip, CommandFlagChip, FileMentionChip])
+    const stickyDevDoc = schema.node('doc', null, [
+      schema.node('paragraph', null, [
+        schema.nodes.slashCommandChip!.create({ name: 'dev', category: 'workbench' }),
+        schema.text('P1～P4 全部按推荐')
+      ])
+    ])
+    const serialized = serializeComposerDocToText(stickyDevDoc)
+    expect(serialized).toBe('/dev P1～P4 全部按推荐')
+    expect(parseWorkbenchCommandInput(serialized)).toEqual({
+      command: 'dev',
+      supplement: 'P1～P4 全部按推荐'
+    })
+
+    const stickyFileWithPunct = schema.node('doc', null, [
+      schema.node('paragraph', null, [
+        schema.nodes.fileMentionChip!.create({
+          path: 'src/main/auth.ts',
+          name: 'auth.ts',
+          isDirectory: false
+        }),
+        schema.text('，确认刷新逻辑')
+      ])
+    ])
+    expect(serializeComposerDocToText(stickyFileWithPunct)).toBe('@src/main/auth.ts，确认刷新逻辑')
+
+    const stickyFileWithWord = schema.node('doc', null, [
+      schema.node('paragraph', null, [
+        schema.nodes.fileMentionChip!.create({
+          path: 'src/App.tsx',
+          name: 'App.tsx',
+          isDirectory: false
+        }),
+        schema.text('白屏')
+      ])
+    ])
+    expect(serializeComposerDocToText(stickyFileWithWord)).toBe('@src/App.tsx 白屏')
+  })
+
+  it('supports fallbackUnknownSlashCategory for bubble formatting while ignoring filesystem paths', () => {
+    const skillDoc = parsePlainTextToComposerContent('/my-skill 参数', undefined, {
+      fallbackUnknownSlashCategory: 'agent'
+    })
+    expect(skillDoc.content[0]?.content?.[0]).toEqual({
+      type: 'slashCommandChip',
+      attrs: { name: 'my-skill', category: 'agent' }
+    })
+
+    const pathDoc = parsePlainTextToComposerContent('/Users/demo/app.ts 是绝对路径', undefined, {
+      fallbackUnknownSlashCategory: 'agent'
+    })
+    expect(pathDoc.content[0]?.content?.every((n) => n.type === 'text')).toBe(true)
   })
 })

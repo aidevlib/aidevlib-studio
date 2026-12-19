@@ -66,6 +66,7 @@ export function ChatStage({
   const resolveApproval = useWorkbenchStore((s) => s.resolveApproval)
   const resolveQuestion = useWorkbenchStore((s) => s.resolveQuestion)
   const regenerateTurn = useWorkbenchStore((s) => s.regenerateTurn)
+  const selectThread = useWorkbenchStore((s) => s.selectThread)
   const openSettings = useWorkbenchStore((s) => s.openSettings)
   const openCreatePrototypeDialog = useWorkbenchStore((s) => s.openCreatePrototypeDialog)
   const refreshProviders = useWorkbenchStore((s) => s.refreshProviders)
@@ -479,74 +480,101 @@ export function ChatStage({
   // Active Conversation Thread Stage
   const lastAssistantId =
     [...activeTurns].reverse().find((t) => t.role === 'assistant')?.id ?? null
+  const contextFloor = activeTurns.findLast(t => t.role === 'system' && t.userText === 'context_cleared')?.seq ?? 0
+  const fork = activeThread?.forkedFrom
+  const parent = fork && threads.find(t => t.id === fork.threadId)
 
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       {compactContextBanner}
 
-      <div className="relative flex min-h-0 flex-1 flex-col">
-      <div
-        ref={scrollRef}
-        className={cn(
-          'thin-scroll min-h-0 flex-1 overflow-y-auto transition-opacity duration-150',
-          // Non-compact keeps a 40px left gutter so the conversation ruler never covers assistant prose.
-          compact ? 'px-3.5 pt-4 pb-8' : 'px-10 pt-5 pb-12',
-          transcriptLoading && 'opacity-55'
-        )}
-      >
-        <div className={cn('mx-auto flex w-full flex-col gap-2', !compact && 'max-w-[var(--wb-chat-max-w,64rem)]')}>
-          {timelineEntries.map((entry) =>
-            entry.kind === 'team' ? (
-              <TeamPlanCard key={`team:${entry.run.id}`} run={entry.run} />
-            ) : (
-              <MessageTurnRow
-                key={entry.turn.id}
-                turn={entry.turn}
-                isLatestAssistant={entry.turn.id === lastAssistantId}
-                isThreadRunning={Boolean(activeThreadId && runningThreads[activeThreadId])}
-                isPlanPromptReply={planPromptAssistantTurnIds.has(entry.turn.id)}
-                onCopyText={handleCopyText}
-                onReusePrompt={handleReusePrompt}
-                onRegenerate={handleRegenerate}
-                onResolveApproval={handleResolveApproval}
-                onResolveQuestion={handleResolveQuestion}
-                onStartGuidedPlan={(turnId, planText) => void handleStartGuidedPlan(turnId, planText)}
-                startingGuidedPlanTurnId={startingGuidedPlanTurnId}
-                onStreamingResize={handleStreamingResize}
-              />
-            )
-          )}
+      {fork && (
+        <div className="mx-auto flex w-full max-w-[var(--wb-chat-max-w,64rem)] items-center gap-2 px-4 py-2 text-xs text-[var(--text-secondary)]">
+          <span className="shrink-0">对话分支</span>
+          {parent ? (
+            <button
+              type="button"
+              title="返回原对话"
+              className="min-w-0 cursor-pointer truncate rounded-md px-2 py-1 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]"
+              onClick={() => void selectThread(parent.id)}
+            >
+              ↩ {parent.title}
+            </button>
+          ) : <span>原对话已移除</span>}
+          <Tooltip content={fork.mode === 'history'
+            ? '首次发送时交接最近约 12,000 字符的对话与工具摘要，不含附件原件。与原对话共用工作目录。'
+            : '已复制独立的 Agent 会话，与原对话共用工作目录。'}>
+            <span className="ml-auto shrink-0 cursor-help text-[var(--text-tertiary)]">
+              {fork.mode === 'history' ? '历史交接' : '原生分支'}
+            </span>
+          </Tooltip>
         </div>
-      </div>
-      <ProgressiveBlurEdges
-        scrollRef={scrollRef}
-        contentKey={`${activeThreadId ?? ''}:${timelineEntries.length}:${Boolean(activeThreadId && runningThreads[activeThreadId])}`}
-      />
-      {!compact && <ConversationRuler turns={activeTurns} scrollRef={scrollRef} />}
-      </div>
-
-      {/* Floating circular jump-to-latest button */}
-      <div
-        className={cn(
-          'pointer-events-none absolute right-0 left-0 z-20 flex justify-center transition-[opacity,transform] duration-180 ease-[var(--motion-ease)]',
-          compact ? 'bottom-[116px]' : 'bottom-[132px]',
-          showJumpButton ? 'translate-y-0 opacity-100' : 'translate-y-2 opacity-0'
-        )}
-      >
-        <button
-          type="button"
-          aria-label="滚动到最新消息"
-          tabIndex={showJumpButton ? 0 : -1}
-          onClick={() => scrollToBottom('smooth')}
+      )}
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <div
+          ref={scrollRef}
           className={cn(
-            'inline-flex size-8 cursor-pointer items-center justify-center rounded-full bg-[var(--surface-elevated)] text-[var(--text-primary)] shadow-[var(--shadow-float-btn)] transition-[background-color,transform] duration-140 hover:bg-[var(--surface-pill)] active:scale-95',
-            showJumpButton ? 'pointer-events-auto' : 'pointer-events-none'
+            'thin-scroll min-h-0 flex-1 overflow-y-auto transition-opacity duration-150',
+            // Non-compact keeps a 40px left gutter so the conversation ruler never covers assistant prose.
+            compact ? 'px-3.5 pt-4 pb-8' : 'px-10 pt-5 pb-12',
+            transcriptLoading && 'opacity-55'
           )}
         >
-          <ArrowDown className="size-4" />
-        </button>
-      </div>
+          <div className={cn('mx-auto flex w-full flex-col gap-2', !compact && 'max-w-[var(--wb-chat-max-w,64rem)]')}>
+            {timelineEntries.map((entry) =>
+              entry.kind === 'team' ? (
+                <TeamPlanCard key={`team:${entry.run.id}`} run={entry.run} />
+              ) : (
+                <MessageTurnRow
+                  key={entry.turn.id}
+                  turn={entry.turn}
+                  isLatestAssistant={entry.turn.id === lastAssistantId}
+                  canFork={!transcriptLoading && activeThread?.threadKind === 'chat' && entry.turn.seq > contextFloor}
+                  isThreadRunning={Boolean(activeThreadId && runningThreads[activeThreadId])}
+                  isPlanPromptReply={planPromptAssistantTurnIds.has(entry.turn.id)}
+                  onCopyText={handleCopyText}
+                  onReusePrompt={handleReusePrompt}
+                  onRegenerate={handleRegenerate}
+                  onResolveApproval={handleResolveApproval}
+                  onResolveQuestion={handleResolveQuestion}
+                  onStartGuidedPlan={(turnId, planText) => void handleStartGuidedPlan(turnId, planText)}
+                  startingGuidedPlanTurnId={startingGuidedPlanTurnId}
+                  onStreamingResize={handleStreamingResize}
+                />
+              )
+            )}
+          </div>
+        </div>
+        <ProgressiveBlurEdges
+          scrollRef={scrollRef}
+          contentKey={`${activeThreadId ?? ''}:${timelineEntries.length}:${Boolean(activeThreadId && runningThreads[activeThreadId])}`}
+        />
+        {!compact && (
+          <ConversationRuler key={activeThreadId} turns={activeTurns} scrollRef={scrollRef} />
+        )}
 
+        {/* Floating circular jump-to-latest button */}
+        <div
+          className={cn(
+            'pointer-events-none absolute right-0 left-0 z-20 flex justify-center transition-[opacity,transform] duration-180 ease-[var(--motion-ease)]',
+            'bottom-3',
+            showJumpButton ? 'translate-y-0 opacity-100' : 'translate-y-2 opacity-0'
+          )}
+        >
+          <button
+            type="button"
+            aria-label="滚动到最新消息"
+            tabIndex={showJumpButton ? 0 : -1}
+            onClick={() => scrollToBottom('smooth')}
+            className={cn(
+              'inline-flex size-8 cursor-pointer items-center justify-center rounded-full bg-[var(--surface-elevated)] text-[var(--text-primary)] shadow-[var(--shadow-float-btn)] transition-[background-color,transform] duration-140 hover:bg-[var(--surface-pill)] active:scale-95',
+              showJumpButton ? 'pointer-events-auto' : 'pointer-events-none'
+            )}
+          >
+            <ArrowDown className="size-4" />
+          </button>
+        </div>
+      </div>
       <BackgroundTasksBar threadId={activeThreadId} />
       <FloatingPillComposer compact={compact} onAfterSend={handleAfterSend} />
     </div>

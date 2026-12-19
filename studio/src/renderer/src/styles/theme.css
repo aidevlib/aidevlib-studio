@@ -198,6 +198,42 @@ body,
   }
 }
 
+/* Stretch only the ink. The hit areas and the left edge stay fixed while scrubbing. */
+.wb-conversation-ruler {
+  button > span {
+    width: 26px;
+    height: 2px;
+    background: var(--text-primary);
+    opacity: 0.2;
+    transform-origin: left;
+    transform: scaleX(calc(var(--tick-length, 6) / 26));
+    transition: transform 150ms var(--motion-ease), opacity 150ms var(--motion-ease);
+  }
+
+  button[aria-current] > span {
+    opacity: 0.56;
+  }
+
+  button:has(+ button + button:hover),
+  button:hover + button + button {
+    --tick-length: 14;
+  }
+
+  button:has(+ button:hover),
+  button:hover + button {
+    --tick-length: 20;
+  }
+
+  button:hover,
+  &:not(:hover) button:focus-visible {
+    --tick-length: 26;
+
+    > span {
+      opacity: 1;
+    }
+  }
+}
+
 /* ChatGPT-grade word-level streaming fade-in */
 @keyframes wb-word-fade {
   from {
@@ -599,6 +635,10 @@ body,
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .wb-conversation-ruler button > span {
+    transition: none;
+  }
+
   .wb-fade-word,
   .wb-thinking-shimmer,
   .wb-role-think-bob,

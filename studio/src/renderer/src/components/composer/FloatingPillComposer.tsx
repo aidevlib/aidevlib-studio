@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useEditor, EditorContent } from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
 import Placeholder from '@tiptap/extension-placeholder'
@@ -9,6 +9,7 @@ import {
   ClipboardCheck,
   Command,
   Eraser,
+  GitFork,
   Layers,
   Palette,
   Paperclip,
@@ -24,6 +25,7 @@ import {
 } from 'lucide-react'
 import type {
   ChatAttachment,
+  ChatDelivery,
   EffortLevel,
   PermissionMode,
   ProviderId,
@@ -34,6 +36,14 @@ import { getComposerDraftKey, useWorkbenchStore } from '@/store/workbench-store'
 import { useTeamStore } from '@/store/team-store'
 import { useWorkStore } from '@/store/work-store'
 import { hasPrototypeExtension } from '@/extensions/studio-extension-registry'
+import { FollowUpQueue, FollowUpSend } from './FollowUpControls'
+import {
+  DELIVERY_LABELS,
+  composerEnterAction,
+  followUpKeys,
+  followUpOptions,
+  isCommandDraft
+} from './follow-up'
 import { ModelPickerPopover } from './ModelPickerPopover'
 import { EffortSlider } from './EffortSlider'
 import { PermissionModePicker } from './PermissionModePicker'
@@ -50,6 +60,7 @@ import {
   parsePlainTextToComposerContent,
   parseWorkbenchCommandInput,
   resolveSlashCommandCategory,
+  serializeComposerDocToText,
   type SlashCommandCategory
 } from './composer-token-nodes'
 import { FileTypeIcon, FolderIcon } from '@/components/file-tree'
@@ -125,6 +136,12 @@ const WORKBENCH_SLASH_COMMANDS: readonly SlashCommandItem[] = [
   {
     name: 'clear',
     description: '清除当前对话上下文（保留历史聊天记录并插入分割线）',
+    category: 'workbench',
+    source: 'workbench'
+  },
+  {
+    name: 'fork',
+    description: '从最近一条已完成的回复创建对话分支',
     category: 'workbench',
     source: 'workbench'
   },
@@ -303,6 +320,11 @@ export function FloatingPillComposer({
   const draftKey = getComposerDraftKey(activeThreadId, activeProjectId)
   const currentDraft = useWorkbenchStore((s) => s.composerDraftsByKey[draftKey])
 
+  const platform = useWorkbenchStore((s) => s.platform)
+  const queue = useWorkbenchStore((s) => (activeThreadId ? s.queueByThread[activeThreadId] : undefined))
+  const forking = useWorkbenchStore((s) => Boolean(activeThreadId && s.forkingThreads[activeThreadId]))
+  const changeQueuedMessage = useWorkbenchStore((s) => s.changeQueuedMessage)
+  const forkThread = useWorkbenchStore((s) => s.forkThread)
   const sendTurn = useWorkbenchStore((s) => s.sendTurn)
   const stopActiveTurn = useWorkbenchStore((s) => s.stopActiveTurn)
   const clearActiveThreadContext = useWorkbenchStore((s) => s.clearActiveThreadContext)
@@ -340,6 +362,13 @@ export function FloatingPillComposer({
   const attachments = currentDraft?.attachments ?? EMPTY_ATTACHMENTS
   const draftText = currentDraft?.text ?? ''
   const hasText = draftText.trim().length > 0
+  const isChat = activeThread?.threadKind === 'chat'
+  const canFollowUp = isRunning && isChat && !isCommandDraft(draftText)
+  const isForkDraft = isChat && /^\/fork$/i.test(draftText.trim()) && !attachments.length
+  const delivery = followUpOptions(provider, settings.queueFollowUps)
+  const sendKeys = followUpKeys(settings.sendKey, platform)
+  const submittingRef = useRef(false)
+  const [submitting, setSubmitting] = useState(false)
   const activeWorkflowMeta = useMemo(() => {
     const cmdMatch = /^\/(do|fix|dev|team|spec)(?:\s+([\s\S]*))?$/i.exec(draftText.trimStart())
     if (!cmdMatch?.[1]) return null
@@ -411,6 +440,7 @@ export function FloatingPillComposer({
     const seen = new Set<string>()
     const merged: SlashCommandItem[] = []
     for (const wb of WORKBENCH_SLASH_COMMANDS) {
+      if (wb.name === 'fork' && !isChat) continue
       if (!activeProject && PROJECT_ONLY_WORKBENCH_COMMANDS.has(wb.name)) continue
       if (!seen.has(wb.name)) {
         seen.add(wb.name)
@@ -422,13 +452,14 @@ export function FloatingPillComposer({
       merged.push(PROTOTYPE_SLASH_COMMAND)
     }
     for (const item of cliCommands) {
+      if (item.name === 'fork') continue
       if (!seen.has(item.name)) {
         seen.add(item.name)
         merged.push(item)
       }
     }
     return merged
-  }, [cliCommands, activeProject, prototypeExtEnabled])
+  }, [cliCommands, activeProject, prototypeExtEnabled, isChat])
 
   const filteredSlash = useMemo<SlashCommandItem[]>(() => {
     if (slashQuery === null) return []
@@ -454,8 +485,9 @@ export function FloatingPillComposer({
 
   const knownCommandCategories = useMemo(() => {
     const map = new Map<string, SlashCommandCategory>()
-    map.set('team', 'workbench')
-    map.set('clear', 'workbench')
+    for (const wb of WORKBENCH_SLASH_COMMANDS) {
+      map.set(wb.name.toLowerCase(), 'workbench')
+    }
     map.set('proto', 'workbench')
     for (const item of cliCommands) {
       map.set(
@@ -478,7 +510,7 @@ export function FloatingPillComposer({
     slashIndex,
     knownCommandCategories,
     activeProjectPath: activeProject?.rootPath ?? null,
-    submit: () => {},
+    submit: (_alternate: boolean) => {},
     stop: () => {},
     pickMention: (_entry: ProjectFileEntry) => {},
     pickSlash: (_item: SlashCommandItem) => {}
@@ -572,21 +604,12 @@ export function FloatingPillComposer({
           }
         }
 
-        const modSend = st.sendKey === 'mod-enter'
         if (event.key === 'Enter') {
-          if (modSend) {
-            if (event.metaKey || event.ctrlKey) {
-              event.preventDefault()
-              st.submit()
-              return true
-            }
-            return false
-          }
-          if (!event.shiftKey) {
-            event.preventDefault()
-            st.submit()
-            return true
-          }
+          const action = composerEnterAction(event, st.sendKey, st.isRunning)
+          if (!action) return false
+          event.preventDefault()
+          if (!event.repeat) st.submit(action === 'alternate')
+          return true
         }
         return false
       }
@@ -645,7 +668,7 @@ export function FloatingPillComposer({
         }
       }
 
-      const plain = ed.getText({ blockSeparator: '\n' })
+      const plain = serializeComposerDocToText(ed.state.doc)
       setComposerDraftText(draftKeyRef.current, plain)
 
       // Detect @file mention right before cursor (supports adjacent chips via \ufffc sentinel)
@@ -684,12 +707,15 @@ export function FloatingPillComposer({
     activeEl?.scrollIntoView({ block: 'nearest' })
   }, [mentionIndex, mentionQuery])
 
-  // Hydrate TipTap content whenever active thread/scope draftKey changes (zero cross-thread leakage)
-  useEffect(() => {
+  // turn.started can remount the composer before the send receipt clears the store.
+  // Let the currently mounted editor consume the clear, without rewriting each keystroke.
+  useLayoutEffect(() => {
+    const switched = draftKeyRef.current !== draftKey
     draftKeyRef.current = draftKey
     if (!editor || editor.isDestroyed) return
     const savedText = useWorkbenchStore.getState().composerDraftsByKey[draftKey]?.text ?? ''
-    const currentText = editor.getText({ blockSeparator: '\n' })
+    const currentText = serializeComposerDocToText(editor.state.doc)
+    if (!switched && !hasText && !currentText.trim()) return
     if (currentText !== savedText) {
       isHydratingDraftRef.current = true
       try {
@@ -701,7 +727,7 @@ export function FloatingPillComposer({
         isHydratingDraftRef.current = false
       }
     }
-  }, [draftKey, editor])
+  }, [draftKey, editor, hasText])
 
   // Apply newly seeded draft (e.g. from prompt suggestion, reuse button, or file viewer @ button)
   useEffect(() => {
@@ -812,6 +838,28 @@ export function FloatingPillComposer({
     }
   }, [activeThreadId, clearActiveThreadContext, isRunning, onAfterSend])
 
+  const handleFork = useCallback(async () => {
+    if (!activeThreadId || !isChat) {
+      showToast('请先打开有已完成回复的普通对话', 'info')
+      return
+    }
+    if (submittingRef.current || useWorkbenchStore.getState().forkingThreads[activeThreadId]) return
+    const key = draftKeyRef.current
+    const draft = useWorkbenchStore.getState().composerDraftsByKey[key]
+    try {
+      await forkThread(activeThreadId)
+      if (
+        draft &&
+        /^\/fork$/i.test(draft.text.trim()) &&
+        useWorkbenchStore.getState().composerDraftsByKey[key] === draft
+      ) {
+        setComposerDraftText(key, '')
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '新建对话分支失败', 'error')
+    }
+  }, [activeThreadId, forkThread, isChat, setComposerDraftText])
+
   const selectSlashCommand = useCallback(
     (item: SlashCommandItem) => {
       if (!editor) return
@@ -822,6 +870,19 @@ export function FloatingPillComposer({
       const deleteFrom = match ? from - match[0].length : from
 
       setSlashQuery(null)
+
+      if (item.name === 'fork') {
+        if (!/^\/fork$/i.test(serializeComposerDocToText(editor.state.doc).trim())) {
+          editor.chain().focus().deleteRange({ from: deleteFrom, to: from }).run()
+        }
+        void handleFork()
+        return
+      }
+
+      if (item.name === 'model' && isRunning) {
+        showToast('当前回合结束后可切换模型', 'info')
+        return
+      }
 
       if (item.category === 'workbench') {
         if (COMPOSER_CHIP_WORKBENCH_COMMANDS.has(item.name)) {
@@ -879,7 +940,9 @@ export function FloatingPillComposer({
       createThreadInProject,
       editor,
       handleClearContext,
+      handleFork,
       handleOpenNewPrototype,
+      isRunning,
       setRightDrawerTab
     ]
   )
@@ -906,10 +969,10 @@ export function FloatingPillComposer({
     (pastedText: string) => {
       if (!editor || !pastedText) return
       if (
-        /^\/(?:do|fix|team|spec|log|clear|proto)(?:\s|$)/i.test(pastedText.trim()) ||
+        /^\/(?:do|fix|dev|team|spec|log|clear|proto)(?:\s|$)/i.test(pastedText.trim()) ||
         /(?:^|\s)@[^\s@]+\//.test(pastedText)
       ) {
-        const currentText = editor.getText({ blockSeparator: '\n' }).trim()
+        const currentText = serializeComposerDocToText(editor.state.doc).trim()
         if (!currentText) {
           editor.commands.setContent(
             parsePlainTextToComposerContent(
@@ -981,12 +1044,24 @@ export function FloatingPillComposer({
     [handleLocalFilePaths, setComposerDraftAttachments]
   )
 
-  const handleSubmit = useCallback(async () => {
-    if (!editor || isRunning) return
-    const text = editor.getText({ blockSeparator: '\n' }).trim()
+  const handleSubmit = useCallback(async (requested?: ChatDelivery) => {
+    if (!editor || submittingRef.current) return
+    const text = serializeComposerDocToText(editor.state.doc).trim()
     const key = draftKeyRef.current
     const currentAtts = useWorkbenchStore.getState().composerDraftsByKey[key]?.attachments ?? []
     if (!text && currentAtts.length === 0) return
+    if (/^\/fork(?:\s|$)/i.test(text)) {
+      if (!/^\/fork$/i.test(text) || currentAtts.length > 0) {
+        showToast('请单独使用 /fork，再在新分支中输入消息或添加附件', 'info')
+        return
+      }
+      await handleFork()
+      return
+    }
+    if (isRunning && (!isChat || isCommandDraft(text))) {
+      showToast('请等待当前回合结束后再发送', 'info')
+      return
+    }
 
     if (/^\/clear$/i.test(text) && currentAtts.length === 0) {
       isHydratingDraftRef.current = true
@@ -1406,18 +1481,24 @@ export function FloatingPillComposer({
         })
       }
     }
-    isHydratingDraftRef.current = true
-    try {
-      editor.commands.clearContent(false)
-    } finally {
-      isHydratingDraftRef.current = false
-    }
-    clearComposerDraft(key)
+    submittingRef.current = true
+    setSubmitting(true)
     setMentionQuery(null)
     setSlashQuery(null)
-
-    await sendTurn(text, toSendAttachments)
-    onAfterSend?.()
+    try {
+      await sendTurn(
+        text,
+        toSendAttachments,
+        undefined,
+        isRunning ? requested ?? delivery.primary : undefined
+      )
+      onAfterSend?.()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '发送失败，已保留草稿', 'error')
+    } finally {
+      submittingRef.current = false
+      setSubmitting(false)
+    }
   }, [
     activeProjectId,
     activeThread,
@@ -1425,9 +1506,12 @@ export function FloatingPillComposer({
     clearComposerDraft,
     createThreadInProject,
     editor,
+    delivery.primary,
     effort,
     handleClearContext,
+    handleFork,
     handleOpenNewPrototype,
+    isChat,
     isRunning,
     modelId,
     onAfterSend,
@@ -1461,7 +1545,30 @@ export function FloatingPillComposer({
       slashIndex,
       knownCommandCategories,
       activeProjectPath: activeProject?.rootPath ?? null,
-      submit: () => {
+      submit: (alternate) => {
+        if (alternate && canFollowUp) {
+          // Only a labelled, explicit action may stop the current run.
+          if (delivery.alternate === 'interrupt') {
+            showToast('此 Agent 不支持本轮追加，请选择下轮发送或在菜单中中断并发送', 'info')
+            return
+          }
+          const head = queue?.[0]
+          if (
+            !hasText &&
+            !attachments.length &&
+            delivery.alternate === 'now' &&
+            head?.state === 'waiting' &&
+            head.delivery === 'next' &&
+            head.provider === provider
+          ) {
+            void changeQueuedMessage({ threadId: head.threadId, id: head.id, action: 'now' }).catch(
+              (err) => showToast(err instanceof Error ? err.message : '立即发送失败', 'error')
+            )
+            return
+          }
+          void handleSubmit(delivery.alternate)
+          return
+        }
         void handleSubmit()
       },
       stop: () => {
@@ -1478,7 +1585,8 @@ export function FloatingPillComposer({
   )
   const activeModelObj = activeModels.find((m) => m.id === modelId) ?? activeModels[0]
   const showEffortPill = Boolean(activeModelObj && activeModelObj.efforts.length > 0 && effort)
-  const canSend = (hasText || attachments.length > 0) && !isRunning
+  const hasDraft = hasText || attachments.length > 0
+  const canSend = hasDraft && !submitting && !(isForkDraft && forking)
   const supportsCompact = useMemo(
     () => cliCommands.some((c) => c.name.toLowerCase() === 'compact'),
     [cliCommands]
@@ -1503,7 +1611,7 @@ export function FloatingPillComposer({
   const insertTriggerChar = useCallback(
     (char: '@' | '/') => {
       if (!editor) return
-      const plain = editor.getText()
+      const plain = serializeComposerDocToText(editor.state.doc)
       const needsSpace = plain.length > 0 && !/\s$/.test(plain)
       editor
         .chain()
@@ -1527,7 +1635,10 @@ export function FloatingPillComposer({
     [insertTriggerChar]
   )
 
-  const sendHint = settings.sendKey === 'mod-enter' ? '⌘Enter 发送' : 'Enter 发送'
+  const sendHint = canFollowUp
+    ? `${sendKeys.primary} ${DELIVERY_LABELS[delivery.primary]}` +
+      (delivery.alternate === 'interrupt' ? '' : ` · ${sendKeys.alternate} ${DELIVERY_LABELS[delivery.alternate]}`)
+    : `${sendKeys.primary} 发送`
   const captionHint = activeProject
     ? `@ 引用文件 · / 技能与指令 · ${sendHint}`
     : `/ 技能与指令 · ${sendHint}`
@@ -1624,6 +1735,8 @@ export function FloatingPillComposer({
                         <Layers className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
                       ) : item.name === 'log' ? (
                         <ClipboardCheck className="size-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
+                      ) : item.name === 'fork' ? (
+                        <GitFork className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
                       ) : item.name === 'clear' ? (
                         <Eraser className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
                       ) : item.name === 'proto' ? (
@@ -1743,10 +1856,10 @@ export function FloatingPillComposer({
           if (
             pastedText &&
             editor &&
-            (/^\/(?:do|fix|team|spec|log|clear|proto)(?:\s|$)/i.test(pastedText.trim()) ||
+            (/^\/(?:do|fix|dev|team|spec|log|clear|proto)(?:\s|$)/i.test(pastedText.trim()) ||
               /(?:^|\s)@[^\s@]+\//.test(pastedText))
           ) {
-            const currentText = editor.getText({ blockSeparator: '\n' }).trim()
+            const currentText = serializeComposerDocToText(editor.state.doc).trim()
             if (!currentText) {
               e.preventDefault()
               editor.commands.setContent(
@@ -1797,6 +1910,16 @@ export function FloatingPillComposer({
           <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-[25px] bg-[var(--surface-composer)]/90 text-xs font-medium text-[var(--text-primary)] backdrop-blur-xs">
             松开以添加文件或图片附件
           </div>
+        )}
+
+        {isChat && queue && queue.length > 0 && (
+          <FollowUpQueue
+            key={activeThreadId}
+            messages={queue}
+            provider={provider}
+            running={isRunning}
+            permissionMode={permissionMode}
+          />
         )}
 
         {/* Attachment strip inside top of composer */}
@@ -1900,7 +2023,7 @@ export function FloatingPillComposer({
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
                     if (!editor) return
-                    const currentPlain = editor.getText({ blockSeparator: '\n' })
+                    const currentPlain = serializeComposerDocToText(editor.state.doc)
                     const nextPlain = toggleWorkflowFlagInPlainText(
                       currentPlain,
                       activeWorkflowMeta.command,
@@ -1943,7 +2066,7 @@ export function FloatingPillComposer({
         {/* Bottom action bar inside composer (+ button optically aligned with 16px text edge) */}
         <div
           className={cn(
-            'flex items-center justify-between gap-2',
+            '@container flex items-center justify-between gap-2',
             compact ? 'px-2 pt-1 pb-2' : 'px-2.5 pt-1.5 pb-2.5'
           )}
         >
@@ -2024,6 +2147,7 @@ export function FloatingPillComposer({
               modelId={modelId}
               effort={effort}
               compact={compact}
+              disabled={isRunning}
               openExternal={modelPickerOpen}
               onOpenExternalChange={setModelPickerOpen}
               onChange={(next) => {
@@ -2035,7 +2159,7 @@ export function FloatingPillComposer({
               }}
             />
 
-            {showEffortPill && effort && activeModelObj && (
+            {!isRunning && showEffortPill && effort && activeModelObj && (
               <Popover>
                 <PopoverTrigger
                   render={
@@ -2085,7 +2209,7 @@ export function FloatingPillComposer({
             {settings.showContextUsage && (
               <ContextUsageBadge
                 summary={contextUsageSummary}
-                compact={compact}
+                compact={compact || isRunning}
                 isRunning={isRunning}
                 supportsCompact={supportsCompact}
                 onClearContext={handleClearContext}
@@ -2093,19 +2217,44 @@ export function FloatingPillComposer({
               />
             )}
 
+            {canFollowUp && hasDraft && (
+              <FollowUpSend
+                provider={provider}
+                disabled={submitting}
+                onSend={(mode) => void handleSubmit(mode)}
+              />
+            )}
+            {isRunning && isForkDraft && (
+              <Tooltip content="从最近的回复新建对话分支">
+                <button
+                  type="button"
+                  aria-label="新建对话分支"
+                  disabled={!canSend}
+                  onClick={() => void handleFork()}
+                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded-full bg-[var(--surface-pill)] text-[var(--text-primary)] disabled:opacity-50"
+                >
+                  <GitFork className="size-4" />
+                </button>
+              </Tooltip>
+            )}
             {isRunning ? (
               <Tooltip content="停止生成（Esc）">
                 <button
                   type="button"
                   aria-label="停止生成"
                   onClick={() => void stopActiveTurn()}
-                  className="inline-flex size-8 cursor-pointer items-center justify-center rounded-full bg-[var(--primary-bg)] text-[var(--primary-fg)] transition-[opacity,transform] duration-150 hover:opacity-85 active:scale-95"
+                  className={cn(
+                    'inline-flex size-8 cursor-pointer items-center justify-center rounded-full transition-[opacity,transform] duration-150 hover:opacity-85 active:scale-95',
+                    canFollowUp && hasDraft
+                      ? 'bg-[var(--surface-pill)] text-[var(--text-primary)]'
+                      : 'bg-[var(--primary-bg)] text-[var(--primary-fg)]'
+                  )}
                 >
                   <Square className="size-3 rounded-[2px] fill-current" />
                 </button>
               </Tooltip>
             ) : (
-              <Tooltip content={settings.sendKey === 'mod-enter' ? '发送（⌘Enter）' : '发送（Enter）'}>
+              <Tooltip content={`发送（${sendKeys.primary}）`}>
                 <button
                   type="button"
                   aria-label="发送消息"

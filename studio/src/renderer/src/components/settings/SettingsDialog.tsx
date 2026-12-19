@@ -553,6 +553,23 @@ export function SettingsDialog(): React.JSX.Element {
 
                 <div className="flex items-center justify-between gap-4 py-3.5">
                   <div>
+                    <div className="text-sm font-medium text-[var(--text-primary)]">生成时发送新消息</div>
+                    <div className="mt-0.5 text-xs text-[var(--text-secondary)]">
+                      可在输入框临时切换。不支持本轮补充的 Agent 默认排队。
+                    </div>
+                  </div>
+                  <SegmentedOption<'next' | 'now'>
+                    value={settings.queueFollowUps === false ? 'now' : 'next'}
+                    options={[
+                      { value: 'next', label: '下轮发送' },
+                      { value: 'now', label: '立即发送' }
+                    ]}
+                    onChange={(mode) => void updateSettings({ queueFollowUps: mode === 'next' })}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4 py-3.5">
+                  <div>
                     <div className="text-sm font-medium text-[var(--text-primary)]">
                       目录显示隐藏与忽略项
                     </div>

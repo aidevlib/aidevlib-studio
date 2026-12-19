@@ -6,6 +6,7 @@ export interface BuildCrossAgentHandoffPromptInput {
   priorTurns: ReadonlyArray<TurnRecord & { items: TurnItemRecord[] }>
   currentUserText: string
   maxChars?: number
+  fork?: boolean
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -60,6 +61,8 @@ function formatTurnBlock(turn: TurnRecord & { items: TurnItemRecord[] }): string
     if (item.kind === 'text') {
       const trimmed = item.text.trim()
       if (trimmed) textParts.push(trimmed)
+    } else if (item.kind === 'steer') {
+      textParts.push(`User (during this turn): ${item.meta?.promptText ?? item.text}\nAssistant:`)
     } else if (item.kind === 'tool_call') {
       toolLines.push(formatToolSummaryLine(item))
     }
@@ -121,7 +124,9 @@ export function buildCrossAgentHandoffPrompt(input: BuildCrossAgentHandoffPrompt
   const historyBody = selected.join('\n\n')
   return [
     '<conversation_handoff>',
-    'The user switched agents mid-conversation. Here is the prior conversation history for continuity (continue seamlessly without asking the user to repeat it):',
+    input.fork
+      ? 'This is a branch of an earlier conversation. Use the copied history below as context. Follow the new user message, without repeating earlier actions.'
+      : 'The user switched agents mid-conversation. Here is the prior conversation history for continuity (continue seamlessly without asking the user to repeat it):',
     '',
     historyBody,
     '</conversation_handoff>',
