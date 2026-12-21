@@ -8,14 +8,15 @@ import {
   CornerUpLeft,
   GitFork,
   Loader2,
+  MoreHorizontal,
   Play,
   Quote,
-  RotateCcw
+  RotateCcw,
+  Users
 } from 'lucide-react'
 import type {
   ResolveQuestionInput,
-  ToolCallMeta,
-  TurnItemRecord
+  ToolCallMeta
 } from '@aidevlib/agent-chat-engine'
 import { turnItemStore, useWorkbenchStore, type TurnShell } from '@/store/workbench-store'
 import { useKeyedEntities, useKeyedEntity } from '@/store/keyed-entity-store'
@@ -32,6 +33,7 @@ import {
 } from './ActivityItems'
 import { buildProcessGroupSummary } from './process-group-summary'
 import { QuestionInlineCard } from './QuestionInlineCard'
+import { NativePlanCard, composeAssistantMarkdown } from './NativePlanCard'
 import { SubagentRunView } from './SubagentItems'
 import { FormattedUserMessageText } from './FormattedUserMessageText'
 import { layoutTurnItems } from './subagent-view-model'
@@ -46,6 +48,7 @@ import { Tooltip } from '@/components/ui/tooltip'
 import { showToast } from '@/components/ui/toast'
 import { openChatLink } from '@/lib/chat-link-router'
 import { cn } from '@/lib/cn'
+import { looksLikeImplementationPlan } from '@shared/plan-detection'
 
 function formatTurnDuration(ms: number | null): string | null {
   if (!ms || ms < 500) return null
@@ -134,6 +137,17 @@ const LiveSingleActivity = memo(function LiveSingleActivity({
   }
   if (item.kind === 'tool_call') {
     return <ToolClusterView items={[item]} />
+  }
+  if (item.kind === 'plan') {
+    return <NativePlanCard item={item} />
+  }
+  if (item.kind === 'background_report') {
+    return (
+      <div className="my-1.5 flex items-start gap-2 rounded-lg bg-[var(--surface-sidebar)] px-3 py-2 text-[12px] text-[var(--text-secondary)]">
+        <span className="shrink-0 font-medium text-[var(--text-tertiary)]">后台回报</span>
+        <div className="min-w-0 flex-1 whitespace-pre-wrap">{item.text}</div>
+      </div>
+    )
   }
   return null
 })
@@ -234,29 +248,20 @@ const GeneratedFilesStrip = memo(function GeneratedFilesStrip({
   )
 })
 
-function looksLikeImplementationPlan(markdown: string): boolean {
-  if (!markdown || markdown.trim().length < 40) return false
-  const hasPlanHeading =
-    /^#{1,4}\s+.*(?:实施计划|实施方案|实施步骤|修改计划|改造方案|目标与范围|冒烟测试)/im.test(
-      markdown
-    )
-  const hasChecklist = /^[-*+]\s+\[\s\]\s+/m.test(markdown)
-  const hasNumberedSteps = /^\d+[.)]\s+\S+/m.test(markdown) && /^#{1,4}\s+/m.test(markdown)
-  return hasPlanHeading || hasChecklist || hasNumberedSteps
-}
-
 export interface MessageTurnRowProps {
   canFork?: boolean
   turn: TurnShell
   isLatestAssistant: boolean
   isThreadRunning?: boolean
   isPlanPromptReply?: boolean
+  isLatestPlanReply?: boolean
   onCopyText: (text: string) => void
   onReusePrompt: (text: string) => void
   onRegenerate: (turnId: string) => void
   onResolveApproval: (threadId: string, requestId: string, optionId: string) => void
   onResolveQuestion: (input: ResolveQuestionInput) => void
   onStartGuidedPlan?: (turnId: string, planText: string) => void
+  onStartGuidedDev?: (turnId: string) => void
   startingGuidedPlanTurnId?: string | null
   onStreamingResize?: () => void
 }
@@ -499,16 +504,20 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   isLatestAssistant,
   isThreadRunning,
   isPlanPromptReply,
+  isLatestPlanReply,
   onCopyText,
   onReusePrompt,
   onRegenerate,
   onResolveApproval,
   onResolveQuestion,
   onStartGuidedPlan,
+  onStartGuidedDev,
   startingGuidedPlanTurnId,
   onStreamingResize
 }: MessageTurnRowProps): React.JSX.Element {
   const [copied, setCopied] = useState(false)
+  const [planMenuOpen, setPlanMenuOpen] = useState(false)
+  const planMenuRef = useRef<HTMLDivElement | null>(null)
   const [selectionQuote, setSelectionQuote] = useState<{
     text: string
     top: number
@@ -524,17 +533,39 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
     isStreaming ? s.turnPhaseByThread[turn.threadId] : undefined
   )
   const { segments, childrenByParent } = layoutTurnItems(turn.itemIds, (id) => turnItemStore.get(id))
-  const finalAssistantMarkdown = isStreaming
-    ? ''
-    : turn.itemIds
-        .map((id) => turnItemStore.get(id))
-        .filter((item): item is TurnItemRecord => item?.kind === 'text' && item.text.length > 0)
-        .map((item) => item.text)
-        .join('\n\n')
+  const turnItems = turn.itemIds.map((id) => turnItemStore.get(id))
+  const hasNativePlan = !isStreaming && turnItems.some((item) => {
+    if (!item || item.kind !== 'plan') return false
+    const payload = item.plan ?? (item.meta as typeof item.plan | null)
+    if (!payload || payload.removed) return false
+    return Boolean(payload.markdown?.trim() || (payload.entries && payload.entries.length > 0))
+  })
+  const finalAssistantMarkdown = isStreaming ? '' : composeAssistantMarkdown(turnItems)
   const isPlanLikeReply =
-    Boolean(finalAssistantMarkdown) &&
-    (Boolean(isPlanPromptReply) || looksLikeImplementationPlan(finalAssistantMarkdown))
+    !isStreaming &&
+    (hasNativePlan ||
+      (Boolean(finalAssistantMarkdown) &&
+        (Boolean(isPlanPromptReply) ||
+          looksLikeImplementationPlan(finalAssistantMarkdown, { hasNativePlan }))))
   const isStartingGuidedPlan = startingGuidedPlanTurnId === turn.id
+
+  useEffect(() => {
+    if (!planMenuOpen) return
+    const onPointerDown = (ev: MouseEvent): void => {
+      if (planMenuRef.current && !planMenuRef.current.contains(ev.target as Node)) {
+        setPlanMenuOpen(false)
+      }
+    }
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Escape') setPlanMenuOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [planMenuOpen])
   const durationLabel = formatTurnDuration(turn.durationMs)
   const providerName = turn.provider ? PROVIDER_DISPLAY_NAMES[turn.provider] : null
   const turnSpeed = computeTurnSpeedMetrics(turn)
@@ -589,11 +620,7 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
   }, [hasSelectionQuote])
 
   const collectAssistantMarkdown = useCallback((): string => {
-    return turn.itemIds
-      .map((id) => turnItemStore.get(id))
-      .filter((item): item is TurnItemRecord => item?.kind === 'text' && item.text.length > 0)
-      .map((item) => item.text)
-      .join('\n\n')
+    return composeAssistantMarkdown(turn.itemIds.map((id) => turnItemStore.get(id)))
   }, [turn.itemIds])
 
   const handleCopyAssistant = (): void => {
@@ -827,22 +854,100 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
               <RotateCcw className="size-3.5" />
             </button>
           </Tooltip>
-          {onStartGuidedPlan && isPlanLikeReply && (
-            <Tooltip content="直接按此计划入库项目管理，并派发给实施端开发（可与直接用 /dev 生成计划互补）">
-              <button
-                type="button"
-                disabled={Boolean(startingGuidedPlanTurnId)}
-                onClick={() => onStartGuidedPlan(turn.id, finalAssistantMarkdown)}
-                className="ml-1 inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg bg-[var(--surface-pill)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-active)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:cursor-not-allowed disabled:opacity-55"
-              >
-                {isStartingGuidedPlan ? (
-                  <Loader2 className="size-3.5 animate-spin" />
-                ) : (
-                  <Play className="size-3 fill-current" />
+          {isPlanLikeReply && (onStartGuidedPlan || onStartGuidedDev) && (
+            isLatestPlanReply ? (
+              <div className="ml-1 inline-flex items-center gap-1.5">
+                {onStartGuidedPlan && (
+                  <Tooltip content="单角色直接按此计划入库，并复用热会话启动实施">
+                    <button
+                      type="button"
+                      disabled={Boolean(startingGuidedPlanTurnId)}
+                      onClick={() => onStartGuidedPlan(turn.id, finalAssistantMarkdown)}
+                      className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg bg-[var(--surface-pill)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-active)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      {isStartingGuidedPlan ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Play className="size-3 fill-current" />
+                      )}
+                      <span>直接实施</span>
+                    </button>
+                  </Tooltip>
                 )}
-                <span>按此计划启动实施</span>
-              </button>
-            </Tooltip>
+                {onStartGuidedDev && (
+                  <Tooltip content="走 /dev --from-plan 多角色交付闭环（实施端冷读 → 主控冻结 → 实施 → 验收）">
+                    <button
+                      type="button"
+                      disabled={Boolean(startingGuidedPlanTurnId)}
+                      onClick={() => onStartGuidedDev(turn.id)}
+                      className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-lg bg-[var(--surface-active)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      {isStartingGuidedPlan ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Users className="size-3.5" />
+                      )}
+                      <span>多角色交付</span>
+                    </button>
+                  </Tooltip>
+                )}
+              </div>
+            ) : (
+              <div ref={planMenuRef} className="relative ml-1 inline-flex">
+                <Tooltip content="历史计划操作">
+                  <button
+                    type="button"
+                    aria-label="历史计划操作"
+                    aria-haspopup="menu"
+                    aria-expanded={planMenuOpen}
+                    disabled={Boolean(startingGuidedPlanTurnId)}
+                    onClick={() => setPlanMenuOpen((prev) => !prev)}
+                    className="inline-flex size-7 cursor-pointer items-center justify-center rounded-lg text-[var(--text-tertiary)] transition-[background-color,color] duration-120 hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:cursor-not-allowed disabled:opacity-55"
+                  >
+                    {isStartingGuidedPlan ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <MoreHorizontal className="size-3.5" />
+                    )}
+                  </button>
+                </Tooltip>
+                {planMenuOpen && (
+                  <div
+                    role="menu"
+                    className="absolute bottom-8 left-0 z-30 min-w-[144px] rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-1 shadow-lg"
+                  >
+                    {onStartGuidedPlan && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setPlanMenuOpen(false)
+                          onStartGuidedPlan(turn.id, finalAssistantMarkdown)
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                      >
+                        <Play className="size-3 shrink-0 fill-current text-[var(--text-secondary)]" />
+                        <span>直接实施</span>
+                      </button>
+                    )}
+                    {onStartGuidedDev && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setPlanMenuOpen(false)
+                          onStartGuidedDev(turn.id)
+                        }}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--text-primary)] transition-colors hover:bg-[var(--surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                      >
+                        <Users className="size-3.5 shrink-0 text-[var(--text-secondary)]" />
+                        <span>多角色交付</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )
           )}
           {(providerName || turn.modelId || durationLabel || speedLabel) && (
             speedTooltip ? (

@@ -2304,6 +2304,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         return
       }
 
+      case 'item.deleted': {
+        turnItemStore.delete(event.itemId)
+        if (state.activeThreadId === event.threadId) {
+          set((s) => ({
+            activeTurns: s.activeTurns.map((t) =>
+              t.id === event.turnId
+                ? { ...t, itemIds: t.itemIds.filter((id) => id !== event.itemId) }
+                : t
+            )
+          }))
+        }
+        return
+      }
+
       case 'item.updated': {
         // High-frequency path: write directly into KeyedEntityStore first
         turnItemStore.set(event.item.id, event.item)

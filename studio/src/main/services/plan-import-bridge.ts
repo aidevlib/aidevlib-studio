@@ -18,7 +18,10 @@ export interface ImportPlanBridgeDeps {
     | 'createSpecPackage'
     | 'updateSpecPackage'
   >
-  planSyncService: Pick<PlanFileSyncService, 'importPlanFromFile' | 'watchProjectPlans'>
+  planSyncService: Pick<
+    PlanFileSyncService,
+    'importPlanFromFile' | 'importPlanFromMarkdown' | 'watchProjectPlans'
+  >
   emitWorkEvent: (event: WorkSyncEvent) => void
   emitPmEvent: (event: PmSyncEvent) => void
 }
@@ -28,6 +31,28 @@ export interface ImportPlanWithSyncOptions {
   activate?: boolean
   syncSpecPackage?: boolean
   autoImported?: boolean
+  parentWorkItemId?: string | null
+  planId?: string | null
+}
+
+export function deriveSpecPackageStageFromFrontmatter(
+  handoffStatus?: string | null,
+  implStatus?: string | null
+): SpecPackageStage {
+  const handoff = handoffStatus?.trim().toLowerCase() ?? ''
+  const impl = implStatus?.trim().toLowerCase() ?? ''
+  if (handoff === 'done') return 'archived'
+  if (impl === 'returned' || handoff === 'accepting') return 'testing'
+  if (handoff === 'drafting') return 'spec'
+  return 'implementing'
+}
+
+function parseFrontmatterField(markdown: string, key: string): string | undefined {
+  const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(markdown)
+  if (!fmMatch?.[1]) return undefined
+  const re = new RegExp(`^\\s*${key}\\s*:\\s*(.+?)\\s*$`, 'im')
+  const m = re.exec(fmMatch[1])
+  return m?.[1]?.replace(/^["']|["']$/g, '').trim()
 }
 
 /**
@@ -41,11 +66,13 @@ export async function importPlanFileWithSync(
   options?: ImportPlanWithSyncOptions
 ): Promise<PlanSyncResult> {
   const { engine, planSyncService, emitWorkEvent, emitPmEvent } = deps
-  const rawResult = await planSyncService.importPlanFromFile(
-    projectId,
-    relPath,
-    options?.title ? { title: options.title } : {}
-  )
+  const rawResult = await planSyncService.importPlanFromFile(projectId, relPath, {
+    ...(options?.title ? { title: options.title } : {}),
+    ...(options?.parentWorkItemId !== undefined
+      ? { parentWorkItemId: options.parentWorkItemId }
+      : {}),
+    ...(options?.planId !== undefined ? { planId: options.planId } : {})
+  })
 
   if (options?.activate && rawResult.plan.status !== 'active') {
     engine.updatePlan(rawResult.plan.id, { status: 'active' })
@@ -85,15 +112,10 @@ export async function importPlanFileWithSync(
               ).catch(() => '')
             : ''
           const specMd = bundleDoc.specMarkdown ?? ''
-          const stage: SpecPackageStage =
-            bundleDoc.bundle.handoffStatus === 'done'
-              ? 'archived'
-              : bundleDoc.bundle.implStatus === 'returned' ||
-                  bundleDoc.bundle.handoffStatus === 'accepting'
-                ? 'testing'
-                : bundleDoc.bundle.handoffStatus === 'drafting'
-                  ? 'spec'
-                  : 'implementing'
+          const stage: SpecPackageStage = deriveSpecPackageStageFromFrontmatter(
+            bundleDoc.bundle.handoffStatus,
+            bundleDoc.bundle.implStatus
+          )
 
           const specPackage = matchedSpec
             ? engine.updateSpecPackage(matchedSpec.id, {
@@ -168,6 +190,91 @@ export async function importPlanFileWithSync(
     })
   }
 
+  return {
+    ...rawResult,
+    plan: fullPlan
+  }
+}
+
+/**
+ * In-memory equivalent of `importPlanFileWithSync` for `db_only` storage mode:
+ * imports tasks/steps via `importPlanFromMarkdown`, syncs `SpecPackage` stage from
+ * `specMd` frontmatter (`handoff_status` / `impl_status`), and writes NO repository files.
+ */
+export async function importPlanMarkdownWithSync(
+  deps: ImportPlanBridgeDeps,
+  projectId: string,
+  bundle: {
+    specMd: string
+    implMd: string
+    acceptMd?: string | null
+    title?: string
+  },
+  options?: ImportPlanWithSyncOptions
+): Promise<PlanSyncResult> {
+  const { engine, planSyncService, emitWorkEvent, emitPmEvent } = deps
+  const rawResult = await planSyncService.importPlanFromMarkdown(projectId, bundle, {
+    ...(options?.title || bundle.title ? { title: options?.title ?? bundle.title } : {}),
+    ...(options?.parentWorkItemId !== undefined
+      ? { parentWorkItemId: options.parentWorkItemId }
+      : {}),
+    ...(options?.planId !== undefined ? { planId: options.planId } : {})
+  })
+
+  if (options?.activate && rawResult.plan.status !== 'active') {
+    engine.updatePlan(rawResult.plan.id, { status: 'active' })
+  }
+
+  const fullPlan: PlanRecord =
+    engine.getPlan(rawResult.plan.id) ??
+    ({
+      ...rawResult.plan,
+      sortOrder: rawResult.plan.sortOrder ?? 0,
+      createdAt: rawResult.plan.createdAt ?? Date.now(),
+      updatedAt: rawResult.plan.updatedAt ?? Date.now()
+    } satisfies PlanRecord)
+
+  if (options?.syncSpecPackage !== false) {
+    try {
+      const handoffStatus = parseFrontmatterField(bundle.specMd, 'handoff_status')
+      const implStatus = parseFrontmatterField(bundle.specMd, 'impl_status')
+      const stage = deriveSpecPackageStageFromFrontmatter(handoffStatus, implStatus)
+      const existingSpecs = engine.listSpecPackages(projectId)
+      const matchedSpec = existingSpecs.find(
+        (sp) => sp.planId === fullPlan.id || sp.code === fullPlan.code
+      )
+      const specPackage = matchedSpec
+        ? engine.updateSpecPackage(matchedSpec.id, {
+            planId: fullPlan.id,
+            title: fullPlan.title,
+            summary: fullPlan.goal,
+            stage,
+            ...(bundle.specMd ? { specMd: bundle.specMd } : {}),
+            ...(bundle.implMd ? { planMd: bundle.implMd } : {}),
+            ...(bundle.acceptMd !== undefined && bundle.acceptMd !== null
+              ? { testMd: bundle.acceptMd }
+              : {})
+          })
+        : engine.createSpecPackage({
+            projectId,
+            planId: fullPlan.id,
+            code: fullPlan.code,
+            title: fullPlan.title,
+            summary: fullPlan.goal,
+            stage,
+            specMd: bundle.specMd,
+            planMd: bundle.implMd,
+            testMd: bundle.acceptMd ?? ''
+          })
+      if (specPackage) {
+        emitPmEvent({ type: 'spec.updated', projectId, specPackage })
+      }
+    } catch {
+      // Best-effort SpecPackage sync
+    }
+  }
+
+  emitWorkEvent({ type: 'plan.updated', projectId, plan: fullPlan })
   return {
     ...rawResult,
     plan: fullPlan

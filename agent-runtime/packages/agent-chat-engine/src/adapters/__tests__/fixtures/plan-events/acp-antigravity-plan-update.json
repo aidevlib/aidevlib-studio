@@ -1,0 +1,49 @@
+{
+  "source": "Upstream orca src/main/acp/generated/acp-protocol.generated.ts (PlanUpdateContentSchema / PlanRemovedSchema)",
+  "markdownPlan": {
+    "sessionUpdate": "plan_update",
+    "plan": {
+      "type": "markdown",
+      "planId": "impl-plan",
+      "content": "# Antigravity 实施计划\n\n- [ ] T1 调整适配器\n- [ ] T2 补充测试"
+    }
+  },
+  "filePlan": {
+    "sessionUpdate": "plan_update",
+    "plan": {
+      "type": "file",
+      "planId": "file-plan",
+      "uri": "file:///tmp/agy-plan.md"
+    }
+  },
+  "nonFileSchemePlan": {
+    "sessionUpdate": "plan_update",
+    "plan": {
+      "type": "file",
+      "planId": "remote-plan",
+      "uri": "https://example.com/plan.md"
+    }
+  },
+  "itemsPlan": {
+    "sessionUpdate": "plan_update",
+    "plan": {
+      "type": "items",
+      "planId": "checklist-1",
+      "entries": [
+        { "content": "  步骤 1：核对协议  ", "status": "done" },
+        { "content": "步骤 2：实现映射", "status": "inProgress" },
+        { "content": "步骤 3：跳过项", "status": "skipped" },
+        { "content": "步骤 4：失败项", "status": "failed" },
+        { "content": "   ", "status": "pending" }
+      ]
+    }
+  },
+  "planRemoved": {
+    "sessionUpdate": "plan_removed",
+    "planId": "checklist-1"
+  },
+  "standardEmptyClear": {
+    "sessionUpdate": "plan",
+    "entries": []
+  }
+}

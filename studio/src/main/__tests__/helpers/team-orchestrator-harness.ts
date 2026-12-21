@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type {
@@ -30,12 +30,30 @@ import type {
   WorkItemRecord,
   WorkItemStepRecord
 } from '@aidevlib/agent-chat-engine'
+import type { PlanSyncResult } from '../../../shared/ipc-contract'
+import type { WriteStepStateInput, WriteStepStateResult } from '../../services/plan-file-sync'
+import { parsePlanMarkdown, type ParsedPlanTask } from '../../services/plan-importer'
 import { TeamCollabStore } from '../../services/team-collab-store'
 import {
   TeamOrchestratorService,
   type TeamAttentionNotice,
-  type TeamOrchestratorEngine
+  type TeamOrchestratorEngine,
+  type TeamOrchestratorOptions
 } from '../../services/team-orchestrator-service'
+
+export interface MockImportPlanFileCall {
+  projectId: string
+  relPath: string
+  options?: Parameters<NonNullable<TeamOrchestratorOptions['importPlanFile']>>[2]
+  tasks: ParsedPlanTask[]
+}
+
+export interface MockImportPlanMarkdownCall {
+  projectId: string
+  bundle: Parameters<NonNullable<TeamOrchestratorOptions['importPlanMarkdown']>>[1]
+  options?: Parameters<NonNullable<TeamOrchestratorOptions['importPlanMarkdown']>>[2]
+  tasks: ParsedPlanTask[]
+}
 
 export interface MockEngineHarness {
   engine: TeamOrchestratorEngine
@@ -57,9 +75,16 @@ export interface MockEngineHarness {
     meta: { usage?: TurnUsage | null; completedAt?: number }
   ) => void
   clearedThreads: string[]
+  forkedThreads: Array<{ sourceThreadId: string; assistantTurnId?: string; threadId: string }>
   /** When set, clearThreadContext returns `reason:'running'` for these thread ids. */
   runningThreads: Set<string>
   stoppedThreads: string[]
+  importPlanFileCalls: MockImportPlanFileCall[]
+  importPlanMarkdownCalls: MockImportPlanMarkdownCall[]
+  writePlanStepStateCalls: WriteStepStateInput[]
+  importPlanFile: NonNullable<TeamOrchestratorOptions['importPlanFile']>
+  importPlanMarkdown: NonNullable<TeamOrchestratorOptions['importPlanMarkdown']>
+  writePlanStepState: NonNullable<TeamOrchestratorOptions['writePlanStepState']>
 }
 
 export function createMockEngine(projectRoot: string): MockEngineHarness {
@@ -77,8 +102,13 @@ export function createMockEngine(projectRoot: string): MockEngineHarness {
   const transcriptTurnsByThread = new Map<string, ThreadTranscript['turns']>()
   const transcriptMetaByThread = new Map<string, { usage?: TurnUsage | null; completedAt?: number }>()
   const clearedThreads: string[] = []
+  const forkedThreads: Array<{ sourceThreadId: string; assistantTurnId?: string; threadId: string }> =
+    []
   const runningThreads = new Set<string>()
   const stoppedThreads: string[] = []
+  const importPlanFileCalls: MockImportPlanFileCall[] = []
+  const importPlanMarkdownCalls: MockImportPlanMarkdownCall[] = []
+  const writePlanStepStateCalls: WriteStepStateInput[] = []
   let idSeq = 1
   const nextId = (prefix: string): string => `${prefix}_${idSeq++}`
 
@@ -435,9 +465,191 @@ export function createMockEngine(projectRoot: string): MockEngineHarness {
       transcriptMetaByThread.delete(threadId)
       return { cleared: true, dividerTurn: null }
     },
+    forkThread: async (threadId, assistantTurnId): Promise<ThreadRecord> => {
+      const source = threads.get(threadId)
+      if (!source) {
+        throw new Error(`Thread not found: ${threadId}`)
+      }
+      if (runningThreads.has(threadId)) {
+        throw new Error(`Thread is running: ${threadId}`)
+      }
+      const now = Date.now()
+      const child: ThreadRecord = {
+        ...source,
+        id: nextId('thr'),
+        title: `${source.title} (fork)`,
+        createdAt: now,
+        updatedAt: now
+      }
+      threads.set(child.id, child)
+      const sourceTurns = transcriptTurnsByThread.get(threadId)
+      if (sourceTurns) {
+        const idx = assistantTurnId
+          ? sourceTurns.findIndex((t) => t.id === assistantTurnId)
+          : sourceTurns.length - 1
+        transcriptTurnsByThread.set(
+          child.id,
+          idx >= 0 ? sourceTurns.slice(0, idx + 1) : [...sourceTurns]
+        )
+      } else {
+        const sourceText = transcriptTextByThread.get(threadId)
+        if (sourceText !== undefined) {
+          transcriptTextByThread.set(child.id, sourceText)
+        }
+      }
+      forkedThreads.push({ sourceThreadId: threadId, assistantTurnId, threadId: child.id })
+      return child
+    },
     resolveApproval: (input) => {
       resolvedApprovals.push(input)
       return true
+    }
+  }
+
+  const runMockImport = (
+    projectId: string,
+    markdown: string,
+    sourcePath: string | null,
+    options?: {
+      title?: string
+      activate?: boolean
+      parentWorkItemId?: string | null
+      planId?: string | null
+    }
+  ): { result: PlanSyncResult; tasks: ParsedPlanTask[] } => {
+    const parsed = parsePlanMarkdown(markdown, {
+      sourcePath: sourcePath ?? undefined
+    })
+    let plan =
+      (options?.planId ? plans.get(options.planId) : undefined) ??
+      (sourcePath
+        ? Array.from(plans.values()).find(
+            (p) => p.projectId === projectId && p.sourcePath === sourcePath
+          )
+        : undefined)
+    if (!plan) {
+      plan = engine.createPlan({
+        projectId,
+        title: options?.title ?? parsed.title,
+        goal: parsed.goal,
+        status: options?.activate ? 'active' : 'draft',
+        sourcePath
+      })
+    } else {
+      plan =
+        engine.updatePlan?.(plan.id, {
+          title: options?.title ?? parsed.title,
+          goal: parsed.goal,
+          status: options?.activate ? 'active' : plan.status,
+          ...(sourcePath !== null ? { sourcePath } : {})
+        }) ?? plan
+    }
+
+    let addedTasks = 0
+    let updatedTasks = 0
+    let addedSteps = 0
+    const existingByPlan = Array.from(workItems.values()).filter((wi) => wi.planId === plan!.id)
+    for (let i = 0; i < parsed.tasks.length; i++) {
+      const task = parsed.tasks[i]
+      const existing = existingByPlan.find(
+        (wi) => (task.code && wi.code === task.code) || wi.title === task.title
+      )
+      if (existing) {
+        engine.updateWorkItem(existing.id, {
+          title: task.title,
+          status: task.status,
+          priority: task.priority
+        })
+        updatedTasks++
+      } else {
+        const meta: Record<string, unknown> = {}
+        if (options?.parentWorkItemId) {
+          meta.requirementWorkItemId = options.parentWorkItemId
+        }
+        const wi = engine.createWorkItem({
+          projectId,
+          planId: plan.id,
+          parentId: options?.parentWorkItemId ?? null,
+          code: task.code ?? undefined,
+          kind: 'task',
+          title: task.title,
+          descriptionMd: task.descriptionMd,
+          acceptanceMd: task.acceptanceMd,
+          status: task.status,
+          priority: task.priority,
+          moduleTag: task.moduleTag,
+          metaJson: JSON.stringify(meta),
+          sortOrder: i
+        })
+        addedTasks++
+        for (let s = 0; s < task.steps.length; s++) {
+          const step = task.steps[s]
+          engine.createWorkItemStep({
+            workItemId: wi.id,
+            title: step.title,
+            isDone: step.isDone,
+            sourceMarker: 'file_sync',
+            sourceLine: step.sourceLine,
+            sortOrder: s
+          })
+          addedSteps++
+        }
+      }
+    }
+
+    return {
+      tasks: parsed.tasks,
+      result: {
+        plan,
+        direction: 'file_to_db',
+        skipped: false,
+        contentHash: `mock-hash-${parsed.tasks.length}`,
+        addedTasks,
+        updatedTasks,
+        addedSteps,
+        updatedSteps: 0,
+        orphanedTaskIds: []
+      }
+    }
+  }
+
+  const importPlanFile: NonNullable<TeamOrchestratorOptions['importPlanFile']> = async (
+    projectId,
+    relPath,
+    options
+  ) => {
+    let content = ''
+    try {
+      content = readFileSync(join(projectRoot, relPath), 'utf8')
+    } catch {
+      content = ''
+    }
+    const { result, tasks } = runMockImport(projectId, content, relPath, options)
+    importPlanFileCalls.push({ projectId, relPath, options, tasks })
+    return result
+  }
+
+  const importPlanMarkdown: NonNullable<TeamOrchestratorOptions['importPlanMarkdown']> = async (
+    projectId,
+    bundle,
+    options
+  ) => {
+    const { result, tasks } = runMockImport(projectId, bundle.implMd, null, {
+      ...options,
+      title: bundle.title
+    })
+    importPlanMarkdownCalls.push({ projectId, bundle, options, tasks })
+    return result
+  }
+
+  const writePlanStepState: NonNullable<TeamOrchestratorOptions['writePlanStepState']> = async (
+    input
+  ): Promise<WriteStepStateResult> => {
+    writePlanStepStateCalls.push(input)
+    return {
+      updated: true,
+      matchedLine: input.sourceLine ?? 1,
+      contentHash: 'mock-step-hash'
     }
   }
 
@@ -458,6 +670,7 @@ export function createMockEngine(projectRoot: string): MockEngineHarness {
     threads,
     roles,
     setTranscriptReply: (threadId, text) => {
+      transcriptTurnsByThread.delete(threadId)
       transcriptTextByThread.set(threadId, text)
     },
     setThreadTurns: (threadId, nextTurns) => {
@@ -467,8 +680,15 @@ export function createMockEngine(projectRoot: string): MockEngineHarness {
       transcriptMetaByThread.set(threadId, meta)
     },
     clearedThreads,
+    forkedThreads,
     runningThreads,
-    stoppedThreads
+    stoppedThreads,
+    importPlanFileCalls,
+    importPlanMarkdownCalls,
+    writePlanStepStateCalls,
+    importPlanFile,
+    importPlanMarkdown,
+    writePlanStepState
   }
 }
 
@@ -633,6 +853,9 @@ export function createTriadService(
         return { updatedCount: outcomes.length, acceptPath: repo.acceptRelPath }
       }
     },
+    importPlanFile: harness.importPlanFile,
+    importPlanMarkdown: harness.importPlanMarkdown,
+    writePlanStepState: harness.writePlanStepState,
     commandRunner: async (_cwd, command, timeoutMs) => {
       commandCalls.push({ command, timeoutMs })
       const res = options.commandRunner?.(command) ?? { exitCode: 0, output: 'ok' }

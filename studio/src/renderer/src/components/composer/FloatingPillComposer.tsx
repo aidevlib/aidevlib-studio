@@ -33,6 +33,7 @@ import type {
 } from '@aidevlib/agent-chat-engine'
 import type { ProjectFileEntry } from '@shared/ipc-contract'
 import { getComposerDraftKey, useWorkbenchStore } from '@/store/workbench-store'
+import { useSlashCommandCatalog } from '@/store/slash-command-store'
 import { useTeamStore } from '@/store/team-store'
 import { useWorkStore } from '@/store/work-store'
 import { hasPrototypeExtension } from '@/extensions/studio-extension-registry'
@@ -56,6 +57,7 @@ import {
   SlashCommandChip,
   WORKFLOW_COMMAND_ALLOWED_FLAGS,
   extractFileMentionsFromDoc,
+  hasComposerTokens,
   isAllowedCommandFlag,
   parsePlainTextToComposerContent,
   parseWorkbenchCommandInput,
@@ -107,8 +109,8 @@ const WORKBENCH_SLASH_COMMANDS: readonly SlashCommandItem[] = [
   },
   {
     name: 'dev',
-    description: '默认由实施端在原生 Plan 模式出计划文件，核实后同会话直接实施，按需选择是否编写测试用例',
-    inputHint: '[--by=impl|--by=lead] [--auto] [补充要求，留空则自动读取当前对话]',
+    description: '一键多角色交付：自动识别对话是否已有定稿计划，分别进入冷读冻结（流程 A）或需求规划（流程 B）',
+    inputHint: '[--from-plan|--from-req] [--auto|--confirm] [--test|--no-test] [补充要求]',
     category: 'workbench',
     source: 'workbench'
   },
@@ -179,10 +181,14 @@ const QUICK_FLAG_OPTIONS: Readonly<
   do: [{ flag: '--plan', label: '--plan 先只读预检' }],
   fix: [{ flag: '--plan', label: '--plan 先只读定位' }],
   dev: [
-    { flag: '--by=impl', label: '--by=impl 实施出计划（默认）' },
-    { flag: '--by=lead', label: '--by=lead 主控出计划' },
-    { flag: '--auto', label: '--auto 测前自动开测' },
-    { flag: '--confirm', label: '--confirm 测前确认' }
+    { flag: '--from-plan', label: '--from-plan 按已有计划（流程 A）' },
+    { flag: '--from-req', label: '--from-req 按需求整理（流程 B）' },
+    { flag: '--auto', label: '--auto 自动推进（默认）' },
+    { flag: '--confirm', label: '--confirm 关键节点确认' },
+    { flag: '--test', label: '--test 安排测试角色' },
+    { flag: '--no-test', label: '--no-test 小改动仅冒烟' },
+    { flag: '--by=impl', label: '--by=impl 实施出计划' },
+    { flag: '--by=lead', label: '--by=lead 主控出计划' }
   ],
   team: [
     { flag: '--auto', label: '--auto 全自动' },
@@ -222,6 +228,12 @@ function toggleWorkflowFlagInPlainText(plain: string, command: string, flag: str
     nextFlags = [...activeFlags]
     if (flagLower === '--auto' || flagLower === '--confirm') {
       nextFlags = nextFlags.filter((f) => f !== '--auto' && f !== '--confirm')
+    }
+    if (flagLower === '--from-plan' || flagLower === '--from-req') {
+      nextFlags = nextFlags.filter((f) => f !== '--from-plan' && f !== '--from-req')
+    }
+    if (flagLower === '--test' || flagLower === '--no-test') {
+      nextFlags = nextFlags.filter((f) => f !== '--test' && f !== '--no-test')
     }
     if (flagLower === '--by=lead' || flagLower === '--by=impl') {
       nextFlags = nextFlags.filter((f) => f !== '--by=lead' && f !== '--by=impl')
@@ -379,9 +391,13 @@ export function FloatingPillComposer({
       if ((parsed.command === 'do' || parsed.command === 'fix') && parsed.preflight) {
         activeFlags.add('--plan')
       } else if (parsed.command === 'dev') {
+        if (parsed.flow === 'from_plan') activeFlags.add('--from-plan')
+        if (parsed.flow === 'from_req') activeFlags.add('--from-req')
         if (parsed.plannerRole === 'coordinator') activeFlags.add('--by=lead')
         if (parsed.plannerRole === 'implementer') activeFlags.add('--by=impl')
         if (parsed.executionMode) activeFlags.add(`--${parsed.executionMode}`)
+        if (parsed.testPolicy === 'tester') activeFlags.add('--test')
+        if (parsed.testPolicy === 'smoke_only') activeFlags.add('--no-test')
       } else if (parsed.command === 'team') {
         if (parsed.executionMode) activeFlags.add(`--${parsed.executionMode}`)
         if (parsed.costProfile) activeFlags.add(`--${parsed.costProfile}`)
@@ -406,8 +422,11 @@ export function FloatingPillComposer({
   const [mentionResults, setMentionResults] = useState<ProjectFileEntry[]>([])
   const [mentionIndex, setMentionIndex] = useState(0)
 
-  // / slash command & skills state
-  const [cliCommands, setCliCommands] = useState<SlashCommandItem[]>([])
+  // / slash command & skills state (shared with read-only user bubbles via slash-command-store)
+  const { cliCommands, knownCategories: knownCommandCategories } = useSlashCommandCatalog(
+    provider,
+    activeProject?.rootPath
+  )
   const [slashQuery, setSlashQuery] = useState<string | null>(null)
   const [slashIndex, setSlashIndex] = useState(0)
 
@@ -419,22 +438,6 @@ export function FloatingPillComposer({
   const draftKeyRef = useRef(draftKey)
   const isHydratingDraftRef = useRef(false)
   const lastAppliedSeedNonceRef = useRef<number>(composerDraftSeed?.nonce ?? 0)
-
-  // Load real CLI slash commands & local/project skills whenever provider or project changes
-  useEffect(() => {
-    let cancelled = false
-    void window.workbenchApi
-      .listSlashCommands(provider, activeProject?.rootPath)
-      .then((items) => {
-        if (!cancelled) setCliCommands(items)
-      })
-      .catch(() => {
-        if (!cancelled) setCliCommands([])
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [provider, activeProject?.rootPath])
 
   const allSlashCommands = useMemo<SlashCommandItem[]>(() => {
     const seen = new Set<string>()
@@ -483,21 +486,6 @@ export function FloatingPillComposer({
       })
   }, [allSlashCommands, slashQuery])
 
-  const knownCommandCategories = useMemo(() => {
-    const map = new Map<string, SlashCommandCategory>()
-    for (const wb of WORKBENCH_SLASH_COMMANDS) {
-      map.set(wb.name.toLowerCase(), 'workbench')
-    }
-    map.set('proto', 'workbench')
-    for (const item of cliCommands) {
-      map.set(
-        item.name.toLowerCase(),
-        item.category === 'skill' ? 'skill' : 'agent'
-      )
-    }
-    return map
-  }, [cliCommands])
-
   // Keep latest interactive state in a ref so TipTap's handleKeyDown never reads stale closures
   const keyStateRef = useRef({
     isRunning,
@@ -519,7 +507,7 @@ export function FloatingPillComposer({
   const placeholderText = `给 ${PROVIDER_DISPLAY_NAMES[provider]} 发消息`
 
   const editor = useEditor({
-    content: parsePlainTextToComposerContent(currentDraft?.text ?? ''),
+    content: parsePlainTextToComposerContent(currentDraft?.text ?? '', knownCommandCategories),
     extensions: [
       StarterKit.configure({
         heading: false,
@@ -621,17 +609,20 @@ export function FloatingPillComposer({
       const paraStart = $from.start()
       const beforeInPara = ed.state.doc.textBetween(paraStart, from, '\n', '\ufffc')
 
-      // Live auto-format leading `/command ` and consecutive workflow flags `<flag> `
-      if (empty && !ed.view.composing && paraStart === 1) {
-        const autoCmdMatch = /^\/([a-zA-Z0-9:_-]+)\s$/.exec(beforeInPara)
-        if (autoCmdMatch?.[1]) {
-          const cmdName = autoCmdMatch[1]
+      // Live auto-format leading or inline known `/command ` and leading workflow flags `<flag> `
+      if (empty && !ed.view.composing) {
+        const autoCmdMatch =
+          /(?:^|[\s\ufffc(（[【「『《"'`,，。；;：！!？?、])(\/([a-zA-Z0-9:_-]+)\s)$/.exec(
+            beforeInPara
+          )
+        if (autoCmdMatch?.[1] && autoCmdMatch[2]) {
+          const cmdName = autoCmdMatch[2]
           const category = resolveSlashCommandCategory(
             cmdName,
             keyStateRef.current.knownCommandCategories
           )
           if (category) {
-            const replaceFrom = from - autoCmdMatch[0].length
+            const replaceFrom = from - autoCmdMatch[1].length
             setSlashQuery(null)
             ed.chain()
               .deleteRange({ from: replaceFrom, to: from })
@@ -644,25 +635,27 @@ export function FloatingPillComposer({
           }
         }
 
-        const firstNode = ed.state.doc.firstChild?.firstChild
-        if (firstNode?.type.name === 'slashCommandChip') {
-          const activeCmd = String(firstNode.attrs.name ?? '').toLowerCase()
-          if (activeCmd in WORKFLOW_COMMAND_ALLOWED_FLAGS) {
-            const afterChipsMatch = /^(?:\ufffc\s*)+([^\s\ufffc]+)\s$/.exec(beforeInPara)
-            if (afterChipsMatch?.[1] && isAllowedCommandFlag(activeCmd, afterChipsMatch[1])) {
-              const flagToken = afterChipsMatch[1].toLowerCase()
-              const replaceFrom = from - afterChipsMatch[1].length - 1
-              ed.chain()
-                .deleteRange({ from: replaceFrom, to: from })
-                .insertContent([
-                  {
-                    type: 'commandFlagChip',
-                    attrs: { flag: flagToken, command: activeCmd }
-                  },
-                  { type: 'text', text: ' ' }
-                ])
-                .run()
-              return
+        if (paraStart === 1) {
+          const firstNode = ed.state.doc.firstChild?.firstChild
+          if (firstNode?.type.name === 'slashCommandChip') {
+            const activeCmd = String(firstNode.attrs.name ?? '').toLowerCase()
+            if (activeCmd in WORKFLOW_COMMAND_ALLOWED_FLAGS) {
+              const afterChipsMatch = /^(?:\ufffc\s*)+([^\s\ufffc]+)\s$/.exec(beforeInPara)
+              if (afterChipsMatch?.[1] && isAllowedCommandFlag(activeCmd, afterChipsMatch[1])) {
+                const flagToken = afterChipsMatch[1].toLowerCase()
+                const replaceFrom = from - afterChipsMatch[1].length - 1
+                ed.chain()
+                  .deleteRange({ from: replaceFrom, to: from })
+                  .insertContent([
+                    {
+                      type: 'commandFlagChip',
+                      attrs: { flag: flagToken, command: activeCmd }
+                    },
+                    { type: 'text', text: ' ' }
+                  ])
+                  .run()
+                return
+              }
             }
           }
         }
@@ -728,6 +721,31 @@ export function FloatingPillComposer({
       }
     }
   }, [draftKey, editor, hasText])
+
+  // Re-hydrate unfocused draft chips once async project/user skills finish loading
+  useEffect(() => {
+    if (!editor || editor.isDestroyed || editor.isFocused || editor.view.composing) return
+    const currentText = serializeComposerDocToText(editor.state.doc)
+    if (!currentText.includes('/')) return
+    let currentChipCount = 0
+    editor.state.doc.descendants((node) => {
+      if (node.type.name === 'slashCommandChip') currentChipCount += 1
+    })
+    const parsed = parsePlainTextToComposerContent(currentText, knownCommandCategories)
+    const nextChipCount = parsed.content.reduce(
+      (sum, para) =>
+        sum + (para.content ?? []).filter((n) => n.type === 'slashCommandChip').length,
+      0
+    )
+    if (nextChipCount > currentChipCount) {
+      isHydratingDraftRef.current = true
+      try {
+        editor.commands.setContent(parsed, { emitUpdate: false })
+      } finally {
+        isHydratingDraftRef.current = false
+      }
+    }
+  }, [editor, knownCommandCategories])
 
   // Apply newly seeded draft (e.g. from prompt suggestion, reuse button, or file viewer @ button)
   useEffect(() => {
@@ -968,19 +986,14 @@ export function FloatingPillComposer({
   const insertPastedPlainText = useCallback(
     (pastedText: string) => {
       if (!editor || !pastedText) return
-      if (
-        /^\/(?:do|fix|dev|team|spec|log|clear|proto)(?:\s|$)/i.test(pastedText.trim()) ||
-        /(?:^|\s)@[^\s@]+\//.test(pastedText)
-      ) {
-        const currentText = serializeComposerDocToText(editor.state.doc).trim()
-        if (!currentText) {
-          editor.commands.setContent(
-            parsePlainTextToComposerContent(
-              pastedText,
-              keyStateRef.current.knownCommandCategories
-            ),
-            { emitUpdate: true }
-          )
+      const currentText = serializeComposerDocToText(editor.state.doc).trim()
+      if (!currentText) {
+        const parsed = parsePlainTextToComposerContent(
+          pastedText,
+          keyStateRef.current.knownCommandCategories
+        )
+        if (hasComposerTokens(parsed)) {
+          editor.commands.setContent(parsed, { emitUpdate: true })
           editor.commands.focus('end')
           return
         }
@@ -1139,14 +1152,20 @@ export function FloatingPillComposer({
             projectId: targetProjectId,
             sourceThreadId: resolvedThreadId,
             supplement: parsedCommand.supplement,
+            ...(parsedCommand.flow ? { flow: parsedCommand.flow } : {}),
             ...(parsedCommand.plannerRole ? { plannerRole: parsedCommand.plannerRole } : {}),
             ...(parsedCommand.executionMode ? { executionMode: parsedCommand.executionMode } : {}),
+            ...(parsedCommand.testPolicy ? { testPolicy: parsedCommand.testPolicy } : {}),
             preferredProvider: provider,
             preferredModelId: modelId,
             preferredEffort: effort
           })
-          const plannerLabel = run.guidedPlannerRole === 'implementer' ? '实施角色' : '主控角色'
-          showToast(`已由${plannerLabel}接管并在原生 Plan 模式下生成实施计划…`, 'success')
+          if (run.guidedFlow === 'from_plan') {
+            showToast('已识别对话定稿计划（流程 A），正在同步项目管理并启动实施端冷读…', 'success')
+          } else {
+            const plannerLabel = run.guidedPlannerRole === 'implementer' ? '实施角色' : '主控角色'
+            showToast(`已启动需求规划流程（流程 B），由${plannerLabel}制定实施计划…`, 'success')
+          }
           onAfterSend?.()
         } catch (err) {
           showToast(err instanceof Error ? err.message : '启动 /dev 规划失败', 'error')
@@ -1853,23 +1872,18 @@ export function FloatingPillComposer({
             return
           }
 
-          if (
-            pastedText &&
-            editor &&
-            (/^\/(?:do|fix|dev|team|spec|log|clear|proto)(?:\s|$)/i.test(pastedText.trim()) ||
-              /(?:^|\s)@[^\s@]+\//.test(pastedText))
-          ) {
+          if (pastedText && editor) {
             const currentText = serializeComposerDocToText(editor.state.doc).trim()
             if (!currentText) {
-              e.preventDefault()
-              editor.commands.setContent(
-                parsePlainTextToComposerContent(
-                  pastedText,
-                  keyStateRef.current.knownCommandCategories
-                ),
-                { emitUpdate: true }
+              const parsed = parsePlainTextToComposerContent(
+                pastedText,
+                keyStateRef.current.knownCommandCategories
               )
-              editor.commands.focus('end')
+              if (hasComposerTokens(parsed)) {
+                e.preventDefault()
+                editor.commands.setContent(parsed, { emitUpdate: true })
+                editor.commands.focus('end')
+              }
             }
           }
         }}

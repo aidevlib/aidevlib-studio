@@ -23,7 +23,7 @@ import {
   getWorkingDiffStats
 } from './services/git-lite-service'
 import { PlanFileSyncService, type PlanSyncRepository } from './services/plan-file-sync'
-import { importPlanFileWithSync } from './services/plan-import-bridge'
+import { importPlanFileWithSync, importPlanMarkdownWithSync } from './services/plan-import-bridge'
 import { PmWorkflowService } from './services/pm-workflow-service'
 import { TaskExecutionService } from './services/task-execution-service'
 import { TeamCollabStore } from './services/team-collab-store'
@@ -404,6 +404,44 @@ void app.whenReady().then(() => {
       getWorkingDiffPatch
     },
     planSyncService,
+    importPlanFile: (projectId, relPath, options) => {
+      if (!engine || !planSyncService) {
+        return Promise.reject(new Error('Workbench services not initialized'))
+      }
+      return importPlanFileWithSync(
+        {
+          engine,
+          planSyncService,
+          emitWorkEvent,
+          emitPmEvent
+        },
+        projectId,
+        relPath,
+        options
+      )
+    },
+    importPlanMarkdown: (projectId, bundle, options) => {
+      if (!engine || !planSyncService) {
+        return Promise.reject(new Error('Workbench services not initialized'))
+      }
+      return importPlanMarkdownWithSync(
+        {
+          engine,
+          planSyncService,
+          emitWorkEvent,
+          emitPmEvent
+        },
+        projectId,
+        bundle,
+        options
+      )
+    },
+    writePlanStepState: (input) => {
+      if (!planSyncService) {
+        return Promise.reject(new Error('Workbench services not initialized'))
+      }
+      return planSyncService.writeStepStateToFile(input)
+    },
     onTeamEvent: emitTeamEvent,
     onWorkEvent: emitWorkEvent,
     onPmEvent: emitPmEvent,

@@ -1,0 +1,30 @@
+{
+  "source": "claude-agent-sdk@0.3.346 sdk-tools.d.ts (unverified live CLI)",
+  "exitPlanInline": {
+    "toolName": "ExitPlanMode",
+    "input": {
+      "plan": "# 实施计划\n\n## 步骤\n- [ ] 修改 `src/a.ts`\n- [ ] 验证构建",
+      "filePath": "/tmp/claude-plan.md"
+    }
+  },
+  "exitPlanFileOnly": {
+    "toolName": "ExitPlanMode",
+    "input": {
+      "planFilePath": ".coding/plans/claude-draft.md"
+    }
+  },
+  "todoWrite": {
+    "toolName": "TodoWrite",
+    "input": {
+      "todos": [
+        { "content": "阅读现有适配器代码", "status": "completed", "activeForm": "正在阅读现有适配器代码" },
+        { "content": "实现原生计划捕获", "status": "in_progress", "activeForm": "正在实现原生计划捕获" },
+        { "content": "补充单元测试", "status": "pending", "activeForm": "准备补充单元测试" }
+      ]
+    }
+  },
+  "unknownTool": {
+    "toolName": "Read",
+    "input": { "file_path": "/src/index.ts" }
+  }
+}

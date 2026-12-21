@@ -10,6 +10,7 @@ import {
   parsePlanBundle,
   parsePlanMarkdown,
   resolveInRepo,
+  type ParsedPlanDocument,
   type ParsedPlanTask,
   type PlanTaskPriority,
   type PlanTaskStatus
@@ -56,6 +57,7 @@ export interface PlanSyncWorkItemRecord {
   id: string
   projectId: string
   planId: string | null
+  parentId?: string | null
   code: string
   kind: WorkItemKind
   title: string
@@ -94,6 +96,7 @@ export interface UpdatePlanPatch {
 export interface CreateWorkItemInput {
   projectId: string
   planId?: string | null
+  parentId?: string | null
   code?: string
   kind: WorkItemKind
   title: string
@@ -170,11 +173,14 @@ export interface PlanFileSyncServiceOptions {
 export interface ImportPlanOptions {
   code?: string
   title?: string
+  parentWorkItemId?: string | null
+  planId?: string | null
 }
 
 export interface SyncPlanFromFileOptions {
   force?: boolean
   ignoreSelfWriteCache?: boolean
+  parentWorkItemId?: string | null
 }
 
 export interface PlanSyncResult {
@@ -246,12 +252,16 @@ function normalizeRelPath(relPath: string): string {
 
 function buildTaskMetaJson(
   parsedTask: ParsedPlanTask,
-  existingMeta?: Record<string, unknown>
+  existingMeta?: Record<string, unknown>,
+  parentWorkItemId?: string | null
 ): { metaJson: string; changed: boolean } {
   const base: Record<string, unknown> = existingMeta ? { ...existingMeta } : {}
   const prevSerialized = existingMeta ? JSON.stringify(existingMeta) : ''
 
   base.sourceLine = parsedTask.sourceLine
+  if (parentWorkItemId && !base.requirementWorkItemId) {
+    base.requirementWorkItemId = parentWorkItemId
+  }
   const trimmedCode = parsedTask.code?.trim()
   if (trimmedCode) {
     base.sourceCode = trimmedCode
@@ -616,38 +626,36 @@ export class PlanFileSyncService {
   }
 
   /**
-   * Imports a repository-relative Markdown plan file into SQLite.
-   * If a plan is already bound to `relPath`, delegates to incremental `syncPlanFromFile`
-   * so re-imports never duplicate or delete existing tasks.
+   * Shared core importer for both file-backed (`importPlanFromFile`) and in-memory (`importPlanFromMarkdown`,
+   * `db_only` mode) plans: handles code deduplication, task/step creation, `parentWorkItemId` linkage,
+   * and incremental sync when an existing plan is already present.
    */
-  async importPlanFromFile(
+  async importParsedPlan(
     projectId: string,
-    relPath: string,
-    options: ImportPlanOptions = {}
-  ): Promise<PlanSyncResult> {
-    const project = await this.repo.getProject(projectId)
-    if (!project) {
-      throw new Error(`Project not found: ${projectId}`)
+    parsed: ParsedPlanDocument,
+    options: {
+      sourcePath: string | null
+      code?: string
+      title?: string
+      parentWorkItemId?: string | null
+      planId?: string | null
     }
-
-    const requestedRel = normalizeRelPath(relPath)
-    resolveInRepo(project.rootPath, requestedRel)
-
-    const parsed = await parsePlanBundle(project.rootPath, requestedRel)
-    const canonicalRel = normalizeRelPath(parsed.sourcePath ?? requestedRel)
-    resolveInRepo(project.rootPath, canonicalRel)
-
+  ): Promise<PlanSyncResult> {
     const existingPlan =
-      (await this.repo.getPlanBySourcePath(projectId, canonicalRel)) ??
-      (canonicalRel !== requestedRel
-        ? await this.repo.getPlanBySourcePath(projectId, requestedRel)
+      (options.planId ? await this.repo.getPlan(options.planId) : null) ??
+      (options.sourcePath
+        ? await this.repo.getPlanBySourcePath(projectId, options.sourcePath)
         : null)
+
     if (existingPlan) {
-      return this.syncPlanFromFile(projectId, existingPlan.id, { force: true })
+      return this.syncParsedPlanIntoExisting(projectId, existingPlan, parsed, parsed.contentHash, {
+        parentWorkItemId: options.parentWorkItemId,
+        sourcePath: options.sourcePath,
+        title: options.title
+      })
     }
 
     const now = Date.now()
-
     const existingPlans = await this.repo.listPlans(projectId)
     const desiredCode = options.code?.trim() || parsed.suggestedCode
     const uniqueCode = dedupeCode(
@@ -661,7 +669,7 @@ export class PlanFileSyncService {
       title: options.title?.trim() || parsed.title,
       goal: parsed.goal,
       status: inferInitialPlanStatus(parsed.frontmatter.status, parsed.tasks),
-      sourcePath: canonicalRel,
+      sourcePath: options.sourcePath,
       contentHash: parsed.contentHash,
       lastSyncedAt: now,
       sortOrder: existingPlans.length
@@ -684,10 +692,11 @@ export class PlanFileSyncService {
         usedTaskCodes.add(taskCode.toUpperCase())
       }
 
-      const { metaJson } = buildTaskMetaJson(task)
+      const { metaJson } = buildTaskMetaJson(task, undefined, options.parentWorkItemId)
       const createdItem = await this.repo.createWorkItem({
         projectId,
         planId: plan.id,
+        ...(options.parentWorkItemId ? { parentId: options.parentWorkItemId } : {}),
         ...(taskCode ? { code: taskCode } : {}),
         kind: 'task',
         title: task.title,
@@ -728,6 +737,380 @@ export class PlanFileSyncService {
       addedSteps,
       updatedSteps: 0,
       orphanedTaskIds: []
+    }
+  }
+
+  /**
+   * Imports a repository-relative Markdown plan file into SQLite.
+   * If a plan is already bound to `relPath`, delegates to incremental sync
+   * so re-imports never duplicate or delete existing tasks.
+   */
+  async importPlanFromFile(
+    projectId: string,
+    relPath: string,
+    options: ImportPlanOptions = {}
+  ): Promise<PlanSyncResult> {
+    const project = await this.repo.getProject(projectId)
+    if (!project) {
+      throw new Error(`Project not found: ${projectId}`)
+    }
+
+    const requestedRel = normalizeRelPath(relPath)
+    resolveInRepo(project.rootPath, requestedRel)
+
+    const parsed = await parsePlanBundle(project.rootPath, requestedRel)
+    const canonicalRel = normalizeRelPath(parsed.sourcePath ?? requestedRel)
+    resolveInRepo(project.rootPath, canonicalRel)
+
+    const existingPlan =
+      (options.planId ? await this.repo.getPlan(options.planId) : null) ??
+      (await this.repo.getPlanBySourcePath(projectId, canonicalRel)) ??
+      (canonicalRel !== requestedRel
+        ? await this.repo.getPlanBySourcePath(projectId, requestedRel)
+        : null)
+    if (existingPlan) {
+      return this.syncParsedPlanIntoExisting(projectId, existingPlan, parsed, parsed.contentHash, {
+        parentWorkItemId: options.parentWorkItemId,
+        sourcePath: canonicalRel,
+        title: options.title
+      })
+    }
+
+    return this.importParsedPlan(projectId, parsed, {
+      sourcePath: canonicalRel,
+      code: options.code,
+      title: options.title,
+      parentWorkItemId: options.parentWorkItemId,
+      planId: options.planId
+    })
+  }
+
+  /**
+   * Imports an in-memory Markdown plan (used by `db_only` storage mode without writing files).
+   * Uses the exact same task/step parsing, deduplication, and incremental sync rules as file mode.
+   */
+  async importPlanFromMarkdown(
+    projectId: string,
+    bundle: { specMd?: string; implMd: string; acceptMd?: string | null; title?: string },
+    options: ImportPlanOptions = {}
+  ): Promise<PlanSyncResult> {
+    const project = await this.repo.getProject(projectId)
+    if (!project) {
+      throw new Error(`Project not found: ${projectId}`)
+    }
+    const parsed = parsePlanMarkdown(bundle.implMd)
+    return this.importParsedPlan(projectId, parsed, {
+      sourcePath: null,
+      code: options.code,
+      title: options.title ?? bundle.title,
+      parentWorkItemId: options.parentWorkItemId,
+      planId: options.planId
+    })
+  }
+
+  private async syncParsedPlanIntoExisting(
+    projectId: string,
+    plan: PlanSyncPlanRecord,
+    parsed: ParsedPlanDocument,
+    contentHash: string,
+    options: { parentWorkItemId?: string | null; sourcePath?: string | null; title?: string } = {}
+  ): Promise<PlanSyncResult> {
+    const planId = plan.id
+    const allPlanItems = await this.repo.listWorkItemsByPlan(projectId, planId)
+    const existingItems = allPlanItems.filter((item) => {
+      if (options.parentWorkItemId && item.id === options.parentWorkItemId) return false
+      const meta = parseMetaJson(item.metaJson)
+      if (meta.isRequirementCard === true) return false
+      return true
+    })
+    const projectItems = (await this.repo.listWorkItemsByProject?.(projectId)) ?? allPlanItems
+
+    const existingByCode = new Map<string, PlanSyncWorkItemRecord>()
+    const existingByTitle = new Map<string, PlanSyncWorkItemRecord[]>()
+    const usedCodes = new Set<string>()
+
+    for (const item of projectItems) {
+      const codeKey = item.code.trim().toUpperCase()
+      if (codeKey) {
+        usedCodes.add(codeKey)
+      }
+    }
+
+    for (const item of existingItems) {
+      const codeKey = item.code.trim().toUpperCase()
+      if (codeKey) {
+        existingByCode.set(codeKey, item)
+        usedCodes.add(codeKey)
+      }
+      const sourceCodeKey = getSourceCodeFromMeta(item.metaJson)?.toUpperCase()
+      if (sourceCodeKey && !existingByCode.has(sourceCodeKey)) {
+        existingByCode.set(sourceCodeKey, item)
+      }
+      const titleKey = normalizeTitleForMatch(item.title)
+      if (titleKey) {
+        const list = existingByTitle.get(titleKey) ?? []
+        list.push(item)
+        existingByTitle.set(titleKey, list)
+      }
+    }
+
+    const matchedExistingIds = new Set<string>()
+    let addedTasks = 0
+    let updatedTasks = 0
+    let addedSteps = 0
+    let updatedSteps = 0
+    let nextTaskSortOrder = existingItems.reduce(
+      (max, item) => Math.max(max, item.sortOrder + 1),
+      existingItems.length
+    )
+
+    for (const parsedTask of parsed.tasks) {
+      let existingMatch: PlanSyncWorkItemRecord | undefined
+
+      if (parsedTask.code) {
+        const byCode = existingByCode.get(parsedTask.code.trim().toUpperCase())
+        if (byCode && !matchedExistingIds.has(byCode.id)) {
+          existingMatch = byCode
+        }
+      }
+
+      if (!existingMatch) {
+        const titleKey = normalizeTitleForMatch(parsedTask.title)
+        const candidates = titleKey ? existingByTitle.get(titleKey) : undefined
+        if (candidates) {
+          existingMatch = candidates.find((c) => !matchedExistingIds.has(c.id))
+        }
+      }
+
+      if (existingMatch) {
+        matchedExistingIds.add(existingMatch.id)
+        const existingSteps = existingMatch.steps ?? []
+        const matchedStepIds = new Set<string>()
+        const stepStatesAfterSync = new Map<string, boolean>(
+          existingSteps.map((s) => [s.id, s.isDone])
+        )
+
+        let itemStepDoneChanged = false
+        let itemAddedSteps = 0
+        let itemHasInProgressStep = false
+        let nextStepSortOrder = existingSteps.reduce(
+          (max, step) => Math.max(max, step.sortOrder + 1),
+          existingSteps.length
+        )
+
+        for (const parsedStep of parsedTask.steps) {
+          if (parsedStep.isInProgress) {
+            itemHasInProgressStep = true
+          }
+
+          const parsedStepNorm = normalizeTitleForMatch(parsedStep.title)
+
+          let matchedStep = existingSteps.find(
+            (s) =>
+              !matchedStepIds.has(s.id) &&
+              s.sourceLine === parsedStep.sourceLine &&
+              normalizeTitleForMatch(s.title) === parsedStepNorm
+          )
+
+          if (!matchedStep && parsedStepNorm) {
+            matchedStep = existingSteps.find(
+              (s) => !matchedStepIds.has(s.id) && normalizeTitleForMatch(s.title) === parsedStepNorm
+            )
+          }
+
+          if (!matchedStep && parsedStepNorm.length >= 6) {
+            const fuzzyCandidates = existingSteps.filter((s) => {
+              if (matchedStepIds.has(s.id)) return false
+              const existingNorm = normalizeTitleForMatch(s.title)
+              return (
+                existingNorm.length >= 6 &&
+                (existingNorm.includes(parsedStepNorm) || parsedStepNorm.includes(existingNorm))
+              )
+            })
+            if (fuzzyCandidates.length === 1) {
+              matchedStep = fuzzyCandidates[0]
+            }
+          }
+
+          if (matchedStep) {
+            matchedStepIds.add(matchedStep.id)
+            const patch: UpdateWorkItemStepPatch = {}
+            if (parsedStep.hasCheckbox && matchedStep.isDone !== parsedStep.isDone) {
+              patch.isDone = parsedStep.isDone
+              patch.sourceMarker = 'file_sync'
+              stepStatesAfterSync.set(matchedStep.id, parsedStep.isDone)
+              itemStepDoneChanged = true
+            }
+            if (matchedStep.sourceLine !== parsedStep.sourceLine) {
+              patch.sourceLine = parsedStep.sourceLine
+            }
+            if (Object.keys(patch).length > 0) {
+              await this.repo.updateWorkItemStep(matchedStep.id, patch)
+              updatedSteps += 1
+            }
+          } else {
+            const createdStep = await this.repo.createWorkItemStep({
+              workItemId: existingMatch.id,
+              title: parsedStep.title,
+              isDone: parsedStep.isDone,
+              sourceMarker: 'file_sync',
+              sourceLine: parsedStep.sourceLine,
+              sortOrder: nextStepSortOrder++
+            })
+            matchedStepIds.add(createdStep.id)
+            stepStatesAfterSync.set(createdStep.id, parsedStep.isDone)
+            addedSteps += 1
+            itemAddedSteps += 1
+          }
+        }
+
+        // Prepare incremental work item update (never overwrites existing parentId)
+        const itemPatch: UpdateWorkItemPatch = {}
+        const existingMeta = parseMetaJson(existingMatch.metaJson)
+        const { metaJson, changed: metaChanged } = buildTaskMetaJson(parsedTask, existingMeta)
+        if (metaChanged) {
+          itemPatch.metaJson = metaJson
+        }
+
+        if (parsedTask.title && existingMatch.title !== parsedTask.title) {
+          itemPatch.title = parsedTask.title
+        }
+        if (parsedTask.descriptionMd && existingMatch.descriptionMd !== parsedTask.descriptionMd) {
+          itemPatch.descriptionMd = parsedTask.descriptionMd
+        }
+        if (parsedTask.acceptanceMd && existingMatch.acceptanceMd !== parsedTask.acceptanceMd) {
+          itemPatch.acceptanceMd = parsedTask.acceptanceMd
+        }
+
+        const totalSteps = stepStatesAfterSync.size
+        let doneSteps = 0
+        for (const done of stepStatesAfterSync.values()) {
+          if (done) doneSteps += 1
+        }
+
+        let inferredStatus: PlanTaskStatus
+        if (totalSteps > 0) {
+          if (doneSteps === totalSteps) {
+            inferredStatus = 'done'
+          } else if (doneSteps > 0 || itemHasInProgressStep) {
+            inferredStatus = 'in_progress'
+          } else {
+            inferredStatus = 'todo'
+          }
+        } else {
+          inferredStatus = parsedTask.status
+        }
+
+        const shouldUpdateStatus =
+          inferredStatus !== existingMatch.status &&
+          (itemStepDoneChanged ||
+            itemAddedSteps > 0 ||
+            itemHasInProgressStep ||
+            existingMatch.status === 'todo' ||
+            existingMatch.status === 'planning' ||
+            (existingMatch.status === 'in_progress' && inferredStatus === 'done') ||
+            (existingMatch.status === 'done' && inferredStatus !== 'done'))
+
+        if (shouldUpdateStatus) {
+          itemPatch.status = inferredStatus
+        }
+
+        if (Object.keys(itemPatch).length > 0) {
+          await this.repo.updateWorkItem(existingMatch.id, itemPatch)
+          updatedTasks += 1
+        }
+      } else {
+        // New task added in Markdown -> append without touching existing tasks
+        let taskCode: string | undefined
+        if (parsedTask.code) {
+          taskCode = dedupeCode(parsedTask.code, usedCodes)
+          usedCodes.add(taskCode.toUpperCase())
+        }
+
+        const { metaJson: newMetaJson } = buildTaskMetaJson(
+          parsedTask,
+          undefined,
+          options.parentWorkItemId
+        )
+        const createdItem = await this.repo.createWorkItem({
+          projectId,
+          planId,
+          ...(options.parentWorkItemId ? { parentId: options.parentWorkItemId } : {}),
+          ...(taskCode ? { code: taskCode } : {}),
+          kind: 'task',
+          title: parsedTask.title,
+          descriptionMd: parsedTask.descriptionMd,
+          acceptanceMd: parsedTask.acceptanceMd,
+          status: parsedTask.status,
+          priority: parsedTask.priority,
+          moduleTag: parsedTask.moduleTag,
+          metaJson: newMetaJson,
+          sortOrder: nextTaskSortOrder++
+        })
+        usedCodes.add(createdItem.code.toUpperCase())
+        addedTasks += 1
+
+        for (let si = 0; si < parsedTask.steps.length; si++) {
+          const step = parsedTask.steps[si]!
+          await this.repo.createWorkItemStep({
+            workItemId: createdItem.id,
+            title: step.title,
+            isDone: step.isDone,
+            sourceMarker: 'file_sync',
+            sourceLine: step.sourceLine,
+            sortOrder: si
+          })
+          addedSteps += 1
+        }
+      }
+    }
+
+    // NEVER silently delete tasks missing from Markdown; mark orphaned hint in metaJson only
+    const orphanedTaskIds: string[] = []
+    for (const existing of existingItems) {
+      if (matchedExistingIds.has(existing.id)) continue
+      orphanedTaskIds.push(existing.id)
+      const meta = parseMetaJson(existing.metaJson)
+      if (meta.orphaned !== true) {
+        meta.orphaned = true
+        await this.repo.updateWorkItem(existing.id, { metaJson: JSON.stringify(meta) })
+      }
+    }
+
+    const now = Date.now()
+    const planPatch: UpdatePlanPatch = {
+      contentHash,
+      lastSyncedAt: now
+    }
+    if (options.sourcePath && !plan.sourcePath) {
+      planPatch.sourcePath = options.sourcePath
+    }
+    if (options.title?.trim() && plan.title !== options.title.trim()) {
+      planPatch.title = options.title.trim()
+    } else if (!plan.title.trim() && parsed.title.trim()) {
+      planPatch.title = parsed.title.trim()
+    }
+    if (!plan.goal.trim() && parsed.goal.trim()) {
+      planPatch.goal = parsed.goal.trim()
+    }
+
+    const updatedPlan = (await this.repo.updatePlan(planId, planPatch)) ?? {
+      ...plan,
+      ...planPatch
+    }
+
+    this.onSynced?.({ projectId, planId, direction: 'file_to_db' })
+
+    return {
+      plan: updatedPlan,
+      direction: 'file_to_db',
+      skipped: false,
+      contentHash,
+      addedTasks,
+      updatedTasks,
+      addedSteps,
+      updatedSteps,
+      orphanedTaskIds
     }
   }
 
@@ -826,289 +1209,9 @@ export class PlanFileSyncService {
     }
 
     const parsed = parsePlanMarkdown(markdown, { sourcePath: normalizedRel })
-    const existingItems = await this.repo.listWorkItemsByPlan(projectId, planId)
-    const projectItems = (await this.repo.listWorkItemsByProject?.(projectId)) ?? existingItems
-
-    const existingByCode = new Map<string, PlanSyncWorkItemRecord>()
-    const existingByTitle = new Map<string, PlanSyncWorkItemRecord[]>()
-    const usedCodes = new Set<string>()
-
-    for (const item of projectItems) {
-      const codeKey = item.code.trim().toUpperCase()
-      if (codeKey) {
-        usedCodes.add(codeKey)
-      }
-    }
-
-    for (const item of existingItems) {
-      const codeKey = item.code.trim().toUpperCase()
-      if (codeKey) {
-        existingByCode.set(codeKey, item)
-        usedCodes.add(codeKey)
-      }
-      const sourceCodeKey = getSourceCodeFromMeta(item.metaJson)?.toUpperCase()
-      if (sourceCodeKey && !existingByCode.has(sourceCodeKey)) {
-        existingByCode.set(sourceCodeKey, item)
-      }
-      const titleKey = normalizeTitleForMatch(item.title)
-      if (titleKey) {
-        const list = existingByTitle.get(titleKey) ?? []
-        list.push(item)
-        existingByTitle.set(titleKey, list)
-      }
-    }
-
-    const matchedExistingIds = new Set<string>()
-    let addedTasks = 0
-    let updatedTasks = 0
-    let addedSteps = 0
-    let updatedSteps = 0
-    let nextTaskSortOrder = existingItems.reduce(
-      (max, item) => Math.max(max, item.sortOrder + 1),
-      existingItems.length
-    )
-
-    for (const parsedTask of parsed.tasks) {
-      let existingMatch: PlanSyncWorkItemRecord | undefined
-
-      if (parsedTask.code) {
-        const byCode = existingByCode.get(parsedTask.code.trim().toUpperCase())
-        if (byCode && !matchedExistingIds.has(byCode.id)) {
-          existingMatch = byCode
-        }
-      }
-
-      if (!existingMatch) {
-        const titleKey = normalizeTitleForMatch(parsedTask.title)
-        const candidates = titleKey ? existingByTitle.get(titleKey) : undefined
-        if (candidates) {
-          existingMatch = candidates.find((c) => !matchedExistingIds.has(c.id))
-        }
-      }
-
-      if (existingMatch) {
-        matchedExistingIds.add(existingMatch.id)
-        const existingSteps = existingMatch.steps ?? []
-        const matchedStepIds = new Set<string>()
-        const stepStatesAfterSync = new Map<string, boolean>(
-          existingSteps.map((s) => [s.id, s.isDone])
-        )
-
-        let itemStepDoneChanged = false
-        let itemAddedSteps = 0
-        let itemHasInProgressStep = false
-        let nextStepSortOrder = existingSteps.reduce(
-          (max, step) => Math.max(max, step.sortOrder + 1),
-          existingSteps.length
-        )
-
-        for (const parsedStep of parsedTask.steps) {
-          if (parsedStep.isInProgress) {
-            itemHasInProgressStep = true
-          }
-
-          const parsedStepNorm = normalizeTitleForMatch(parsedStep.title)
-
-          // 1. Exact sourceLine + normalized title match
-          let matchedStep = existingSteps.find(
-            (s) =>
-              !matchedStepIds.has(s.id) &&
-              s.sourceLine === parsedStep.sourceLine &&
-              normalizeTitleForMatch(s.title) === parsedStepNorm
-          )
-
-          // 2. Exact normalized title match
-          if (!matchedStep && parsedStepNorm) {
-            matchedStep = existingSteps.find(
-              (s) => !matchedStepIds.has(s.id) && normalizeTitleForMatch(s.title) === parsedStepNorm
-            )
-          }
-
-          // 3. Unique fuzzy containment match (length >= 6)
-          if (!matchedStep && parsedStepNorm.length >= 6) {
-            const fuzzyCandidates = existingSteps.filter((s) => {
-              if (matchedStepIds.has(s.id)) return false
-              const existingNorm = normalizeTitleForMatch(s.title)
-              return (
-                existingNorm.length >= 6 &&
-                (existingNorm.includes(parsedStepNorm) || parsedStepNorm.includes(existingNorm))
-              )
-            })
-            if (fuzzyCandidates.length === 1) {
-              matchedStep = fuzzyCandidates[0]
-            }
-          }
-
-          if (matchedStep) {
-            matchedStepIds.add(matchedStep.id)
-            const patch: UpdateWorkItemStepPatch = {}
-            if (parsedStep.hasCheckbox && matchedStep.isDone !== parsedStep.isDone) {
-              patch.isDone = parsedStep.isDone
-              patch.sourceMarker = 'file_sync'
-              stepStatesAfterSync.set(matchedStep.id, parsedStep.isDone)
-              itemStepDoneChanged = true
-            }
-            if (matchedStep.sourceLine !== parsedStep.sourceLine) {
-              patch.sourceLine = parsedStep.sourceLine
-            }
-            if (Object.keys(patch).length > 0) {
-              await this.repo.updateWorkItemStep(matchedStep.id, patch)
-              updatedSteps += 1
-            }
-          } else {
-            const createdStep = await this.repo.createWorkItemStep({
-              workItemId: existingMatch.id,
-              title: parsedStep.title,
-              isDone: parsedStep.isDone,
-              sourceMarker: 'file_sync',
-              sourceLine: parsedStep.sourceLine,
-              sortOrder: nextStepSortOrder++
-            })
-            matchedStepIds.add(createdStep.id)
-            stepStatesAfterSync.set(createdStep.id, parsedStep.isDone)
-            addedSteps += 1
-            itemAddedSteps += 1
-          }
-        }
-
-        // Prepare incremental work item update (preserving SQLite runtime fields)
-        const itemPatch: UpdateWorkItemPatch = {}
-        const existingMeta = parseMetaJson(existingMatch.metaJson)
-        const { metaJson, changed: metaChanged } = buildTaskMetaJson(parsedTask, existingMeta)
-        if (metaChanged) {
-          itemPatch.metaJson = metaJson
-        }
-
-        if (parsedTask.title && existingMatch.title !== parsedTask.title) {
-          itemPatch.title = parsedTask.title
-        }
-        if (parsedTask.descriptionMd && existingMatch.descriptionMd !== parsedTask.descriptionMd) {
-          itemPatch.descriptionMd = parsedTask.descriptionMd
-        }
-        if (parsedTask.acceptanceMd && existingMatch.acceptanceMd !== parsedTask.acceptanceMd) {
-          itemPatch.acceptanceMd = parsedTask.acceptanceMd
-        }
-
-        const totalSteps = stepStatesAfterSync.size
-        let doneSteps = 0
-        for (const done of stepStatesAfterSync.values()) {
-          if (done) doneSteps += 1
-        }
-
-        let inferredStatus: PlanTaskStatus
-        if (totalSteps > 0) {
-          if (doneSteps === totalSteps) {
-            inferredStatus = 'done'
-          } else if (doneSteps > 0 || itemHasInProgressStep) {
-            inferredStatus = 'in_progress'
-          } else {
-            inferredStatus = 'todo'
-          }
-        } else {
-          inferredStatus = parsedTask.status
-        }
-
-        const shouldUpdateStatus =
-          inferredStatus !== existingMatch.status &&
-          (itemStepDoneChanged ||
-            itemAddedSteps > 0 ||
-            itemHasInProgressStep ||
-            existingMatch.status === 'todo' ||
-            existingMatch.status === 'planning' ||
-            (existingMatch.status === 'in_progress' && inferredStatus === 'done') ||
-            (existingMatch.status === 'done' && inferredStatus !== 'done'))
-
-        if (shouldUpdateStatus) {
-          itemPatch.status = inferredStatus
-        }
-
-        if (Object.keys(itemPatch).length > 0) {
-          await this.repo.updateWorkItem(existingMatch.id, itemPatch)
-          updatedTasks += 1
-        }
-      } else {
-        // New task added in Markdown -> append without touching existing tasks
-        let taskCode: string | undefined
-        if (parsedTask.code) {
-          taskCode = dedupeCode(parsedTask.code, usedCodes)
-          usedCodes.add(taskCode.toUpperCase())
-        }
-
-        const { metaJson: newMetaJson } = buildTaskMetaJson(parsedTask)
-        const createdItem = await this.repo.createWorkItem({
-          projectId,
-          planId,
-          ...(taskCode ? { code: taskCode } : {}),
-          kind: 'task',
-          title: parsedTask.title,
-          descriptionMd: parsedTask.descriptionMd,
-          acceptanceMd: parsedTask.acceptanceMd,
-          status: parsedTask.status,
-          priority: parsedTask.priority,
-          moduleTag: parsedTask.moduleTag,
-          metaJson: newMetaJson,
-          sortOrder: nextTaskSortOrder++
-        })
-        usedCodes.add(createdItem.code.toUpperCase())
-        addedTasks += 1
-
-        for (let si = 0; si < parsedTask.steps.length; si++) {
-          const step = parsedTask.steps[si]!
-          await this.repo.createWorkItemStep({
-            workItemId: createdItem.id,
-            title: step.title,
-            isDone: step.isDone,
-            sourceMarker: 'file_sync',
-            sourceLine: step.sourceLine,
-            sortOrder: si
-          })
-          addedSteps += 1
-        }
-      }
-    }
-
-    // NEVER silently delete tasks missing from Markdown; mark orphaned hint in metaJson only
-    const orphanedTaskIds: string[] = []
-    for (const existing of existingItems) {
-      if (matchedExistingIds.has(existing.id)) continue
-      orphanedTaskIds.push(existing.id)
-      const meta = parseMetaJson(existing.metaJson)
-      if (meta.orphaned !== true) {
-        meta.orphaned = true
-        await this.repo.updateWorkItem(existing.id, { metaJson: JSON.stringify(meta) })
-      }
-    }
-
-    const now = Date.now()
-    const planPatch: UpdatePlanPatch = {
-      contentHash,
-      lastSyncedAt: now
-    }
-    if (!plan.title.trim() && parsed.title.trim()) {
-      planPatch.title = parsed.title.trim()
-    }
-    if (!plan.goal.trim() && parsed.goal.trim()) {
-      planPatch.goal = parsed.goal.trim()
-    }
-
-    const updatedPlan = (await this.repo.updatePlan(planId, planPatch)) ?? {
-      ...plan,
-      ...planPatch
-    }
-
-    this.onSynced?.({ projectId, planId, direction: 'file_to_db' })
-
-    return {
-      plan: updatedPlan,
-      direction: 'file_to_db',
-      skipped: false,
-      contentHash,
-      addedTasks,
-      updatedTasks,
-      addedSteps,
-      updatedSteps,
-      orphanedTaskIds
-    }
+    return this.syncParsedPlanIntoExisting(projectId, plan, parsed, contentHash, {
+      parentWorkItemId: options.parentWorkItemId
+    })
   }
 
   /**

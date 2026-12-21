@@ -9,6 +9,7 @@ import {
   buildGuidedDevPlanPrompt,
   buildGuidedImplMarkdown,
   buildGuidedPlanRevisionPrompt,
+  buildGuidedRequirementsPrompt,
   buildGuidedSpecMarkdown,
   extractConversationRequirementsDigest,
   extractGuidedPlanMetadata,
@@ -225,6 +226,24 @@ describe('guided-plan-helper', () => {
     expect(digest).toContain('新增订单导出 CSV 功能，带 UTF-8 BOM')
     expect(digest).toContain('暂不加 Excel')
 
+    const reqPrompt = buildGuidedRequirementsPrompt({
+      digest,
+      supplement: '优先支持大文件'
+    })
+    expect(reqPrompt).toContain('## 背景与目标')
+    expect(reqPrompt).toContain('## 功能需求（R1..Rn）')
+    expect(reqPrompt).toContain('## 非功能与约束')
+    expect(reqPrompt).toContain('## 不做')
+    expect(reqPrompt).toContain('## 待确认')
+    expect(reqPrompt).toContain('优先支持大文件')
+
+    const filePlanPrompt = buildGuidedDevPlanPrompt({
+      requirementsPath: '.coding/plans/order-export.md',
+      plannerRole: 'implementer'
+    })
+    expect(filePlanPrompt).toContain('.coding/plans/order-export.md')
+    expect(filePlanPrompt).not.toContain('主对话需求核对记录')
+
     const devPrompt = buildGuidedDevPlanPrompt({
       conversationDigest: digest,
       supplement: '注意 Windows Excel 打开不乱码',
@@ -274,5 +293,69 @@ describe('guided-plan-helper', () => {
     )
     expect(subLayerMeta.title).toBe('修复 ProjectServiceImpl 中类别字母解析不一致问题')
     expect(subLayerMeta.targetFiles).toEqual(['ProjectServiceImpl.java', 'tools/sql/fix_prod.sql'])
+  })
+
+  it('respects untilTurnId, includes assistant replies up to 6000 chars, and defaults total digest cap to 20000 chars (AC-02)', () => {
+    const longReply = 'A'.repeat(4000)
+    const veryLongReply = 'B'.repeat(7000)
+    const mkTurn = (
+      id: string,
+      seq: number,
+      role: 'user' | 'assistant',
+      text: string
+    ): ThreadTranscript['turns'][number] => ({
+      id,
+      threadId: 'thr_1',
+      seq,
+      role,
+      status: 'completed',
+      provider: 'claude',
+      modelId: 'opus',
+      effort: 'high',
+      userText: role === 'user' ? text : '',
+      attachments: [],
+      usage: null,
+      createdAt: seq * 100,
+      completedAt: seq * 100 + 10,
+      durationMs: 10,
+      items:
+        role === 'assistant'
+          ? [
+              {
+                id: `item_${id}`,
+                turnId: id,
+                seq: 1,
+                kind: 'text',
+                text,
+                status: 'completed',
+                meta: null,
+                updatedAt: seq * 100 + 10
+              }
+            ]
+          : []
+    })
+
+    const turns = [
+      mkTurn('u1', 1, 'user', '需求一：导出支持筛选'),
+      mkTurn('a1', 2, 'assistant', `结论一：${longReply}`),
+      mkTurn('u2', 3, 'user', '需求二：补充错误重试'),
+      mkTurn('a2', 4, 'assistant', `结论二：${veryLongReply}`),
+      mkTurn('u3', 5, 'user', '后续闲聊不应被截进定稿摘要'),
+      mkTurn('a3', 6, 'assistant', '后续助手答复也不应出现')
+    ]
+
+    const bounded = extractConversationRequirementsDigest(turns, { untilTurnId: 'a2' })
+    expect(bounded).toContain('### 主对话答复')
+    expect(bounded).toContain('需求一：导出支持筛选')
+    expect(bounded).toContain(`结论一：${longReply}`)
+    // Single assistant reply capped at 6000 chars (not 2400)
+    expect(bounded).toContain('B'.repeat(5900))
+    expect(bounded).toContain('…（已截断过长答复）')
+    // Default total cap is 20000 chars so both 4000 + 6000 blocks fit without dropping earlier turns
+    expect(bounded.length).toBeGreaterThan(9500)
+    expect(bounded.length).toBeLessThanOrEqual(20000)
+    // Turns after untilTurnId must be excluded
+    expect(bounded).not.toContain('后续闲聊不应被截进定稿摘要')
+    expect(bounded).not.toContain('后续助手答复也不应出现')
   })
 })

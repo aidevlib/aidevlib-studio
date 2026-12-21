@@ -18,6 +18,7 @@ import type {
   QueuedMessage
 } from '@aidevlib/agent-chat-engine'
 import { useWorkbenchStore } from '@/store/workbench-store'
+import { FormattedUserMessageText } from '@/components/chat/FormattedUserMessageText'
 import { PROVIDER_DISPLAY_NAMES } from '@/components/icons/ProviderIcons'
 import { Button } from '@/components/ui/button'
 import {
@@ -243,7 +244,7 @@ export function FollowUpQueue({
                           {PROVIDER_DISPLAY_NAMES[otherProvider]} ·
                         </span>
                       )}
-                      {preview}
+                      <FormattedUserMessageText text={preview} compact />
                       {count > 0 && (
                         <span className="ml-1.5 text-[var(--text-secondary)]">· 附件 {count}</span>
                       )}

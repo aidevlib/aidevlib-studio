@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowUpRight, Download, MessageSquare, Palette, RefreshCw, Sparkles, X } from 'lucide-react'
 import type { ResolveQuestionInput } from '@aidevlib/agent-chat-engine'
-import { useWorkbenchStore, type CopilotContext } from '@/store/workbench-store'
+import { useWorkbenchStore, turnItemStore, type CopilotContext } from '@/store/workbench-store'
 import { hasPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { useTeamStore } from '@/store/team-store'
 import { useWorkStore } from '@/store/work-store'
 import { usePmStore } from '@/store/pm-store'
 import { useFollowScroll } from './useFollowScroll'
 import { MessageTurnRow } from './MessageTurnRow'
+import { composeAssistantMarkdown } from './NativePlanCard'
+import { looksLikeImplementationPlan } from '@shared/plan-detection'
 import { ProjectScopePicker } from './ProjectScopePicker'
 import { FloatingPillComposer } from '@/components/composer/FloatingPillComposer'
 import { BackgroundTasksBar } from './SubagentItems'
@@ -127,6 +129,26 @@ export function ChatStage({
     return ids
   }, [activeTurns])
 
+  const latestPlanTurnId = useMemo(() => {
+    for (let i = activeTurns.length - 1; i >= 0; i--) {
+      const turn = activeTurns[i]
+      if (!turn || turn.role !== 'assistant' || turn.status === 'streaming') continue
+      const items = turn.itemIds.map((id) => turnItemStore.get(id))
+      const hasNativePlan = items.some((it) => {
+        if (!it || it.kind !== 'plan') return false
+        const payload = it.plan ?? (it.meta as typeof it.plan | null)
+        if (!payload || payload.removed) return false
+        return Boolean(payload.markdown?.trim() || (payload.entries && payload.entries.length > 0))
+      })
+      if (hasNativePlan) return turn.id
+      const md = composeAssistantMarkdown(items)
+      if (md && (planPromptAssistantTurnIds.has(turn.id) || looksLikeImplementationPlan(md))) {
+        return turn.id
+      }
+    }
+    return null
+  }, [activeTurns, planPromptAssistantTurnIds])
+
   const activeProject = activeProjectId
     ? (projects.find((p) => p.id === activeProjectId) ?? null)
     : null
@@ -197,19 +219,12 @@ export function ChatStage({
       if (startingGuidedPlanTurnId) return
       setStartingGuidedPlanTurnId(turnId)
       try {
-        const turnIdx = ws.activeTurns.findIndex((t) => t.id === turnId)
-        const priorUserTexts = (turnIdx >= 0 ? ws.activeTurns.slice(0, turnIdx) : ws.activeTurns)
-          .filter((t) => t.role === 'user' && t.userText?.trim())
-          .map((t) => t.userText!.trim().replace(/^\/plan\s+/i, ''))
-          .filter(Boolean)
-        const requirementsMd = priorUserTexts.join('\n\n')
         const pref = ws.preferencesByProject[targetProjectId]
 
         const run = await useTeamStore.getState().startGuidedPlanRun({
           projectId: targetProjectId,
           sourceThreadId: ws.activeThreadId,
           sourceTurnId: turnId,
-          requirementsMd,
           planMarkdown: planText,
           preferredProvider: currentThread?.provider ?? pref?.provider ?? ws.settings.defaultProvider,
           preferredModelId:
@@ -225,6 +240,44 @@ export function ChatStage({
         requestAnimationFrame(() => scrollToBottom('smooth'))
       } catch (err) {
         showToast(err instanceof Error ? err.message : '入库并启动实施失败', 'error')
+      } finally {
+        setStartingGuidedPlanTurnId(null)
+      }
+    },
+    [scrollToBottom, startingGuidedPlanTurnId]
+  )
+
+  const handleStartGuidedDev = useCallback(
+    async (turnId: string) => {
+      const ws = useWorkbenchStore.getState()
+      const currentThread = ws.activeThreadId
+        ? (ws.threads.find((t) => t.id === ws.activeThreadId) ?? null)
+        : null
+      const targetProjectId = currentThread?.projectId ?? ws.activeProjectId
+      if (!targetProjectId) {
+        showToast('请先为当前对话关联一个本地工程后再启动多角色交付', 'info')
+        return
+      }
+      if (startingGuidedPlanTurnId) return
+      setStartingGuidedPlanTurnId(turnId)
+      try {
+        const pref = ws.preferencesByProject[targetProjectId]
+        await useTeamStore.getState().startGuidedDev({
+          projectId: targetProjectId,
+          sourceThreadId: ws.activeThreadId,
+          sourceTurnId: turnId,
+          flow: 'from_plan',
+          preferredProvider: currentThread?.provider ?? pref?.provider ?? ws.settings.defaultProvider,
+          preferredModelId:
+            currentThread?.modelId ?? pref?.modelId ?? ws.settings.defaultModelId,
+          preferredEffort: currentThread?.effort ?? pref?.effort ?? ws.settings.defaultEffort
+        })
+        void useWorkStore.getState().loadProjectWork(targetProjectId)
+        void usePmStore.getState().loadProjectPmData(targetProjectId)
+        showToast('已启动多角色交付（流程 A：实施端冷读 → 主控冻结 → 实施 → 验收）', 'success')
+        requestAnimationFrame(() => scrollToBottom('smooth'))
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '启动多角色交付失败', 'error')
       } finally {
         setStartingGuidedPlanTurnId(null)
       }
@@ -532,12 +585,14 @@ export function ChatStage({
                   canFork={!transcriptLoading && activeThread?.threadKind === 'chat' && entry.turn.seq > contextFloor}
                   isThreadRunning={Boolean(activeThreadId && runningThreads[activeThreadId])}
                   isPlanPromptReply={planPromptAssistantTurnIds.has(entry.turn.id)}
+                  isLatestPlanReply={entry.turn.id === latestPlanTurnId}
                   onCopyText={handleCopyText}
                   onReusePrompt={handleReusePrompt}
                   onRegenerate={handleRegenerate}
                   onResolveApproval={handleResolveApproval}
                   onResolveQuestion={handleResolveQuestion}
                   onStartGuidedPlan={(turnId, planText) => void handleStartGuidedPlan(turnId, planText)}
+                  onStartGuidedDev={(turnId) => void handleStartGuidedDev(turnId)}
                   startingGuidedPlanTurnId={startingGuidedPlanTurnId}
                   onStreamingResize={handleStreamingResize}
                 />

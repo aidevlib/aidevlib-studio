@@ -1360,6 +1360,9 @@ export function ProjectRolesTab({
   const tokenBudgetSoftLimit = teamProjectSettings?.tokenBudgetSoftLimit ?? null
   const planStorageMode: TeamPlanStorageMode = teamProjectSettings?.planStorageMode ?? 'repo_and_db'
   const guidedPlannerRole: GuidedPlannerRole = teamProjectSettings?.guidedPlannerRole ?? 'implementer'
+  const guidedExecutionMode: TeamExecutionMode = teamProjectSettings?.guidedExecutionMode ?? 'auto'
+  const guidedLeadForkSource = teamProjectSettings?.guidedLeadForkSource ?? true
+  const guidedSmallChangeSkipTester = teamProjectSettings?.guidedSmallChangeSkipTester ?? true
 
   const handleExecutionModeChange = async (nextMode: TeamExecutionMode): Promise<void> => {
     if (!scopeProjectId || nextMode === executionMode) return
@@ -1455,6 +1458,59 @@ export function ProjectRolesTab({
       )
     } catch (err) {
       feedback.triggerError(err instanceof Error ? err.message : '更新计划角色失败')
+    }
+  }
+
+  const handleGuidedExecutionModeChange = async (nextMode: TeamExecutionMode): Promise<void> => {
+    if (!scopeProjectId || nextMode === guidedExecutionMode) return
+    try {
+      await updateTeamProjectSettings({
+        projectId: scopeProjectId,
+        guidedExecutionMode: nextMode
+      })
+      feedback.triggerSuccess(
+        nextMode === 'auto'
+          ? '已设为「全自动 Auto」：/dev 冻结计划后自动开工并进入验收闭环'
+          : '已设为「确认后推进」：/dev 需求整理与冻结计划后暂停等待人工确认'
+      )
+    } catch (err) {
+      feedback.triggerError(err instanceof Error ? err.message : '更新 /dev 执行模式失败')
+    }
+  }
+
+  const handleToggleGuidedLeadFork = async (): Promise<void> => {
+    if (!scopeProjectId) return
+    const next = !guidedLeadForkSource
+    try {
+      await updateTeamProjectSettings({
+        projectId: scopeProjectId,
+        guidedLeadForkSource: next
+      })
+      feedback.triggerSuccess(
+        next
+          ? '已开启主控继承主对话上下文（满足条件时自动 fork 主对话）'
+          : '已关闭主控 fork，冻结时改为新建线程并注入交接包'
+      )
+    } catch (err) {
+      feedback.triggerError(err instanceof Error ? err.message : '更新主控分支设置失败')
+    }
+  }
+
+  const handleToggleSmallChangeSkipTester = async (): Promise<void> => {
+    if (!scopeProjectId) return
+    const next = !guidedSmallChangeSkipTester
+    try {
+      await updateTeamProjectSettings({
+        projectId: scopeProjectId,
+        guidedSmallChangeSkipTester: next
+      })
+      feedback.triggerSuccess(
+        next
+          ? '已开启小改动仅冒烟策略（符合硬性门槛时由用户在看板验收，节省测试轮次）'
+          : '已关闭小改动跳过测试角色，所有 /dev 任务均安排测试角色验收'
+      )
+    } catch (err) {
+      feedback.triggerError(err instanceof Error ? err.message : '更新小改动测试策略失败')
     }
   }
 
@@ -1725,6 +1781,66 @@ export function ProjectRolesTab({
                     <TabsTab value="db_only">仅存项目管理数据库</TabsTab>
                   </TabsList>
                 </Tabs>
+              </div>
+            </div>
+
+            {/* Row 4b: Guided /dev Execution Mode, Lead Fork & Small-Change Smoke Policy (T11, AC-23) */}
+            <div className="flex flex-wrap items-center justify-between gap-3 py-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[var(--text-primary)]">
+                  <span>
+                    <code className="font-mono">/dev</code> 一键交接闭环策略
+                  </span>
+                  <span className="rounded bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10.5px] font-normal text-[var(--text-tertiary)]">
+                    单次可用 --auto / --confirm / --test / --no-test 覆盖
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11.5px] text-[var(--text-tertiary)]">
+                  {guidedExecutionMode === 'auto'
+                    ? '默认全自动推进：仅在主控无法自行决断时停下来请用户拍板'
+                    : '确认模式：需求文件生成后与计划冻结后各暂停一次等待确认'}
+                </p>
+              </div>
+              <div className="-m-1 flex flex-wrap items-center gap-2 p-1">
+                <Tabs
+                  value={guidedExecutionMode}
+                  onValueChange={(val) =>
+                    void handleGuidedExecutionModeChange(val as TeamExecutionMode)
+                  }
+                >
+                  <TabsList size="sm" variant="pill">
+                    <TabsTab value="auto">全自动 Auto（推荐）</TabsTab>
+                    <TabsTab value="confirm">确认后推进</TabsTab>
+                  </TabsList>
+                </Tabs>
+
+                <button
+                  type="button"
+                  aria-pressed={guidedLeadForkSource}
+                  onClick={() => void handleToggleGuidedLeadFork()}
+                  className={cn(
+                    'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
+                    guidedLeadForkSource
+                      ? 'bg-[var(--surface-active)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                      : 'bg-[var(--surface-pill)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]'
+                  )}
+                >
+                  <span>主控继承主对话</span>
+                </button>
+
+                <button
+                  type="button"
+                  aria-pressed={guidedSmallChangeSkipTester}
+                  onClick={() => void handleToggleSmallChangeSkipTester()}
+                  className={cn(
+                    'inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]',
+                    guidedSmallChangeSkipTester
+                      ? 'bg-[var(--surface-active)] text-[var(--text-primary)] hover:bg-[var(--surface-hover)]'
+                      : 'bg-[var(--surface-pill)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]'
+                  )}
+                >
+                  <span>小改动仅冒烟</span>
+                </button>
               </div>
             </div>
 

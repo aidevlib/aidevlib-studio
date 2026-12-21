@@ -17,14 +17,14 @@ const CLAUDE_BUILTIN_COMMANDS: readonly SlashCommandItem[] = [
 
 const ANTIGRAVITY_BUILTIN_COMMANDS: readonly SlashCommandItem[] = [
   { name: 'plan', description: '先深度分析并制定完整实施计划，确认后再执行', category: 'agent', source: 'cli-builtin' },
-  { name: 'goal', description: '持续推进直到目标完全达成', category: 'agent', source: 'cli-builtin' },
-  { name: 'grill-me', description: '通过连续追问打磨计划与设计决策', category: 'agent', source: 'cli-builtin' },
-  { name: 'boost', description: '启用深度思考、多视角分析与严格验证模式', category: 'agent', source: 'cli-builtin' },
+  { name: 'goal', description: '持续推进直到目标完全达成', category: 'skill', source: 'cli-builtin' },
+  { name: 'grill-me', description: '通过连续追问打磨计划与设计决策', category: 'skill', source: 'cli-builtin' },
+  { name: 'boost', description: '启用深度思考、多视角分析与严格验证模式', category: 'skill', source: 'cli-builtin' },
   { name: 'compact', description: '压缩当前对话历史以释放上下文窗口', category: 'agent', source: 'cli-builtin' },
-  { name: 'teamwork', description: '启动多 Agent 协作完成大型任务', category: 'agent', source: 'cli-builtin' },
-  { name: 'learn', description: '沉淀本次排查经验为可复用技能或规则', category: 'agent', source: 'cli-builtin' },
-  { name: 'browser', description: '调用内置浏览器 Agent 操作网页应用', category: 'agent', source: 'cli-builtin' },
-  { name: 'schedule', description: '创建定时或周期性自动任务', category: 'agent', source: 'cli-builtin' }
+  { name: 'teamwork', description: '启动多 Agent 协作完成大型任务', category: 'skill', source: 'cli-builtin' },
+  { name: 'learn', description: '沉淀本次排查经验为可复用技能或规则', category: 'skill', source: 'cli-builtin' },
+  { name: 'browser', description: '调用内置浏览器 Agent 操作网页应用', category: 'skill', source: 'cli-builtin' },
+  { name: 'schedule', description: '创建定时或周期性自动任务', category: 'skill', source: 'cli-builtin' }
 ]
 
 function parseFrontmatter(raw: string): { name?: string; description?: string } {

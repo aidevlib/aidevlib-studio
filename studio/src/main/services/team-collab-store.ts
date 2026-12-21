@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path'
 import type {
   GuidedPlannerRole,
   ProjectChangeLogRecord,
+  TeamExecutionMode,
   TeamPlanStorageMode,
   TeamProjectSettings,
   TeamRoleConfig,
@@ -82,6 +83,19 @@ export function normalizePlanStorageMode(raw: unknown): TeamPlanStorageMode {
 
 export function normalizeGuidedPlannerRole(raw: unknown): GuidedPlannerRole {
   return raw === 'coordinator' ? 'coordinator' : 'implementer'
+}
+
+export function normalizeGuidedExecutionMode(raw: unknown): TeamExecutionMode {
+  return raw === 'confirm' ? 'confirm' : 'auto'
+}
+
+export const DEFAULT_GUIDED_SETTLED_IDLE_TIMEOUT_SEC = 600
+
+export function normalizeGuidedSettledIdleTimeoutSec(raw: unknown): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+    return DEFAULT_GUIDED_SETTLED_IDLE_TIMEOUT_SEC
+  }
+  return Math.max(60, Math.min(3600, Math.round(raw)))
 }
 
 const MAX_STORED_RUNS = 200
@@ -186,6 +200,16 @@ export class TeamCollabStore {
         singleImplementer: existing.singleImplementer ?? true,
         planStorageMode: normalizePlanStorageMode(existing.planStorageMode),
         guidedPlannerRole: normalizeGuidedPlannerRole(existing.guidedPlannerRole),
+        guidedExecutionMode: normalizeGuidedExecutionMode(existing.guidedExecutionMode),
+        guidedLeadForkSource:
+          typeof existing.guidedLeadForkSource === 'boolean' ? existing.guidedLeadForkSource : true,
+        guidedSmallChangeSkipTester:
+          typeof existing.guidedSmallChangeSkipTester === 'boolean'
+            ? existing.guidedSmallChangeSkipTester
+            : true,
+        guidedSettledIdleTimeoutSec: normalizeGuidedSettledIdleTimeoutSec(
+          existing.guidedSettledIdleTimeoutSec
+        ),
         updatedAt: existing.updatedAt ?? 0
       }
     }
@@ -204,6 +228,10 @@ export class TeamCollabStore {
       singleImplementer: true,
       planStorageMode: 'repo_and_db',
       guidedPlannerRole: 'implementer',
+      guidedExecutionMode: 'auto',
+      guidedLeadForkSource: true,
+      guidedSmallChangeSkipTester: true,
+      guidedSettledIdleTimeoutSec: DEFAULT_GUIDED_SETTLED_IDLE_TIMEOUT_SEC,
       updatedAt: 0
     }
   }
@@ -262,6 +290,22 @@ export class TeamCollabStore {
         input.guidedPlannerRole !== undefined
           ? normalizeGuidedPlannerRole(input.guidedPlannerRole)
           : existing.guidedPlannerRole,
+      guidedExecutionMode:
+        input.guidedExecutionMode !== undefined
+          ? normalizeGuidedExecutionMode(input.guidedExecutionMode)
+          : existing.guidedExecutionMode,
+      guidedLeadForkSource:
+        input.guidedLeadForkSource !== undefined
+          ? Boolean(input.guidedLeadForkSource)
+          : existing.guidedLeadForkSource,
+      guidedSmallChangeSkipTester:
+        input.guidedSmallChangeSkipTester !== undefined
+          ? Boolean(input.guidedSmallChangeSkipTester)
+          : existing.guidedSmallChangeSkipTester,
+      guidedSettledIdleTimeoutSec:
+        input.guidedSettledIdleTimeoutSec !== undefined
+          ? normalizeGuidedSettledIdleTimeoutSec(input.guidedSettledIdleTimeoutSec)
+          : existing.guidedSettledIdleTimeoutSec,
       updatedAt: Date.now()
     }
     this.state.projectSettings = [

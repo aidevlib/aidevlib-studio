@@ -106,7 +106,8 @@ const KNOWN_ROOT_FILENAMES = new Set([
   '.eslintrc'
 ])
 
-const BUILTIN_SLASH_CHIP_CATEGORIES: Readonly<Record<string, SlashCommandCategory>> = {
+export const BUILTIN_SLASH_CHIP_CATEGORIES: Readonly<Record<string, SlashCommandCategory>> = {
+  // Workbench commands
   do: 'workbench',
   fix: 'workbench',
   dev: 'workbench',
@@ -115,10 +116,20 @@ const BUILTIN_SLASH_CHIP_CATEGORIES: Readonly<Record<string, SlashCommandCategor
   log: 'workbench',
   clear: 'workbench',
   fork: 'workbench',
+  new: 'workbench',
+  model: 'workbench',
+  files: 'workbench',
+  git: 'workbench',
+  term: 'workbench',
   proto: 'workbench',
+  // CLI built-in agent commands
   plan: 'agent',
-  goal: 'skill',
   compact: 'agent',
+  init: 'agent',
+  cost: 'agent',
+  memory: 'agent',
+  // Built-in / common skills
+  goal: 'skill',
   'grill-me': 'skill',
   boost: 'skill',
   learn: 'skill',
@@ -132,7 +143,16 @@ const BUILTIN_SLASH_CHIP_CATEGORIES: Readonly<Record<string, SlashCommandCategor
 export const WORKFLOW_COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   do: new Set(['--plan']),
   fix: new Set(['--plan']),
-  dev: new Set(['--by=lead', '--by=impl', '--auto', '--confirm']),
+  dev: new Set([
+    '--from-plan',
+    '--from-req',
+    '--by=lead',
+    '--by=impl',
+    '--auto',
+    '--confirm',
+    '--test',
+    '--no-test'
+  ]),
   team: new Set(['--auto', '--confirm', '--eco', '--balanced', '--max']),
   spec: new Set(['run', '--auto', '--confirm'])
 }
@@ -147,8 +167,10 @@ export type ParsedWorkbenchCommand =
   | { command: 'do' | 'fix'; preflight: boolean; prompt: string }
   | {
       command: 'dev'
+      flow?: 'from_plan' | 'from_req'
       plannerRole?: 'coordinator' | 'implementer'
       executionMode?: 'auto' | 'confirm'
+      testPolicy?: 'tester' | 'smoke_only'
       supplement: string
     }
   | {
@@ -240,16 +262,29 @@ export function parseWorkbenchCommandInput(rawText: string): ParsedWorkbenchComm
   }
 
   if (cmd === 'dev') {
+    let flow: 'from_plan' | 'from_req' | undefined
     let plannerRole: 'coordinator' | 'implementer' | undefined
     let executionMode: 'auto' | 'confirm' | undefined
+    let testPolicy: 'tester' | 'smoke_only' | undefined
     while (true) {
-      const flagMatch = /^(--by=(?:lead|impl)|--(?:auto|confirm))(?=\s|$)\s*/i.exec(remaining)
+      const flagMatch =
+        /^(--from-plan|--from-req|--by=(?:lead|impl)|--(?:auto|confirm)|--test|--no-test)(?=\s|$)\s*/i.exec(
+          remaining
+        )
       if (!flagMatch?.[1]) break
       const flag = flagMatch[1].toLowerCase()
-      if (flag === '--by=lead') {
+      if (flag === '--from-plan') {
+        flow = 'from_plan'
+      } else if (flag === '--from-req') {
+        flow = 'from_req'
+      } else if (flag === '--by=lead') {
         plannerRole = 'coordinator'
       } else if (flag === '--by=impl') {
         plannerRole = 'implementer'
+      } else if (flag === '--test') {
+        testPolicy = 'tester'
+      } else if (flag === '--no-test') {
+        testPolicy = 'smoke_only'
       } else {
         executionMode = flag === '--auto' ? 'auto' : 'confirm'
       }
@@ -257,8 +292,10 @@ export function parseWorkbenchCommandInput(rawText: string): ParsedWorkbenchComm
     }
     return {
       command: 'dev',
+      ...(flow ? { flow } : {}),
       ...(plannerRole ? { plannerRole } : {}),
       ...(executionMode ? { executionMode } : {}),
+      ...(testPolicy ? { testPolicy } : {}),
       supplement: remaining
     }
   }
@@ -304,9 +341,27 @@ export function resolveSlashCommandCategory(
   return BUILTIN_SLASH_CHIP_CATEGORIES[normalized] ?? null
 }
 
+const INLINE_SLASH_PREV_BOUNDARY_RE = /[\s(（[【「『《"'`,，。；;：！!？?、]/
+const INLINE_SLASH_NEXT_FORBIDDEN_RE = /[a-zA-Z0-9._:/\\-]/
+const CHIP_TRAILING_NO_SPACE_RE = /^[\s,，。；：！？、.!?;:)\]}>）】》"'`\n]/
+
+export function hasComposerTokens(doc: ComposerTokenDoc): boolean {
+  return doc.content.some((para) =>
+    (para.content ?? []).some((node) => node.type !== 'text')
+  )
+}
+
 /**
- * Converts persisted/seeded plain text (e.g. `/team 修复 @src/App.tsx 白屏`) into rich
- * TipTap JSON with inline atomic `slashCommandChip` and `fileMentionChip` nodes.
+ * Converts persisted/seeded plain text (e.g. `/team 修复 @src/App.tsx 白屏` or inline
+ * `可以利用当前 /team 启动实施端`) into rich TipTap JSON with inline atomic
+ * `slashCommandChip`, `commandFlagChip`, and `fileMentionChip` nodes.
+ *
+ * - Leading line-0 `/command`: recognizes known commands/skills, optional
+ *   `fallbackUnknownSlashCategory`, and consecutive workflow `commandFlagChip`s.
+ * - Inline `/command` or `/skill` anywhere in any line: ONLY promotes tokens
+ *   that resolve in `knownCategories` or `BUILTIN_SLASH_CHIP_CATEGORIES` and
+ *   have non-path boundaries, so paths/URLs like `aidevlib/bpmn-nova`,
+ *   `/Users/demo/app.ts`, or `/api/v1` stay plain text.
  */
 export function parsePlainTextToComposerContent(
   text: string,
@@ -328,83 +383,132 @@ export function parsePlainTextToComposerContent(
 
     // Parse leading /command token and consecutive workflow flags on line 0
     if (lineIdx === 0) {
-      const cmdMatch = /^\/([a-zA-Z0-9:_-]+)(?:(\s+)|$)/.exec(line)
+      const cmdMatch = /^\/([a-zA-Z0-9:_-]+)/.exec(line)
       if (cmdMatch?.[1]) {
-        const cmdName = cmdMatch[1]
-        const resolved = resolveSlashCommandCategory(cmdName, knownCategories)
-        const category =
-          resolved ??
-          (options?.fallbackUnknownSlashCategory &&
-          /^[a-zA-Z][a-zA-Z0-9:_-]{0,39}$/.test(cmdName)
-            ? options.fallbackUnknownSlashCategory
-            : null)
-        if (category) {
-          nodes.push({
-            type: 'slashCommandChip',
-            attrs: { name: cmdName, category }
-          })
-          if (cmdMatch[2]) {
-            nodes.push({ type: 'text', text: cmdMatch[2] })
-          }
-          cursor = cmdMatch[0].length
+        const afterChar = line[cmdMatch[0].length]
+        const validBoundary =
+          afterChar === undefined || !INLINE_SLASH_NEXT_FORBIDDEN_RE.test(afterChar)
+        if (validBoundary) {
+          const cmdName = cmdMatch[1]
+          const resolved = resolveSlashCommandCategory(cmdName, knownCategories)
+          const category =
+            resolved ??
+            (options?.fallbackUnknownSlashCategory &&
+            /^[a-zA-Z][a-zA-Z0-9:_-]{0,39}$/.test(cmdName)
+              ? options.fallbackUnknownSlashCategory
+              : null)
+          if (category) {
+            nodes.push({
+              type: 'slashCommandChip',
+              attrs: { name: cmdName, category }
+            })
+            cursor = cmdMatch[0].length
 
-          const cmdLower = cmdName.toLowerCase()
-          if (cmdLower in WORKFLOW_COMMAND_ALLOWED_FLAGS && cmdMatch[2]) {
-            while (cursor < line.length) {
-              const flagMatch = /^([^\s]+)(\s*)/.exec(line.slice(cursor))
-              if (!flagMatch?.[1] || !isAllowedCommandFlag(cmdLower, flagMatch[1])) {
-                break
+            const spaceMatch = /^(\s+)/.exec(line.slice(cursor))
+            if (spaceMatch?.[1]) {
+              nodes.push({ type: 'text', text: spaceMatch[1] })
+              cursor += spaceMatch[1].length
+
+              const cmdLower = cmdName.toLowerCase()
+              if (cmdLower in WORKFLOW_COMMAND_ALLOWED_FLAGS) {
+                while (cursor < line.length) {
+                  const flagMatch = /^([^\s]+)(\s*)/.exec(line.slice(cursor))
+                  if (!flagMatch?.[1] || !isAllowedCommandFlag(cmdLower, flagMatch[1])) {
+                    break
+                  }
+                  nodes.push({
+                    type: 'commandFlagChip',
+                    attrs: { flag: flagMatch[1].toLowerCase(), command: cmdLower }
+                  })
+                  if (flagMatch[2]) {
+                    nodes.push({ type: 'text', text: flagMatch[2] })
+                  }
+                  cursor += flagMatch[0].length
+                  if (!flagMatch[2]) break
+                }
               }
-              nodes.push({
-                type: 'commandFlagChip',
-                attrs: { flag: flagMatch[1].toLowerCase(), command: cmdLower }
-              })
-              if (flagMatch[2]) {
-                nodes.push({ type: 'text', text: flagMatch[2] })
-              }
-              cursor += flagMatch[0].length
-              if (!flagMatch[2]) break
             }
           }
         }
       }
     }
 
-    // Parse inline @file mentions (preceded by start-of-segment or whitespace, stopping before CJK/ASCII punctuation)
+    // Jointly scan inline @file mentions and known /command or /skill tokens left-to-right
+    // so paths inside `@dir/team.ts` are consumed atomically and never split by `/` matching.
     const rest = line.slice(cursor)
-    const mentionRegex = /(^|\s)@([^\s@,，。；：！？()（）[\]{}<>"'`]+)/g
+    const inlineTokenRegex =
+      /@([^\s@,，。；：！？()（）[\]{}<>"'`]+)|\/([a-zA-Z0-9:_-]+)/g
     let lastIdx = 0
     let match: RegExpExecArray | null
 
-    while ((match = mentionRegex.exec(rest)) !== null) {
-      const prefixSpace = match[1] ?? ''
-      const rawToken = match[2] ?? ''
-      const trimmedPath = rawToken.replace(/[.;:!?]+$/, '')
-      const trailingPunct = rawToken.slice(trimmedPath.length)
+    while ((match = inlineTokenRegex.exec(rest)) !== null) {
+      const tokenStart = match.index
+      const absStart = cursor + tokenStart
 
-      if (!isLikelyFileMentionPath(trimmedPath)) {
+      if (match[1] !== undefined) {
+        // @file mention branch
+        const prevChar = absStart > 0 ? line[absStart - 1] : undefined
+        if (prevChar !== undefined && !/\s/.test(prevChar)) {
+          continue
+        }
+        const rawToken = match[1]
+        const trimmedPath = rawToken.replace(/[.;:!?]+$/, '')
+        const trailingPunct = rawToken.slice(trimmedPath.length)
+
+        if (!isLikelyFileMentionPath(trimmedPath)) {
+          continue
+        }
+
+        if (tokenStart > lastIdx) {
+          nodes.push({ type: 'text', text: rest.slice(lastIdx, tokenStart) })
+        }
+
+        const isDirectory = trimmedPath.endsWith('/')
+        nodes.push({
+          type: 'fileMentionChip',
+          attrs: {
+            path: trimmedPath,
+            name: basenameOfPath(trimmedPath),
+            isDirectory
+          }
+        })
+
+        if (trailingPunct) {
+          nodes.push({ type: 'text', text: trailingPunct })
+        }
+        lastIdx = tokenStart + match[0].length
         continue
       }
 
-      const tokenStart = match.index + prefixSpace.length
-      if (tokenStart > lastIdx) {
-        nodes.push({ type: 'text', text: rest.slice(lastIdx, tokenStart) })
-      }
-
-      const isDirectory = trimmedPath.endsWith('/')
-      nodes.push({
-        type: 'fileMentionChip',
-        attrs: {
-          path: trimmedPath,
-          name: basenameOfPath(trimmedPath),
-          isDirectory
+      if (match[2] !== undefined) {
+        // Inline /command or /skill branch (known commands/skills only)
+        const prevChar = absStart > 0 ? line[absStart - 1] : undefined
+        if (prevChar !== undefined && !INLINE_SLASH_PREV_BOUNDARY_RE.test(prevChar)) {
+          continue
         }
-      })
 
-      if (trailingPunct) {
-        nodes.push({ type: 'text', text: trailingPunct })
+        const afterPos = tokenStart + match[0].length
+        const nextChar = line[cursor + afterPos]
+        if (nextChar !== undefined && INLINE_SLASH_NEXT_FORBIDDEN_RE.test(nextChar)) {
+          continue
+        }
+
+        const cmdName = match[2]
+        const category = resolveSlashCommandCategory(cmdName, knownCategories)
+        if (!category) {
+          continue
+        }
+
+        if (tokenStart > lastIdx) {
+          nodes.push({ type: 'text', text: rest.slice(lastIdx, tokenStart) })
+        }
+
+        nodes.push({
+          type: 'slashCommandChip',
+          attrs: { name: cmdName, category }
+        })
+        lastIdx = afterPos
       }
-      lastIdx = match.index + match[0].length
     }
 
     if (lastIdx < rest.length) {
@@ -491,11 +595,11 @@ export function serializeComposerDocToText(doc: ProseMirrorNode): string {
       if (!token) return
 
       if (prevKind === 'slash_or_flag') {
-        if (kind !== 'text' || (!/^\s/.test(token) && token !== '\n')) {
+        if (kind !== 'text' || !CHIP_TRAILING_NO_SPACE_RE.test(token)) {
           line += ' '
         }
       } else if (prevKind === 'file') {
-        if (kind !== 'text' || !/^[\s,，。；：！？、.!?;:)\]}>）】》"'`\n]/.test(token)) {
+        if (kind !== 'text' || !CHIP_TRAILING_NO_SPACE_RE.test(token)) {
           line += ' '
         }
       }

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import type {
   ApprovalMeta,
   ApprovalOption,
+  BackgroundTaskInfo,
   EffortLevel,
   EffortOption,
   ModelOption,
@@ -31,6 +32,15 @@ import {
   type StructuredAgentAdapter
 } from '../adapter-contract.js'
 import { AcpJsonRpcPeer, JsonRpcError } from './acp-json-rpc-peer.js'
+import {
+  advancesPastRunningExecute,
+  getAcpDialectTraits,
+  isAntigravityTaskKillCall,
+  isAntigravityTaskKillTermination,
+  type AcpDialectTraits
+} from './acp-dialect-traits.js'
+import { AcpStepBoundaryTracker } from './acp-step-boundary.js'
+import { mapAcpSessionUpdateToPlan } from '../plan-capture.js'
 
 const EFFORT_ORDER: readonly EffortLevel[] = ['low', 'medium', 'high', 'xhigh']
 const EFFORT_LABELS: Readonly<Record<EffortLevel, string>> = {
@@ -233,6 +243,10 @@ interface ActiveAcpSession {
   lastAppliedModel: string | null
   lastAppliedEffort: EffortLevel | null
   toolTitles: Map<string, ToolCallMeta>
+  runningExecutes: Map<string, ToolCallMeta>
+  backgroundTasks: Map<string, BackgroundTaskInfo>
+  pendingTaskKills: number
+  stepBoundary: AcpStepBoundaryTracker
 }
 
 function promptBlocks(
@@ -307,6 +321,13 @@ class AcpTurnPrompts {
 
   get cancelled(): boolean {
     return this.stopped
+  }
+
+  get hasPendingSteer(): boolean {
+    for (const receipt of this.pending.values()) {
+      if (receipt) return true
+    }
+    return false
   }
 
   readonly cancel = (): void => {
@@ -819,6 +840,10 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
   private cachedLiveCommands: SlashCommandItem[] = []
   private readonly sharedProcesses = new Map<string, SharedAcpProcess>()
   private readonly sessions = new Map<string, ActiveAcpSession>()
+  private readonly traits: AcpDialectTraits
+  private reactiveUpdateHandler:
+    | ((threadId: string, update: { text: string; title?: string; source?: string }) => void)
+    | null = null
 
   constructor(
     providerId: AcpProviderLaunchConfig['providerId'],
@@ -829,6 +854,13 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     this.spawnFn = options.spawnFn ?? spawn
     this.probeFn = options.probeFn
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_ACP_IDLE_TIMEOUT_MS
+    this.traits = getAcpDialectTraits(providerId)
+  }
+
+  setReactiveUpdateHandler(
+    handler: (threadId: string, update: { text: string; title?: string; source?: string }) => void
+  ): void {
+    this.reactiveUpdateHandler = handler
   }
 
   async probe(): Promise<ProviderProbeInfo> {
@@ -1209,6 +1241,10 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       if (stopped()) return cancelled
       session.activeTurnCallbacks = request.callbacks
       session.activeUsage = null
+      session.runningExecutes.clear()
+      session.backgroundTasks.clear()
+      session.pendingTaskKills = 0
+      session.stepBoundary.reset()
       const prompts = new AcpTurnPrompts(session, applied ? 'default' : mode, () => {
         session.process.abandonedSessions.add(session.sessionId)
         if (this.sessions.get(request.threadId) === session) this.detachSession(request.threadId)
@@ -1222,6 +1258,13 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
         stopped: interrupted || request.signal.aborted
       }
     } finally {
+      session.stepBoundary.clearTimers()
+      if (session.backgroundTasks.size > 0) {
+        session.backgroundTasks.clear()
+        request.callbacks.onBackgroundTasks?.([])
+      }
+      session.runningExecutes.clear()
+      session.pendingTaskKills = 0
       session.running = false
       session.activeTurnCallbacks = null
       session.prompts = null
@@ -1308,7 +1351,11 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       activeUsage: null,
       lastAppliedModel: null,
       lastAppliedEffort: null,
-      toolTitles: new Map()
+      toolTitles: new Map(),
+      runningExecutes: new Map(),
+      backgroundTasks: new Map(),
+      pendingTaskKills: 0,
+      stepBoundary: new AcpStepBoundaryTracker(this.traits.usageEndsModelStep)
     }
     this.sessions.set(threadId, session)
     proc.sessionsBySessionId.set(sessionId, session)
@@ -1410,13 +1457,80 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       return
     }
     const session = this.resolveSessionForParams(target, params)
-    const callbacks = session?.activeTurnCallbacks
-    if (!session || !callbacks || session.prompts?.cancelled) return
+    if (!session) return
 
     const rec = asRecord(params)
     const update = asRecord(rec?.update)
     if (!update) return
     const kind = typeof update.sessionUpdate === 'string' ? update.sessionUpdate : ''
+
+    const callbacks = session.activeTurnCallbacks
+    if (!callbacks || session.prompts?.cancelled) {
+      // Upstream orca `antigravity-dialect.ts` (`reactiveWakeups`): record out-of-turn reports after end_turn
+      if (this.traits.reactiveWakeups && !session.running) {
+        if (kind === 'agent_message_chunk') {
+          const content = asRecord(update.content)
+          if (content?.type === 'text' && typeof content.text === 'string' && content.text.trim()) {
+            this.reactiveUpdateHandler?.(session.threadId, {
+              text: content.text.trim(),
+              source: 'acp_reactive'
+            })
+          }
+        } else if (kind === 'tool_call_update') {
+          const rawStatus = typeof update.status === 'string' ? update.status : ''
+          if (rawStatus === 'completed' || rawStatus === 'failed' || rawStatus === 'error') {
+            const output = extractToolOutput(update.rawOutput, update.content)
+            const title = typeof update.title === 'string' ? update.title.trim() : '后台任务'
+            const summary = output?.trim()
+              ? `${title}（${rawStatus}）：${output.trim().slice(0, 500)}`
+              : `${title}（${rawStatus}）`
+            this.reactiveUpdateHandler?.(session.threadId, {
+              text: summary,
+              title,
+              source: 'acp_reactive'
+            })
+          }
+        }
+      }
+      return
+    }
+
+    // Upstream orca `acp-session-update.ts` (`advancesPastRunningExecute`):
+    // Promote running execute calls into background tasks when model advances past them.
+    if (this.traits.inTurnBackgroundExecute && advancesPastRunningExecute(update, this.traits)) {
+      const incomingToolCallId =
+        kind === 'tool_call' && typeof update.toolCallId === 'string' ? update.toolCallId : null
+      let promoted = false
+      for (const [execId, execMeta] of session.runningExecutes) {
+        if (incomingToolCallId && execId === incomingToolCallId) continue
+        if (!session.backgroundTasks.has(execId)) {
+          session.backgroundTasks.set(execId, {
+            taskId: execId,
+            taskType: 'local_bash',
+            description: execMeta.command || execMeta.title || '后台命令',
+            toolUseId: execId
+          })
+          promoted = true
+        }
+      }
+      if (promoted) {
+        callbacks.onBackgroundTasks?.(Array.from(session.backgroundTasks.values()))
+      }
+    }
+
+    const syncStepBoundary = (): void => {
+      if (!this.traits.usageEndsModelStep) return
+      session.stepBoundary.advance(update)
+      session.stepBoundary.sync({
+        hasBackgroundWork: session.backgroundTasks.size > 0 || session.runningExecutes.size > 0,
+        hasPendingSteer: Boolean(session.prompts?.hasPendingSteer),
+        onSettled: () => {
+          callbacks.onModelStepSettled?.({
+            backgroundTasks: Array.from(session.backgroundTasks.values())
+          })
+        }
+      })
+    }
 
     if (kind === 'agent_message_chunk') {
       const content = asRecord(update.content)
@@ -1424,6 +1538,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
         session.prompts?.onOutput()
         callbacks.onTextDelta(content.text)
       }
+      syncStepBoundary()
       return
     }
 
@@ -1433,6 +1548,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
         session.prompts?.onOutput()
         callbacks.onThinkingDelta(content.text)
       }
+      syncStepBoundary()
       return
     }
 
@@ -1446,7 +1562,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
         existing?.title ||
         'Tool call'
       const rawStatus = typeof update.status === 'string' ? update.status : 'in_progress'
-      const status: 'running' | 'completed' | 'error' =
+      let status: 'running' | 'completed' | 'error' =
         rawStatus === 'completed'
           ? 'completed'
           : rawStatus === 'failed' || rawStatus === 'error'
@@ -1454,10 +1570,30 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
             : 'running'
 
       const fields = extractCommandFields(update.rawInput)
-      const output = extractToolOutput(update.rawOutput, update.content)
+      let output = extractToolOutput(update.rawOutput, update.content)
+      const rawOutputRec = asRecord(update.rawOutput)
+      const exitCodeRaw = rawOutputRec?.exitCode ?? rawOutputRec?.exit_code
+      const exitCode = typeof exitCodeRaw === 'number' ? exitCodeRaw : undefined
+      const toolName = existing?.toolName || title
+
+      if (this.traits.inTurnBackgroundExecute) {
+        if (isAntigravityTaskKillCall(toolName, update.rawInput, rawStatus)) {
+          session.pendingTaskKills += 1
+        }
+        if (
+          status === 'error' &&
+          session.pendingTaskKills > 0 &&
+          isAntigravityTaskKillTermination(rawStatus, exitCode, output)
+        ) {
+          session.pendingTaskKills -= 1
+          status = 'completed'
+          output = output ? `${output}（已停止）` : '已停止'
+        }
+      }
+
       const meta: ToolCallMeta = {
         toolCallId,
-        toolName: existing?.toolName || title,
+        toolName,
         title,
         kind: existing?.kind || classifyToolKind(title, update.kind),
         command: fields.command ?? existing?.command,
@@ -1467,7 +1603,33 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
         output: output ?? existing?.output
       }
       session.toolTitles.set(toolCallId, meta)
+
+      if (this.traits.inTurnBackgroundExecute) {
+        if (status === 'running' && meta.kind === 'execute') {
+          session.runningExecutes.set(toolCallId, meta)
+        } else if (status === 'completed' || status === 'error') {
+          session.runningExecutes.delete(toolCallId)
+          if (session.backgroundTasks.delete(toolCallId)) {
+            callbacks.onBackgroundTasks?.(Array.from(session.backgroundTasks.values()))
+          }
+        }
+      }
+
       callbacks.onToolCall({ ...meta, status })
+      syncStepBoundary()
+      return
+    }
+
+    if (
+      kind === 'plan' ||
+      (this.traits.structuredPlanTasks && (kind === 'plan_update' || kind === 'plan_removed'))
+    ) {
+      const planUpdate = mapAcpSessionUpdateToPlan(update)
+      if (planUpdate) {
+        session.prompts?.onOutput()
+        callbacks.onPlanUpdate?.(planUpdate)
+      }
+      syncStepBoundary()
       return
     }
 
@@ -1477,7 +1639,11 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
         session.activeUsage = { ...(session.activeUsage ?? {}), ...usage }
         callbacks.onUsage?.(session.activeUsage)
       }
+      syncStepBoundary()
+      return
     }
+
+    syncStepBoundary()
   }
 
   private handleIncomingRequest(

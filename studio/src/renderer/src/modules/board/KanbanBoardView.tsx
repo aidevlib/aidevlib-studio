@@ -30,10 +30,11 @@ import {
   BOARD_LANE_STATUSES,
   WORK_ITEM_STATUSES,
   isBoardLaneStatus,
+  parseWorkItemMeta,
   type BoardLaneStatus
 } from '@/components/work/work-types'
 import { cn } from '@/lib/cn'
-import { KanbanCard, KanbanCardContent } from './KanbanCard'
+import { KanbanCard, KanbanCardContent, type ParentRequirementSummary } from './KanbanCard'
 
 export interface KanbanBoardViewProps {
   items: readonly WorkItemRecord[]
@@ -67,6 +68,7 @@ interface KanbanLaneColumnProps {
   host: WorkbenchModuleHostApi
   launchingWorkItemIds: Record<string, boolean>
   teamRunsByWorkItemId: Record<string, TeamRunRecord>
+  parentRequirementByItemId: Record<string, ParentRequirementSummary>
   unmetDepsByItemId?: Record<string, string[]>
   isDraggingAny: boolean
   onCreateInLane: (status: BoardLaneStatus) => void
@@ -85,6 +87,7 @@ function KanbanLaneColumn({
   host,
   launchingWorkItemIds,
   teamRunsByWorkItemId,
+  parentRequirementByItemId,
   unmetDepsByItemId,
   isDraggingAny,
   onCreateInLane,
@@ -145,6 +148,7 @@ function KanbanLaneColumn({
             host={host}
             isLaunching={Boolean(launchingWorkItemIds[item.id])}
             teamRun={teamRunsByWorkItemId[item.id] ?? null}
+            parentRequirement={parentRequirementByItemId[item.id] ?? null}
             unmetDeps={unmetDepsByItemId?.[item.id]}
             onOpenDetail={onOpenDetail}
             onOpenTeamRun={onOpenTeamRun}
@@ -209,6 +213,28 @@ export function KanbanBoardView({
     }
     return grouped
   }, [items])
+
+  const parentRequirementByItemId = useMemo(() => {
+    const byId = new Map<string, WorkItemRecord>()
+    for (const wi of allWorkItems) {
+      byId.set(wi.id, wi)
+    }
+    const map: Record<string, ParentRequirementSummary> = {}
+    for (const wi of items) {
+      const meta = parseWorkItemMeta(wi.metaJson)
+      const parentId =
+        wi.parentId ??
+        (typeof meta.requirementWorkItemId === 'string' && meta.requirementWorkItemId.trim()
+          ? meta.requirementWorkItemId.trim()
+          : null)
+      if (!parentId || parentId === wi.id) continue
+      const parent = byId.get(parentId)
+      if (parent) {
+        map[wi.id] = { id: parent.id, code: parent.code, title: parent.title }
+      }
+    }
+    return map
+  }, [allWorkItems, items])
 
   const activeDragItem = useMemo(
     () => (activeDragId ? (items.find((item) => item.id === activeDragId) ?? null) : null),
@@ -299,6 +325,7 @@ export function KanbanBoardView({
                   draggable={false}
                   isLaunching={Boolean(launchingWorkItemIds[item.id])}
                   teamRun={teamRunsByWorkItemId[item.id] ?? null}
+                  parentRequirement={parentRequirementByItemId[item.id] ?? null}
                   unmetDeps={unmetDepsByItemId?.[item.id]}
                   onOpenDetail={onOpenDetail}
                   onOpenTeamRun={onOpenTeamRun}
@@ -338,6 +365,7 @@ export function KanbanBoardView({
             host={host}
             launchingWorkItemIds={launchingWorkItemIds}
             teamRunsByWorkItemId={teamRunsByWorkItemId}
+            parentRequirementByItemId={parentRequirementByItemId}
             unmetDepsByItemId={unmetDepsByItemId}
             isDraggingAny={activeDragId !== null}
             onCreateInLane={onCreateInLane}
@@ -359,6 +387,7 @@ export function KanbanBoardView({
             host={host}
             isLaunching={Boolean(launchingWorkItemIds[activeDragItem.id])}
             teamRun={teamRunsByWorkItemId[activeDragItem.id] ?? null}
+            parentRequirement={parentRequirementByItemId[activeDragItem.id] ?? null}
             unmetDeps={unmetDepsByItemId?.[activeDragItem.id]}
             isOverlay
             onOpenDetail={onOpenDetail}

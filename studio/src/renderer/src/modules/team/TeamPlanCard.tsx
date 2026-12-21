@@ -4,6 +4,7 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronRight,
   Circle,
   Coins,
   FolderKanban,
@@ -27,8 +28,14 @@ import { usePmStore } from '@/store/pm-store'
 import { useWorkbenchStore } from '@/store/workbench-store'
 import { PROVIDER_DISPLAY_NAMES, ProviderIcon } from '@/components/icons/ProviderIcons'
 import { Button } from '@/components/ui/button'
+import { Tooltip } from '@/components/ui/tooltip'
 import { showToast } from '@/components/ui/toast'
 import { cn } from '@/lib/cn'
+import {
+  buildGuidedPhaseSteps,
+  getGuidedPlanningPhaseLabel,
+  getGuidedTestPolicyBadge
+} from './guided-phase-stepper'
 import {
   formatCacheHitRate,
   formatDurationShort,
@@ -77,6 +84,7 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [manualReplyDraft, setManualReplyDraft] = useState('')
   const [planRevisionDraft, setPlanRevisionDraft] = useState('')
+  const [approvalNoteDraft, setApprovalNoteDraft] = useState('')
 
   const isLiveRunning = run.status === 'running' || run.status === 'planning'
   const [nowTick, setNowTick] = useState(() => Date.now())
@@ -88,6 +96,8 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
   }, [isLiveRunning])
 
   const statusMeta = TEAM_RUN_STATUS_META[run.status]
+  const guidedPhaseSteps = run.flowKind === 'guided_plan' ? buildGuidedPhaseSteps(run) : []
+  const guidedTestPolicyBadge = getGuidedTestPolicyBadge(run)
   const kindMeta = WORK_ITEM_KIND_TEAM_META[run.kind]
   const enabledSteps = run.steps.filter((s) => s.enabled)
   const completedCount = enabledSteps.filter((s) => s.status === 'completed').length
@@ -158,8 +168,10 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
       await resolveTeamApproval({
         runId: run.id,
         requestId: run.pendingApproval.requestId,
-        optionId
+        optionId,
+        ...(approvalNoteDraft.trim() ? { note: approvalNoteDraft.trim() } : {})
       })
+      setApprovalNoteDraft('')
       showToast('已提交授权决定，协同继续推进', 'success')
     } catch (err) {
       showToast(err instanceof Error ? err.message : '提交授权失败', 'error')
@@ -303,6 +315,20 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
                 打回修复 {run.reviewRoundCount} 轮
               </span>
             )}
+            {guidedTestPolicyBadge && (
+              <Tooltip content={guidedTestPolicyBadge.reason}>
+                <span
+                  className={cn(
+                    'cursor-help rounded-md px-1.5 py-0.5 text-[11px] font-medium',
+                    guidedTestPolicyBadge.tone === 'smoke_only'
+                      ? 'bg-amber-500/10 text-amber-700 dark:bg-amber-500/18 dark:text-amber-300'
+                      : 'bg-sky-500/10 text-sky-700 dark:bg-sky-500/18 dark:text-sky-300'
+                  )}
+                >
+                  {guidedTestPolicyBadge.label}
+                </span>
+              </Tooltip>
+            )}
             {enabledSteps.length > 0 && (
               <span className="text-[11px] tabular-nums text-[var(--text-tertiary)]">
                 {completedCount}/{enabledSteps.length} 步骤
@@ -313,6 +339,38 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
           <h3 className="mt-1.5 text-[14px] font-semibold leading-snug text-[var(--text-primary)]">
             {run.title}
           </h3>
+          {guidedPhaseSteps.length > 0 && (
+            <div
+              aria-label="交接阶段进度"
+              className="mt-2 flex flex-wrap items-center gap-1 text-[11px]"
+            >
+              {guidedPhaseSteps.map((phaseStep, idx) => (
+                <div key={phaseStep.key} className="inline-flex items-center gap-1">
+                  {idx > 0 && (
+                    <ChevronRight className="size-3 shrink-0 text-[var(--text-tertiary)]/60" />
+                  )}
+                  <span
+                    className={cn(
+                      'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 transition-colors',
+                      phaseStep.state === 'active'
+                        ? 'bg-[var(--surface-active)] font-medium text-[var(--text-primary)]'
+                        : phaseStep.state === 'done'
+                          ? 'text-[var(--text-secondary)]'
+                          : 'text-[var(--text-tertiary)]'
+                    )}
+                  >
+                    {phaseStep.state === 'done' && (
+                      <Check className="size-3 shrink-0 text-emerald-500" strokeWidth={2.25} />
+                    )}
+                    {phaseStep.state === 'active' && isLiveRunning && (
+                      <Loader2 className="size-2.5 shrink-0 animate-spin text-blue-500" />
+                    )}
+                    <span>{phaseStep.label}</span>
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
           {run.triadBundle?.implPath && (
             <div className="mt-1 inline-flex max-w-full items-center rounded bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
               <span className="truncate">计划文件：{run.triadBundle.implPath}</span>
@@ -334,11 +392,17 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-amber-800 dark:text-amber-200">
                 <span>
-                  {run.pendingApproval.kind === 'test_cases_gate'
-                    ? '测试用例确认'
-                    : run.pendingApproval.kind === 'verify_gate'
-                      ? '开测确认'
-                      : `需要授权：${run.pendingApproval.roleName}`}
+                  {run.pendingApproval.kind === 'requirements_gate'
+                    ? '需求文件确认'
+                    : run.pendingApproval.kind === 'freeze_decision'
+                      ? '主控待拍板决策'
+                      : run.pendingApproval.kind === 'freeze_confirm'
+                        ? '冻结计划确认'
+                        : run.pendingApproval.kind === 'test_cases_gate'
+                          ? '测试用例确认'
+                          : run.pendingApproval.kind === 'verify_gate'
+                            ? '开测确认'
+                            : `需要授权：${run.pendingApproval.roleName}`}
                 </span>
                 <span className="font-mono text-[11px] opacity-80">
                   ({PROVIDER_DISPLAY_NAMES[run.pendingApproval.provider]})
@@ -352,9 +416,31 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
                   {run.pendingApproval.detail}
                 </pre>
               )}
+              {(run.pendingApproval.kind === 'freeze_decision' ||
+                run.pendingApproval.kind === 'requirements_gate') && (
+                <div className="mt-2 -m-1 p-1">
+                  <input
+                    type="text"
+                    value={approvalNoteDraft}
+                    onChange={(e) => setApprovalNoteDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        const rec =
+                          run.pendingApproval?.options.find((o) => o.recommended) ??
+                          run.pendingApproval?.options[0]
+                        if (rec) void handleResolveApproval(rec.id)
+                      }
+                    }}
+                    placeholder="可选：补充意见（将随选择一并提交给主控）…"
+                    className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+                  />
+                </div>
+              )}
               <div className="mt-2.5 flex flex-wrap items-center gap-2">
                 {run.pendingApproval.options.map((opt) => {
-                  const isAllow = (opt.kind ?? '').startsWith('allow')
+                  const isAllow = (opt.kind ?? '').startsWith('allow') || opt.recommended === true
                   return (
                     <Button
                       key={opt.id}
@@ -366,7 +452,12 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
                       {busyAction === `approval:${opt.id}` && (
                         <Loader2 className="size-3 animate-spin" />
                       )}
-                      {opt.label}
+                      <span>{opt.label}</span>
+                      {opt.recommended && (
+                        <span className="rounded bg-white/20 px-1 py-0.5 text-[10px] font-medium">
+                          推荐
+                        </span>
+                      )}
                     </Button>
                   )
                 })}
@@ -539,37 +630,39 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
               {run.guidedPlanMarkdown.slice(0, 900)}
               {run.guidedPlanMarkdown.length > 900 ? '\n…（点击右上角「阅读完整计划」查看全文）' : ''}
             </pre>
-            <div className="mt-2.5 flex flex-wrap items-center gap-2">
-              <div className="-m-1 min-w-0 flex-1 p-1">
-                <input
-                  type="text"
-                  value={planRevisionDraft}
-                  onChange={(e) => setPlanRevisionDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
-                      void handleReviseGuidedPlan()
-                    }
-                  }}
-                  placeholder="核实有误或需微调？输入修改意见，按 Enter 让规划角色原会话修订…"
-                  className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
-                />
+            {!run.guidedFlow && !run.frozenAt && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                <div className="-m-1 min-w-0 flex-1 p-1">
+                  <input
+                    type="text"
+                    value={planRevisionDraft}
+                    onChange={(e) => setPlanRevisionDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        void handleReviseGuidedPlan()
+                      }
+                    }}
+                    placeholder="核实有误或需微调？输入修改意见，按 Enter 让规划角色原会话修订…"
+                    className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+                  />
+                </div>
+                <Button
+                  variant="soft"
+                  size="sm"
+                  disabled={!planRevisionDraft.trim() || busyAction !== null}
+                  onClick={() => void handleReviseGuidedPlan()}
+                >
+                  {busyAction === 'revise-plan' ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Send className="size-3.5" />
+                  )}
+                  按意见修订
+                </Button>
               </div>
-              <Button
-                variant="soft"
-                size="sm"
-                disabled={!planRevisionDraft.trim() || busyAction !== null}
-                onClick={() => void handleReviseGuidedPlan()}
-              >
-                {busyAction === 'revise-plan' ? (
-                  <Loader2 className="size-3.5 animate-spin" />
-                ) : (
-                  <Send className="size-3.5" />
-                )}
-                按意见修订
-              </Button>
-            </div>
+            )}
           </div>
         )}
 
@@ -628,7 +721,7 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex min-w-0 items-center gap-2 text-[var(--text-primary)]">
                   <Loader2 className="size-3.5 shrink-0 animate-spin text-blue-500" />
-                  <span>主控正在与实施端并行编写验收测试用例…</span>
+                  <span>测试角色正在与实施端并行编写验收测试用例…</span>
                 </div>
                 {run.guidedTestCases.threadId && (
                   <Button
@@ -703,7 +796,7 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
             <Loader2 className="size-3.5 shrink-0 animate-spin text-blue-500" />
             <span>
               {run.flowKind === 'guided_plan'
-                ? `${run.guidedPlannerRole === 'implementer' ? '实施角色' : '主控角色'}正在依据主对话需求执行原生 Plan 并生成实施计划…`
+                ? getGuidedPlanningPhaseLabel(run)
                 : `规划总控（${PROVIDER_DISPLAY_NAMES[run.coordinatorProvider]} · ${formatShortModel(run.coordinatorModelId)}）正在只读分析仓库并拆解跨 CLI 实施步骤…`}
             </span>
             <span className="shrink-0 font-mono text-[11px] text-[var(--text-tertiary)] tabular-nums">

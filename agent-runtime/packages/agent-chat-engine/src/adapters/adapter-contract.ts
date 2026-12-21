@@ -10,6 +10,7 @@ import type {
   EffortLevel,
   ModelOption,
   PermissionMode,
+  PlanItemPayload,
   ProviderId,
   ProviderProbeInfo,
   QuestionAnswer,
@@ -84,8 +85,10 @@ export interface AdapterTurnCallbacks {
   onCheckpoint?: (id: string) => void
   onSessionId?: (nativeSessionId: string) => void
   onPhaseChange?: (phase: TurnPhase) => void
-  onTextDelta: (delta: string) => void
+  onTextDelta: (delta: string, meta?: { streamId?: string }) => void
   onThinkingDelta: (delta: string) => void
+  /** Discards previously streamed open draft items by stream/item id (Contract §12.3, D26). */
+  onDiscardText?: (streamIds: string[]) => void
   onToolCall: (toolCall: ToolCallMeta & { status: 'running' | 'completed' | 'error' }) => void
   onApprovalRequest: (
     approval: ApprovalMeta,
@@ -102,6 +105,12 @@ export interface AdapterTurnCallbacks {
   onSubagentUpdate?: (update: { toolUseId: string; patch: Partial<SubagentMeta> }) => void
   /** Full live background-task set of this session; replaces any previous set. */
   onBackgroundTasks?: (tasks: BackgroundTaskInfo[]) => void
+  /** Structured native plan / todo progress emitted by Claude, Codex, or ACP CLIs. */
+  onPlanUpdate?: (update: PlanItemPayload) => void
+  /** Emitted when a step-bounded ACP dialect settles a reply while background work keeps the turn open (Contract §12.4, D27). */
+  onModelStepSettled?: (info: { backgroundTasks: BackgroundTaskInfo[] }) => void
+  /** Emitted for out-of-turn reactive background reports after `end_turn` (Contract §12.4, D27). */
+  onReactiveUpdate?: (update: { text: string; title?: string; source?: string }) => void
 }
 
 export interface AdapterRunTurnRequest {
@@ -116,6 +125,9 @@ export interface AdapterRunTurnRequest {
   permissionMode?: PermissionMode
   executionMode?: TurnExecutionMode
   nativeSessionId: string | null
+  /** Recorded parent session ID & checkpoint for native fork recovery fallback (Contract §12.5, D29). */
+  forkParentNativeSessionId?: string | null
+  forkCheckpoint?: string | null
   signal: AbortSignal
   callbacks: AdapterTurnCallbacks
 }
@@ -143,6 +155,10 @@ export interface StructuredAgentAdapter {
   }>
   /** Stop one background task (e.g. a subagent) of the thread's running turn; false when not possible. */
   stopTask?(threadId: string, taskId: string): Promise<boolean>
+  /** Optional hook for out-of-turn reactive background updates after `end_turn` (Contract §12.4, D27). */
+  setReactiveUpdateHandler?(
+    handler: (threadId: string, update: { text: string; title?: string; source?: string }) => void
+  ): void
   disposeThread?(threadId: string): Promise<void>
   disposeAll(): Promise<void>
 }

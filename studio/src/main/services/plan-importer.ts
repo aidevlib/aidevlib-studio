@@ -2067,7 +2067,16 @@ export async function detectPlanBundleForFile(
     ...(specInfo.frontmatter.handoff_status
       ? { handoffStatus: specInfo.frontmatter.handoff_status }
       : {}),
-    ...(implInfo.frontmatter.status ? { implStatus: implInfo.frontmatter.status } : {}),
+    ...(implInfo.frontmatter.status ||
+    implInfo.frontmatter.impl_status ||
+    specInfo.frontmatter.impl_status
+      ? {
+          implStatus:
+            implInfo.frontmatter.status ||
+            implInfo.frontmatter.impl_status ||
+            specInfo.frontmatter.impl_status
+        }
+      : {}),
     ...(freezeInfo.frozenAt ? { frozenAt: freezeInfo.frozenAt } : {})
   }
 }

@@ -172,6 +172,28 @@ describe('composer-token-nodes', () => {
       plannerRole: 'coordinator',
       supplement: '补充性能要求'
     })
+    expect(
+      parseWorkbenchCommandInput('/dev --from-plan --confirm --no-test 只改一个文案')
+    ).toEqual({
+      command: 'dev',
+      flow: 'from_plan',
+      executionMode: 'confirm',
+      testPolicy: 'smoke_only',
+      supplement: '只改一个文案'
+    })
+    expect(
+      parseWorkbenchCommandInput('/dev --from-req --no-test --test 必须测试')
+    ).toEqual({
+      command: 'dev',
+      flow: 'from_req',
+      testPolicy: 'tester',
+      supplement: '必须测试'
+    })
+    expect(parseWorkbenchCommandInput('/dev --test --no-test 后出现生效')).toEqual({
+      command: 'dev',
+      testPolicy: 'smoke_only',
+      supplement: '后出现生效'
+    })
     expect(parseWorkbenchCommandInput('/spec run --auto INT-1a')).toEqual({
       command: 'spec',
       subcommand: 'run',
@@ -264,5 +286,83 @@ describe('composer-token-nodes', () => {
       fallbackUnknownSlashCategory: 'agent'
     })
     expect(pathDoc.content[0]?.content?.every((n) => n.type === 'text')).toBe(true)
+  })
+
+  it('formats inline built-in commands and discovered skills anywhere in a message without matching paths or URLs', () => {
+    const known = new Map<string, SlashCommandCategory>([
+      ['bpmn-nova', 'skill'],
+      ['plan-writing', 'skill'],
+      ['ops:deploy', 'agent']
+    ])
+
+    // Exact regression scenario from screenshot: repo path stays text, inline /team becomes chip
+    const screenshotMsg =
+      'aidevlib/bpmn-nova 的改动需求 直接再组件里面创建 一个计划 然后给出启动词 我去对应的对话执行， 然后这里冷读 可以利用当前 /team 启动实施端让他去冷读 然后把结果告诉主控 看看是否有什么需要调整的'
+    const screenshotDoc = parsePlainTextToComposerContent(screenshotMsg, known, {
+      fallbackUnknownSlashCategory: 'agent'
+    })
+    const screenshotSlashChips = (screenshotDoc.content[0]?.content ?? []).filter(
+      (n) => n.type === 'slashCommandChip'
+    )
+    expect(screenshotSlashChips).toEqual([
+      { type: 'slashCommandChip', attrs: { name: 'team', category: 'workbench' } }
+    ])
+
+    const extensions = [StarterKit, SlashCommandChip, CommandFlagChip, FileMentionChip]
+    expect(generateText(screenshotDoc, extensions, { blockSeparator: '\n' })).toBe(screenshotMsg)
+
+    // Multi-line + CJK punctuation + backticks + discovered skills + custom colon command
+    const multiLine = [
+      '第一行先参考（/plan-writing），再结合 `/bpmn-nova` 输出方案。',
+      '/team 启动实施端，或者用 /goal 和 /ops:deploy 验证，参考 @src/team/index.ts'
+    ].join('\n')
+    const multiDoc = parsePlainTextToComposerContent(multiLine, known, {
+      fallbackUnknownSlashCategory: 'agent'
+    })
+
+    const allSlashChips = multiDoc.content.flatMap((p) =>
+      (p.content ?? []).filter((n) => n.type === 'slashCommandChip')
+    )
+    expect(allSlashChips).toEqual([
+      { type: 'slashCommandChip', attrs: { name: 'plan-writing', category: 'skill' } },
+      { type: 'slashCommandChip', attrs: { name: 'bpmn-nova', category: 'skill' } },
+      { type: 'slashCommandChip', attrs: { name: 'team', category: 'workbench' } },
+      { type: 'slashCommandChip', attrs: { name: 'goal', category: 'skill' } },
+      { type: 'slashCommandChip', attrs: { name: 'ops:deploy', category: 'agent' } }
+    ])
+
+    const allFileChips = multiDoc.content.flatMap((p) =>
+      (p.content ?? []).filter((n) => n.type === 'fileMentionChip')
+    )
+    expect(allFileChips).toEqual([
+      {
+        type: 'fileMentionChip',
+        attrs: { path: 'src/team/index.ts', name: 'index.ts', isDirectory: false }
+      }
+    ])
+
+    expect(generateText(multiDoc, extensions, { blockSeparator: '\n' })).toBe(multiLine)
+
+    // Serialize through ProseMirror preserves punctuation without inserting stray spaces
+    const schema = getSchema(extensions)
+    const pmDoc = schema.node('doc', null, [
+      schema.node('paragraph', null, [
+        schema.text('先用（'),
+        schema.nodes.slashCommandChip!.create({ name: 'team', category: 'workbench' }),
+        schema.text('），确认一下')
+      ])
+    ])
+    expect(serializeComposerDocToText(pmDoc)).toBe('先用（/team），确认一下')
+  })
+
+  it('never misclassifies inline filesystem paths, URLs, or unknown slash tokens as chips', () => {
+    const known = new Map<string, SlashCommandCategory>([['bpmn-nova', 'skill']])
+    const input =
+      '检查 /etc/hosts、/tmp 目录、/api/v1/users、https://example.com/team、foo/team、/team/sub 和 /team.ts 以及 /unknown-token'
+    const doc = parsePlainTextToComposerContent(input, known, {
+      fallbackUnknownSlashCategory: 'agent'
+    })
+    const chips = (doc.content[0]?.content ?? []).filter((n) => n.type !== 'text')
+    expect(chips).toEqual([])
   })
 })

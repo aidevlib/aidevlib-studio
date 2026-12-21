@@ -12,6 +12,7 @@ import {
   MessageSquare,
   Coins,
   FileDiff,
+  FileText,
   FolderKanban,
   GitCommitHorizontal,
   Hand,
@@ -60,8 +61,10 @@ import {
   DropdownMenuTrigger
 } from '@/components/ui/menu'
 import { Button } from '@/components/ui/button'
+import { Tooltip } from '@/components/ui/tooltip'
 import { showToast } from '@/components/ui/toast'
 import { cn } from '@/lib/cn'
+import { buildGuidedPhaseSteps, getGuidedTestPolicyBadge } from './guided-phase-stepper'
 import {
   BOARD_MESSAGE_KIND_LABELS,
   buildRoleSessionSummaries,
@@ -247,9 +250,23 @@ function TeamRunDetailContent({
     [run.coordinatorThreadId, run.leadThreadByUnit]
   )
 
-  // Structured approval options (Tier B lead-decision) default to the recommended one
+  const guidedPhaseSteps = useMemo(
+    () => (run.flowKind === 'guided_plan' ? buildGuidedPhaseSteps(run) : []),
+    [run]
+  )
+  const guidedTestPolicyBadge = useMemo(() => getGuidedTestPolicyBadge(run), [run])
+  const guidedPlanTaskProgress = useMemo(() => {
+    if (run.flowKind !== 'guided_plan' || !run.planId) return null
+    const tasks = workItems.filter((w) => w.planId === run.planId && w.id !== run.workItemId)
+    if (tasks.length === 0) return null
+    const done = tasks.filter((w) => w.status === 'done').length
+    return { done, total: tasks.length }
+  }, [run.flowKind, run.planId, run.workItemId, workItems])
+
+  // Structured approval options (Tier B lead-decision or freeze_decision) default to the recommended one
   const approvalHasStructuredOptions = Boolean(
-    run.pendingApproval?.options.some((o) => o.id.startsWith('approve_patch:'))
+    run.pendingApproval?.options.some((o) => o.id.startsWith('approve_patch:')) ||
+      (run.pendingApproval?.kind === 'freeze_decision' && run.pendingApproval.options.length > 0)
   )
   const pendingRequestId = run.pendingApproval?.requestId ?? null
   const approvalNoteDraft = approvalNoteState.key === pendingRequestId ? approvalNoteState.value : ''
@@ -1136,13 +1153,19 @@ function TeamRunDetailContent({
                   <div className="min-w-0 flex-1 space-y-2">
                     <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
                       <span>
-                        {run.pendingApproval.kind === 'test_cases_gate'
-                          ? '测试用例确认'
-                          : run.pendingApproval.kind === 'verify_gate'
-                            ? '开测确认'
-                            : run.pendingApproval.kind === 'tier_b_patch'
-                              ? 'Tier B 方案审批'
-                              : '待授权操作'}{' '}
+                        {run.pendingApproval.kind === 'requirements_gate'
+                          ? '需求文件确认'
+                          : run.pendingApproval.kind === 'freeze_decision'
+                            ? '主控待拍板决策'
+                            : run.pendingApproval.kind === 'freeze_confirm'
+                              ? '冻结计划确认'
+                              : run.pendingApproval.kind === 'test_cases_gate'
+                                ? '测试用例确认'
+                                : run.pendingApproval.kind === 'verify_gate'
+                                  ? '开测确认'
+                                  : run.pendingApproval.kind === 'tier_b_patch'
+                                    ? 'Tier B 方案审批'
+                                    : '待授权操作'}{' '}
                         · {run.pendingApproval.roleName}（
                         {PROVIDER_DISPLAY_NAMES[run.pendingApproval.provider]}）
                       </span>
@@ -1213,7 +1236,11 @@ function TeamRunDetailContent({
                     {approvalHasStructuredOptions && (
                       <div className="divide-y divide-[var(--border-whisper)]">
                         {run.pendingApproval.options
-                          .filter((o) => o.id.startsWith('approve_patch:'))
+                          .filter((o) =>
+                            run.pendingApproval?.kind === 'freeze_decision'
+                              ? true
+                              : o.id.startsWith('approve_patch:')
+                          )
                           .map((opt) => (
                             <button
                               key={opt.id}
@@ -1249,12 +1276,21 @@ function TeamRunDetailContent({
                       </div>
                     )}
 
-                    {(approvalHasStructuredOptions || run.pendingApproval.kind === 'verify_gate') && (
+                    {(approvalHasStructuredOptions ||
+                      run.pendingApproval.kind === 'verify_gate' ||
+                      run.pendingApproval.kind === 'requirements_gate') && (
                       <div className="-m-1 p-1">
                         <input
                           type="text"
                           value={approvalNoteDraft}
                           onChange={(e) => setApprovalNoteDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                            if (e.key === 'Enter' && selectedApprovalOption) {
+                              e.preventDefault()
+                              void handleResolveApproval(selectedApprovalOption)
+                            }
+                          }}
                           placeholder="可选：补充意见（会一并交给主控 / 记录到协同板）…"
                           className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
                         />
@@ -1276,11 +1312,20 @@ function TeamRunDetailContent({
                           ) : (
                             <Check className="size-3.5" />
                           )}
-                          批准所选方案并打补丁
+                          {run.pendingApproval.kind === 'freeze_decision'
+                            ? '提交选择并输出冻结版'
+                            : '批准所选方案并打补丁'}
                         </Button>
                       )}
                       {run.pendingApproval.options
-                        .filter((o) => !(approvalHasStructuredOptions && o.id.startsWith('approve_patch:')))
+                        .filter(
+                          (o) =>
+                            !(
+                              approvalHasStructuredOptions &&
+                              (run.pendingApproval?.kind === 'freeze_decision' ||
+                                o.id.startsWith('approve_patch:'))
+                            )
+                        )
                         .map((opt) => (
                           <Button
                             key={opt.id}
@@ -1339,37 +1384,291 @@ function TeamRunDetailContent({
                   <pre className="mt-2 max-h-48 overflow-y-auto rounded-lg bg-[var(--surface-canvas)]/80 px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)]">
                     {run.guidedPlanMarkdown}
                   </pre>
-                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                    <div className="-m-1 min-w-0 flex-1 p-1">
-                      <input
-                        type="text"
-                        value={planRevisionDraft}
-                        onChange={(e) => setPlanRevisionDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                          if (e.key === 'Enter') {
-                            e.preventDefault()
-                            void handleReviseGuidedPlan()
-                          }
-                        }}
-                        placeholder="输入需要调整或补充的计划意见，按 Enter 交规划角色原会话修订…"
-                        className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
-                      />
+                  {!run.guidedFlow && !run.frozenAt && (
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      <div className="-m-1 min-w-0 flex-1 p-1">
+                        <input
+                          type="text"
+                          value={planRevisionDraft}
+                          onChange={(e) => setPlanRevisionDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                            if (e.key === 'Enter') {
+                              e.preventDefault()
+                              void handleReviseGuidedPlan()
+                            }
+                          }}
+                          placeholder="输入需要调整或补充的计划意见，按 Enter 交规划角色原会话修订…"
+                          className="h-8 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-canvas)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+                        />
+                      </div>
+                      <Button
+                        variant="soft"
+                        size="sm"
+                        disabled={!planRevisionDraft.trim() || busyAction !== null}
+                        onClick={() => void handleReviseGuidedPlan()}
+                      >
+                        {busyAction === 'revise-plan' ? (
+                          <Loader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <Send className="size-3.5" />
+                        )}
+                        按意见修订
+                      </Button>
                     </div>
-                    <Button
-                      variant="soft"
-                      size="sm"
-                      disabled={!planRevisionDraft.trim() || busyAction !== null}
-                      onClick={() => void handleReviseGuidedPlan()}
-                    >
-                      {busyAction === 'revise-plan' ? (
-                        <Loader2 className="size-3.5 animate-spin" />
-                      ) : (
-                        <Send className="size-3.5" />
+                  )}
+                </div>
+              )}
+
+            {/* T11 (AC-23): Flat, single-layer Guided Handoff Progress, Cold-Read Report & Freeze Record */}
+            {run.flowKind === 'guided_plan' &&
+              (guidedPhaseSteps.length > 0 ||
+                guidedPlanTaskProgress ||
+                run.guidedBundle ||
+                run.coldReadReport ||
+                run.leadFreeze) && (
+                <div className="mb-4 divide-y divide-[var(--border-whisper)] border-b border-[var(--border-whisper)] pb-3">
+                  {/* Phase stepper + test policy + plan progress x/y */}
+                  <div className="space-y-2.5 py-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1 text-[11.5px]">
+                        {guidedPhaseSteps.map((phaseStep, idx) => (
+                          <div key={phaseStep.key} className="inline-flex items-center gap-1">
+                            {idx > 0 && (
+                              <ChevronRight className="size-3 shrink-0 text-[var(--text-tertiary)]/60" />
+                            )}
+                            <span
+                              className={cn(
+                                'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5',
+                                phaseStep.state === 'active'
+                                  ? 'bg-[var(--surface-active)] font-medium text-[var(--text-primary)]'
+                                  : phaseStep.state === 'done'
+                                    ? 'text-[var(--text-secondary)]'
+                                    : 'text-[var(--text-tertiary)]'
+                              )}
+                            >
+                              {phaseStep.state === 'done' && (
+                                <Check className="size-3 shrink-0 text-emerald-500" strokeWidth={2.25} />
+                              )}
+                              <span>{phaseStep.label}</span>
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                      {guidedTestPolicyBadge && (
+                        <Tooltip content={guidedTestPolicyBadge.reason}>
+                          <span
+                            className={cn(
+                              'cursor-help rounded-md px-2 py-0.5 text-[11px] font-medium',
+                              guidedTestPolicyBadge.tone === 'smoke_only'
+                                ? 'bg-amber-500/10 text-amber-700 dark:bg-amber-500/18 dark:text-amber-300'
+                                : 'bg-sky-500/10 text-sky-700 dark:bg-sky-500/18 dark:text-sky-300'
+                            )}
+                          >
+                            {guidedTestPolicyBadge.label}
+                          </span>
+                        </Tooltip>
                       )}
-                      按意见修订
-                    </Button>
+                    </div>
+
+                    {guidedPlanTaskProgress && (
+                      <div className="flex items-center gap-3 text-xs">
+                        <span className="shrink-0 font-medium text-[var(--text-secondary)] tabular-nums">
+                          计划进度 {guidedPlanTaskProgress.done}/{guidedPlanTaskProgress.total}
+                        </span>
+                        <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-[var(--surface-pill)]">
+                          <div
+                            className="h-full rounded-full bg-emerald-500 transition-[width] duration-200"
+                            style={{
+                              width: `${Math.round(
+                                (guidedPlanTaskProgress.done / guidedPlanTaskProgress.total) * 100
+                              )}%`
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {run.guidedBundle &&
+                      (run.guidedBundle.specPath ||
+                        run.guidedBundle.nativePath ||
+                        run.guidedBundle.implPath ||
+                        run.guidedBundle.acceptPath) && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {(
+                            [
+                              ['需求文档', run.guidedBundle.specPath],
+                              ['原始计划', run.guidedBundle.nativePath],
+                              ['冻结计划', run.guidedBundle.implPath],
+                              ['验收用例', run.guidedBundle.acceptPath]
+                            ] as Array<[string, string | null]>
+                          )
+                            .filter((entry): entry is [string, string] => Boolean(entry[1]))
+                            .map(([label, relPath]) => (
+                              <button
+                                key={relPath}
+                                type="button"
+                                onClick={() => {
+                                  openRightDrawerTab('files', relPath)
+                                  onClose()
+                                }}
+                                title={relPath}
+                                className="inline-flex h-7 max-w-[240px] cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--surface-pill)] px-2 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                              >
+                                <FileText className="size-3 shrink-0" />
+                                <span className="shrink-0 font-medium">{label}</span>
+                                <span className="truncate font-mono text-[10.5px] opacity-75">
+                                  {relPath.split('/').pop()}
+                                </span>
+                              </button>
+                            ))}
+                        </div>
+                      )}
                   </div>
+
+                  {/* Cold-Read Report (Flow A) */}
+                  {run.coldReadReport && (
+                    <div className="space-y-2 py-3 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-[var(--text-primary)]">冷读报告</span>
+                        <span
+                          className={cn(
+                            'rounded-md px-1.5 py-0.5 text-[10.5px] font-medium',
+                            run.coldReadReport.readyAsIs
+                              ? 'bg-emerald-500/10 text-emerald-700 dark:bg-emerald-500/18 dark:text-emerald-300'
+                              : 'bg-amber-500/10 text-amber-700 dark:bg-amber-500/18 dark:text-amber-300'
+                          )}
+                        >
+                          {run.coldReadReport.readyAsIs ? '可直接开工' : '需主控优化答复'}
+                        </span>
+                      </div>
+                      {run.coldReadReport.understanding && (
+                        <p className="leading-relaxed text-[var(--text-secondary)]">
+                          {run.coldReadReport.understanding}
+                        </p>
+                      )}
+                      {run.coldReadReport.questions.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="text-[11px] font-medium text-[var(--text-tertiary)]">
+                            疑问（{run.coldReadReport.questions.length}）
+                          </div>
+                          <ul className="space-y-1 text-[11.5px] text-[var(--text-secondary)]">
+                            {run.coldReadReport.questions.map((q) => (
+                              <li key={q.id} className="leading-relaxed">
+                                <span className="font-mono font-medium text-[var(--text-primary)]">
+                                  {q.id}
+                                </span>
+                                ：{q.text}
+                                {q.ref && (
+                                  <span className="ml-1.5 font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                                    ({q.ref})
+                                  </span>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {run.coldReadReport.risks.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="text-[11px] font-medium text-[var(--text-tertiary)]">
+                            风险（{run.coldReadReport.risks.length}）
+                          </div>
+                          <ul className="list-disc space-y-0.5 pl-4 text-[11.5px] text-[var(--text-secondary)]">
+                            {run.coldReadReport.risks.map((risk, idx) => (
+                              <li key={idx}>{risk}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {run.coldReadReport.suggestions.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="text-[11px] font-medium text-[var(--text-tertiary)]">
+                            修改建议（{run.coldReadReport.suggestions.length}）
+                          </div>
+                          <ul className="space-y-1 text-[11.5px] text-[var(--text-secondary)]">
+                            {run.coldReadReport.suggestions.map((s) => (
+                              <li key={s.id} className="leading-relaxed">
+                                <span className="font-mono font-medium text-[var(--text-primary)]">
+                                  {s.id}
+                                </span>
+                                ：{s.text}
+                                {s.ref && (
+                                  <span className="ml-1.5 font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                                    ({s.ref})
+                                  </span>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Lead Freeze Record */}
+                  {run.leadFreeze && (
+                    <div className="space-y-2 py-3 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-semibold text-[var(--text-primary)]">冻结记录</span>
+                        {run.leadFreeze.autoNormalized && (
+                          <span className="rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700 dark:bg-amber-500/18 dark:text-amber-300">
+                            已自动规整
+                          </span>
+                        )}
+                        {run.leadFreeze.testPolicyVetoed && (
+                          <span className="rounded-md bg-sky-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700 dark:bg-sky-500/18 dark:text-sky-300">
+                            小改动门槛否决
+                          </span>
+                        )}
+                      </div>
+                      {run.leadFreeze.summary && (
+                        <p className="leading-relaxed text-[var(--text-secondary)]">
+                          {run.leadFreeze.summary}
+                        </p>
+                      )}
+                      {run.leadFreeze.userChoice && (
+                        <div className="bg-sky-500/[0.06] px-2.5 py-2 text-[11.5px] text-[var(--text-secondary)] dark:bg-sky-500/[0.11]">
+                          <span className="font-medium text-[var(--text-primary)]">用户选择：</span>
+                          <span>{run.leadFreeze.userChoice.label || run.leadFreeze.userChoice.optionId}</span>
+                          {run.leadFreeze.userChoice.note && (
+                            <span className="ml-1.5 text-[var(--text-tertiary)]">
+                              （补充：{run.leadFreeze.userChoice.note}）
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {run.leadFreeze.answers.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="text-[11px] font-medium text-[var(--text-tertiary)]">
+                            主控答复（{run.leadFreeze.answers.length}）
+                          </div>
+                          <ul className="space-y-1 text-[11.5px] text-[var(--text-secondary)]">
+                            {run.leadFreeze.answers.map((a) => (
+                              <li key={a.id} className="leading-relaxed">
+                                <span className="font-mono font-medium text-[var(--text-primary)]">
+                                  {a.id}
+                                </span>
+                                ：{a.text}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {run.leadFreeze.changes.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="text-[11px] font-medium text-[var(--text-tertiary)]">
+                            相对原始计划修改点（{run.leadFreeze.changes.length}）
+                          </div>
+                          <ul className="list-disc space-y-0.5 pl-4 text-[11.5px] text-[var(--text-secondary)]">
+                            {run.leadFreeze.changes.map((ch, idx) => (
+                              <li key={idx}>{ch}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1421,7 +1720,7 @@ function TeamRunDetailContent({
                     <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-primary)]">
                       <span className="inline-flex items-center gap-2">
                         <Loader2 className="size-3.5 animate-spin text-blue-500" />
-                        主控正在并行编写验收测试用例…
+                        测试角色正在并行编写验收测试用例…
                       </span>
                       {run.guidedTestCases.threadId && (
                         <Button

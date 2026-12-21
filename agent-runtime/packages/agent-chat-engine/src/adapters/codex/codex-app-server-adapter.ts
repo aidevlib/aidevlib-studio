@@ -26,6 +26,8 @@ import {
 } from '../adapter-contract.js'
 import { parseAcpFormElicitation } from '../acp/acp-form-elicitation.js'
 import { AcpJsonRpcPeer, JsonRpcError } from '../acp/acp-json-rpc-peer.js'
+import { mapCodexNotificationToPlan } from '../plan-capture.js'
+import { CodexOpenTextItems } from './codex-open-text-items.js'
 
 const CODEX_FALLBACK_MODELS: readonly ModelOption[] = [
   {
@@ -352,6 +354,8 @@ interface ActiveCodexTurn {
   codexPerm: ReturnType<typeof resolveCodexPermissionConfig>
   latestUsage: TurnUsage | null
   codexUsageTracker: CodexUsageTracker
+  openTextItems: CodexOpenTextItems
+  planDraftByItemId: Map<string, string>
   activeTurnId: string | null
   openingEvents: Array<{ method: string; params: Record<string, unknown> }> | null
   interrupting: boolean
@@ -546,12 +550,67 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
     }
     if (turn.stopped && method !== 'turn/completed') return
 
+    const flushDiscards = (incomingItemId: string | null, incomingType?: string): void => {
+      const discarded = turn.openTextItems.consumeDiscardsForOutput(incomingItemId, incomingType)
+      if (discarded.length === 0) return
+      const textIds: string[] = []
+      for (const entry of discarded) {
+        if (entry.type === 'plan') {
+          turn.planDraftByItemId.delete(entry.itemId)
+          turn.request.callbacks.onPlanUpdate?.({
+            source: 'codex_plan_item',
+            planId: entry.itemId,
+            removed: true
+          })
+        } else {
+          textIds.push(entry.itemId)
+        }
+      }
+      if (textIds.length > 0) {
+        turn.request.callbacks.onDiscardText?.(textIds)
+      }
+    }
+
+    const readItemId = (obj: Record<string, unknown>): string | undefined => {
+      const direct = obj.itemId ?? obj.item_id
+      if (typeof direct === 'string' && direct.trim()) return direct.trim()
+      const nested = asRecord(obj.item)?.id
+      return typeof nested === 'string' && nested.trim() ? nested.trim() : undefined
+    }
+
     if (method === 'item/agentMessage/delta' || method === 'codex/event/agent_message_delta') {
       const delta = typeof rec.delta === 'string' ? rec.delta : ''
-      if (delta) turn.request.callbacks.onTextDelta(delta)
+      if (delta) {
+        const streamId = readItemId(rec)
+        flushDiscards(streamId ?? null, 'agentMessage')
+        if (streamId) turn.openTextItems.note(streamId, 'agentMessage')
+        turn.request.callbacks.onTextDelta(delta, streamId ? { streamId } : undefined)
+      }
+    } else if (method === 'item/plan/delta') {
+      // Upstream orca: `codex-structured-item-stream-events.ts` (`item/plan/delta` -> `plan`)
+      if (!isForeignCodexThreadNotification(rec, turn.codexThreadId)) {
+        const delta = typeof rec.delta === 'string' ? rec.delta : ''
+        const itemId = readItemId(rec) ?? 'codex-plan-default'
+        if (delta) {
+          flushDiscards(itemId, 'plan')
+          turn.openTextItems.note(itemId, 'plan')
+          const next = (turn.planDraftByItemId.get(itemId) ?? '') + delta
+          turn.planDraftByItemId.set(itemId, next)
+          turn.request.callbacks.onPlanUpdate?.({
+            source: 'codex_plan_item',
+            planId: itemId,
+            markdown: next
+          })
+        }
+      }
     } else if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
       const delta = typeof rec.delta === 'string' ? rec.delta : ''
-      if (delta) turn.request.callbacks.onThinkingDelta(delta)
+      if (delta) {
+        const itemId = readItemId(rec)
+        flushDiscards(itemId ?? null, 'reasoning')
+        if (itemId) turn.openTextItems.note(itemId, 'reasoning')
+        turn.request.callbacks.onThinkingDelta(delta)
+      }
     } else if (method === 'thread/tokenUsage/updated' || method === 'codex/event/token_count') {
       const parsed = parseCodexUsageNotification(rec, turn.latestUsage, turn.codexUsageTracker)
       if (parsed) {
@@ -561,10 +620,25 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
     } else if (method === 'item/started' || method === 'item/completed') {
       const item = asRecord(rec.item)
       const itemType = typeof item?.type === 'string' ? item.type : ''
+      const itemId = typeof item?.id === 'string' && item.id.trim() ? item.id.trim() : undefined
+
+      if (method === 'item/started' && itemId) {
+        flushDiscards(itemId, itemType)
+        if (CodexOpenTextItems.isTrackedType(itemType)) {
+          turn.openTextItems.note(itemId, itemType)
+        }
+      } else if (method === 'item/completed' && itemId) {
+        // Completed items are sealed and must never be discarded by later retries (Contract §12.3 rule 4)
+        turn.openTextItems.complete(itemId)
+        if (itemType === 'plan') {
+          turn.planDraftByItemId.delete(itemId)
+        }
+      }
+
       if (itemType === 'commandExecution' || itemType === 'fileChange') {
         const cmd = typeof item?.command === 'string' ? item.command : undefined
         turn.request.callbacks.onToolCall({
-          toolCallId: typeof item?.id === 'string' ? item.id : randomUUID(),
+          toolCallId: itemId ?? randomUUID(),
           toolName: itemType,
           title: cmd ? `运行命令: ${cmd.slice(0, 60)}` : '修改文件',
           kind: itemType === 'commandExecution' ? 'execute' : 'edit',
@@ -572,8 +646,22 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
           output: typeof item?.aggregatedOutput === 'string' ? item.aggregatedOutput : undefined,
           status: method === 'item/completed' ? 'completed' : 'running'
         })
+      } else if (!isForeignCodexThreadNotification(rec, turn.codexThreadId)) {
+        const planUpdate = mapCodexNotificationToPlan(method, rec)
+        if (planUpdate) {
+          turn.request.callbacks.onPlanUpdate?.(planUpdate)
+        }
+      }
+    } else if (method === 'turn/plan/updated' || method === 'codex/event/plan_update') {
+      if (!isForeignCodexThreadNotification(rec, turn.codexThreadId)) {
+        const planUpdate = mapCodexNotificationToPlan(method, rec)
+        if (planUpdate) {
+          turn.request.callbacks.onPlanUpdate?.(planUpdate)
+        }
       }
     } else if (method === 'turn/completed') {
+      turn.openTextItems.clear()
+      turn.planDraftByItemId.clear()
       const parsed = parseCodexUsageNotification(rec, turn.latestUsage, turn.codexUsageTracker)
       if (parsed) {
         turn.latestUsage = parsed
@@ -588,6 +676,9 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
         turn.stopped ||= completed?.status === 'interrupted'
         turn.resolve()
       }
+    } else if (method === 'error' && rec.willRetry === true) {
+      // Upstream orca `codex-open-text-items.ts`: mark open drafts abandoned; discard only when retry produces output
+      turn.openTextItems.markAbandoned()
     } else if (method === 'error' && !rec.willRetry) {
       const message = rec.message ?? asRecord(rec.error)?.message
       const msg = typeof message === 'string' ? message : 'Codex turn error'
@@ -1049,6 +1140,8 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
       codexPerm,
       latestUsage: null,
       codexUsageTracker: { turnBaselineTotalOutput: null },
+      openTextItems: new CodexOpenTextItems(),
+      planDraftByItemId: new Map(),
       activeTurnId: null,
       openingEvents: [],
       interrupting: false,

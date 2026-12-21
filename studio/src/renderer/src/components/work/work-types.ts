@@ -25,6 +25,8 @@ export interface WorkItemMeta {
   // sync / workflow hints
   orphaned?: boolean
   blockedReason?: string
+  requirementWorkItemId?: string
+  isRequirementCard?: boolean
   // P2 triad task metadata
   dependsOn?: string[]
   smokeAcs?: string[]

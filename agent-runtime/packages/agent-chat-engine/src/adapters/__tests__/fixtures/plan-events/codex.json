@@ -1,0 +1,40 @@
+{
+  "source": "Codex app-server protocol spec (unverified live CLI)",
+  "planUpdated": {
+    "method": "turn/plan/updated",
+    "params": {
+      "threadId": "codex-thread-1",
+      "turnId": "codex-turn-1",
+      "explanation": "按模块拆分为三步实施",
+      "plan": [
+        { "step": "扩展 adapter-contract 类型", "status": "completed" },
+        { "step": "接入 plan-capture 映射", "status": "inProgress" },
+        { "step": "运行回归测试", "status": "pending" }
+      ]
+    }
+  },
+  "planItemCompleted": {
+    "method": "item/completed",
+    "params": {
+      "threadId": "codex-thread-1",
+      "turnId": "codex-turn-1",
+      "item": {
+        "id": "item-plan-1",
+        "type": "plan",
+        "text": "# Codex 实施计划\n\n- [ ] 修改 `src/a.ts`\n- [ ] 修改 `src/b.ts`"
+      }
+    }
+  },
+  "foreignThreadPlanUpdated": {
+    "method": "turn/plan/updated",
+    "params": {
+      "threadId": "codex-subthread-99",
+      "turnId": "codex-turn-1",
+      "plan": [{ "step": "子线程步骤不应污染主线程", "status": "in_progress" }]
+    }
+  },
+  "malformed": {
+    "method": "turn/plan/updated",
+    "params": { "threadId": "codex-thread-1" }
+  }
+}

@@ -36,6 +36,7 @@ import type {
   InitialWorkItemStepInput,
   MilestoneStatus,
   PermissionMode,
+  PlanItemPayload,
   PlanRecord,
   PlanStatus,
   ProjectMilestoneRecord,
@@ -1372,7 +1373,8 @@ export class WorkbenchDb {
   forkThread(
     source: ThreadRecord,
     throughTurnId: string,
-    nativeSessionId: string | null
+    nativeSessionId: string | null,
+    forkParentMeta?: { parentNativeSessionId: string; checkpoint: string } | null
   ): ThreadRecord {
     return this.withTransaction(() => {
       const current = this.getThread(source.id)
@@ -1410,7 +1412,13 @@ export class WorkbenchDb {
       const forkedFrom = {
         threadId: source.id,
         turnId: throughTurnId,
-        mode: nativeSessionId ? 'native' : 'history'
+        mode: nativeSessionId ? 'native' : 'history',
+        ...(nativeSessionId && forkParentMeta
+          ? {
+              forkParentNativeSessionId: forkParentMeta.parentNativeSessionId,
+              forkCheckpoint: forkParentMeta.checkpoint
+            }
+          : {})
       }
       this.db
         .prepare('UPDATE threads SET native_session_id=?, fork_json=? WHERE id=?')
@@ -1533,9 +1541,18 @@ export class WorkbenchDb {
     status: TurnItemStatus
     text: string
     meta?: Record<string, unknown> | null
+    plan?: PlanItemPayload | null
   }): TurnItemRecord {
     const now = Date.now()
     const id = input.id ?? randomUUID()
+    const effectiveMeta =
+      input.kind === 'plan' && input.plan
+        ? (input.plan as unknown as Record<string, unknown>)
+        : (input.meta ?? null)
+    const effectivePlan =
+      input.kind === 'plan'
+        ? (input.plan ?? (effectiveMeta as PlanItemPayload | null))
+        : undefined
     const existing = this.db
       .prepare(`SELECT id, seq FROM turn_items WHERE id = ?`)
       .get(id) as { id: string; seq: number } | undefined
@@ -1551,7 +1568,7 @@ export class WorkbenchDb {
           input.kind,
           input.status,
           input.text,
-          input.meta ? JSON.stringify(input.meta) : null,
+          effectiveMeta ? JSON.stringify(effectiveMeta) : null,
           now,
           id
         )
@@ -1562,7 +1579,8 @@ export class WorkbenchDb {
         kind: input.kind,
         status: input.status,
         text: input.text,
-        meta: input.meta ?? null,
+        meta: effectiveMeta,
+        ...(effectivePlan !== undefined ? { plan: effectivePlan } : {}),
         updatedAt: now
       }
     }
@@ -1587,7 +1605,7 @@ export class WorkbenchDb {
         input.kind,
         input.status,
         input.text,
-        input.meta ? JSON.stringify(input.meta) : null,
+        effectiveMeta ? JSON.stringify(effectiveMeta) : null,
         now
       )
 
@@ -1598,9 +1616,15 @@ export class WorkbenchDb {
       kind: input.kind,
       status: input.status,
       text: input.text,
-      meta: input.meta ?? null,
+      meta: effectiveMeta,
+      ...(effectivePlan !== undefined ? { plan: effectivePlan } : {}),
       updatedAt: now
     }
+  }
+
+  deleteTurnItem(itemId: string): boolean {
+    const res = this.db.prepare(`DELETE FROM turn_items WHERE id = ?`).run(itemId)
+    return Number(res.changes ?? 0) > 0
   }
 
   getThreadTranscript(threadId: string): ThreadTranscript | null {
@@ -3930,9 +3954,29 @@ export class WorkbenchDb {
   }
 
   private mapThread(row: Record<string, unknown>): ThreadRecord {
+    const rawFork = row.fork_json
+      ? parseJson<
+          (NonNullable<ThreadRecord['forkedFrom']> & {
+            forkParentNativeSessionId?: string | null
+            forkCheckpoint?: string | null
+          }) | null
+        >(row.fork_json, null)
+      : null
     return {
-      ...(row.fork_json
-        ? { forkedFrom: parseJson<ThreadRecord['forkedFrom']>(row.fork_json, undefined) }
+      ...(rawFork
+        ? {
+            forkedFrom: {
+              threadId: rawFork.threadId,
+              turnId: rawFork.turnId,
+              mode: rawFork.mode
+            },
+            ...(typeof rawFork.forkParentNativeSessionId === 'string'
+              ? { forkParentNativeSessionId: rawFork.forkParentNativeSessionId }
+              : {}),
+            ...(typeof rawFork.forkCheckpoint === 'string'
+              ? { forkCheckpoint: rawFork.forkCheckpoint }
+              : {})
+          }
         : {}),
       id: String(row.id),
       projectId: typeof row.project_id === 'string' ? row.project_id : null,
@@ -4265,14 +4309,21 @@ export class WorkbenchDb {
   }
 
   private mapTurnItem(row: Record<string, unknown>): TurnItemRecord {
+    const kind = row.kind as TurnItemKind
+    const meta = parseJson<Record<string, unknown> | null>(row.meta_json, null)
+    const plan =
+      kind === 'plan' && meta && typeof meta.source === 'string'
+        ? (meta as unknown as PlanItemPayload)
+        : undefined
     return {
       id: String(row.id),
       turnId: String(row.turn_id),
       seq: Number(row.seq),
-      kind: row.kind as TurnItemKind,
+      kind,
       status: row.status as TurnItemStatus,
       text: String(row.text ?? ''),
-      meta: parseJson<Record<string, unknown> | null>(row.meta_json, null),
+      meta,
+      ...(plan !== undefined ? { plan } : {}),
       updatedAt: Number(row.updated_at)
     }
   }

@@ -633,6 +633,74 @@ export type TeamPlanStorageMode = 'repo_and_db' | 'db_only'
 
 export type GuidedPlannerRole = 'coordinator' | 'implementer'
 
+export type GuidedDevFlow = 'from_plan' | 'from_req'
+
+export type GuidedTestPolicy = 'tester' | 'smoke_only'
+
+export type GuidedTestPolicyRequest = 'auto' | 'tester' | 'smoke_only'
+
+export type GuidedPhase =
+  | 'requirements'
+  | 'planning'
+  | 'cold_read'
+  | 'freezing'
+  | 'awaiting_decision'
+  | 'implementing'
+  | 'testing'
+
+export interface GuidedBundlePaths {
+  specPath: string | null
+  nativePath: string | null
+  implPath: string | null
+  acceptPath: string | null
+}
+
+export interface GuidedColdReadQuestion {
+  id: string
+  text: string
+  ref?: string
+}
+
+export interface GuidedColdReadSuggestion {
+  id: string
+  text: string
+  ref?: string
+}
+
+export interface GuidedColdReadReport {
+  understanding: string
+  questions: GuidedColdReadQuestion[]
+  risks: string[]
+  suggestions: GuidedColdReadSuggestion[]
+  readyAsIs: boolean
+}
+
+export interface GuidedLeadFreezeAnswer {
+  id: string
+  text: string
+}
+
+export interface GuidedLeadFreezeOption {
+  id: string
+  label: string
+  description?: string
+  recommended?: boolean
+}
+
+export interface GuidedLeadFreeze {
+  verdict: 'freeze' | 'needs_user'
+  summary: string
+  answers: GuidedLeadFreezeAnswer[]
+  changes: string[]
+  testPolicy?: GuidedTestPolicy
+  testPolicyReason?: string
+  options?: GuidedLeadFreezeOption[]
+  userChoice?: { optionId: string; label?: string; note?: string } | null
+  autoNormalized?: boolean
+  testPolicyVetoed?: boolean
+  resolvedTestPolicyReason?: string
+}
+
 export interface TeamProjectSettings {
   projectId: string
   defaultExecutionMode: TeamExecutionMode
@@ -656,6 +724,14 @@ export interface TeamProjectSettings {
   planStorageMode: TeamPlanStorageMode
   /** Which role runs read-only Agent Plan mode for `/dev`: coordinator (default) or implementer (reuses thread on approval). */
   guidedPlannerRole: GuidedPlannerRole
+  /** Default execution mode for `/dev` guided handoff runs (default `auto`). */
+  guidedExecutionMode: TeamExecutionMode
+  /** Whether lead freeze attempts to fork from the source conversation thread when eligible (default `true`). */
+  guidedLeadForkSource: boolean
+  /** Whether small changes may skip the dedicated tester role and settle via smoke + board acceptance (default `true`). */
+  guidedSmallChangeSkipTester: boolean
+  /** Idle timeout in seconds after `turn.replySettled` without a conclusion before calling `stopTurn` (default 600, 60–3600). */
+  guidedSettledIdleTimeoutSec: number
   updatedAt: number
 }
 
@@ -674,6 +750,10 @@ export interface UpdateTeamProjectSettingsInput {
   singleImplementer?: boolean
   planStorageMode?: TeamPlanStorageMode
   guidedPlannerRole?: GuidedPlannerRole
+  guidedExecutionMode?: TeamExecutionMode
+  guidedLeadForkSource?: boolean
+  guidedSmallChangeSkipTester?: boolean
+  guidedSettledIdleTimeoutSec?: number
 }
 
 export interface TeamRoleConfig {
@@ -728,7 +808,14 @@ export interface TeamPendingApproval {
   title: string
   command?: string
   detail: string
-  kind?: 'tool_approval' | 'tier_b_patch' | 'verify_gate' | 'test_cases_gate'
+  kind?:
+    | 'tool_approval'
+    | 'tier_b_patch'
+    | 'verify_gate'
+    | 'test_cases_gate'
+    | 'requirements_gate'
+    | 'freeze_decision'
+    | 'freeze_confirm'
   blockerId?: string
   affectedFiles?: string[]
   options: Array<{
@@ -963,6 +1050,14 @@ export interface TeamRunRecord {
   guidedPlanMarkdown?: string | null
   guidedPlanRevisionCount?: number
   guidedTestCases?: GuidedTestCasesState | null
+  guidedFlow?: GuidedDevFlow
+  guidedTestPolicy?: GuidedTestPolicy | null
+  guidedTestPolicyRequest?: GuidedTestPolicyRequest
+  guidedPhase?: GuidedPhase
+  coldReadReport?: GuidedColdReadReport | null
+  leadFreeze?: GuidedLeadFreeze | null
+  frozenAt?: number | null
+  guidedBundle?: GuidedBundlePaths | null
   complexity?: TeamTaskComplexity
   sharedContextPack?: string
   enableDeterministicGate?: boolean
@@ -1072,6 +1167,9 @@ export interface StartTeamPlanningInput {
 export interface StartGuidedDevInput {
   projectId: string
   sourceThreadId?: string | null
+  sourceTurnId?: string | null
+  flow?: 'auto' | 'from_plan' | 'from_req'
+  testPolicy?: GuidedTestPolicyRequest
   supplement?: string
   plannerRole?: GuidedPlannerRole
   executionMode?: TeamExecutionMode

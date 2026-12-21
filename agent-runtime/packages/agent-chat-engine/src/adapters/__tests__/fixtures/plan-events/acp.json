@@ -1,0 +1,19 @@
+{
+  "source": "Agent Client Protocol (ACP) session/update plan spec (unverified live CLI)",
+  "planUpdate": {
+    "sessionUpdate": "plan",
+    "entries": [
+      { "content": "排查现有 ACP 事件分发", "status": "completed", "priority": "high" },
+      { "content": "处理 sessionUpdate=plan", "status": "in_progress", "priority": "high" },
+      { "content": "验证渲染卡片", "status": "pending", "priority": "medium" }
+    ]
+  },
+  "unknownUpdate": {
+    "sessionUpdate": "unknown_future_update",
+    "entries": [{ "content": "ignored", "status": "pending" }]
+  },
+  "emptyEntries": {
+    "sessionUpdate": "plan",
+    "entries": []
+  }
+}

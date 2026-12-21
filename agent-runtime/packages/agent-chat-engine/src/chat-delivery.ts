@@ -9,6 +9,8 @@ import type {
 
 export interface ChatRun {
   steerReady?: boolean
+  /** True when a step-bounded ACP dialect settled its visible reply while background tasks keep the turn open (Contract §12.4, D27). */
+  replySettled?: boolean
   closing?: boolean
   steering?: Promise<void>
   reserveSteer?: () => (message: QueuedMessage) => void
@@ -189,7 +191,11 @@ export class ChatDeliveryQueue {
       (m) =>
         m.state === 'waiting' && m.delivery !== 'next' && (!run || m.targetTurnId === run.turnId)
     )
-    const message = run ? immediate : first.state === 'waiting' ? first : immediate
+    const settledNext =
+      run?.replySettled && !immediate && first.state === 'waiting' && run.steerReady && run.reserveSteer
+        ? first
+        : undefined
+    const message = run ? (immediate ?? settledNext) : first.state === 'waiting' ? first : immediate
     if (!message || message.state !== 'waiting') return false
     const thread = this.db.getThread(threadId)
     if (!thread || thread.threadKind !== 'chat') return false

@@ -95,6 +95,9 @@ export interface ProjectPreference {
 
 export interface ThreadRecord {
   forkedFrom?: { threadId: string; turnId: string; mode: 'native' | 'history' }
+  /** Parent native session ID & checkpoint recorded on native fork for recovery fallback (Contract §12.5, D29). */
+  forkParentNativeSessionId?: string | null
+  forkCheckpoint?: string | null
   id: string
   projectId: string | null
   title: string
@@ -862,7 +865,42 @@ export interface TurnRecord {
   completedAt: number | null
 }
 
-export type TurnItemKind = 'text' | 'thinking' | 'tool_call' | 'approval' | 'question' | 'error' | 'steer'
+export type TurnItemKind =
+  | 'text'
+  | 'thinking'
+  | 'tool_call'
+  | 'approval'
+  | 'question'
+  | 'error'
+  | 'steer'
+  | 'plan'
+  | 'background_report'
+
+export type PlanUpdateSource =
+  | 'claude_exit_plan'
+  | 'claude_todo'
+  | 'codex_plan'
+  | 'codex_plan_item'
+  | 'acp_plan'
+
+export type PlanEntryStatus = 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed'
+
+export interface PlanEntry {
+  text: string
+  status: PlanEntryStatus
+}
+
+export interface PlanItemPayload {
+  source: PlanUpdateSource
+  /** Identifies distinct named plans within a turn (`acp-plan-default`, `acp-plan:<id>`, or Codex item id). */
+  planId?: string
+  markdown?: string
+  entries?: PlanEntry[]
+  filePath?: string
+  explanation?: string
+  /** True when the provider explicitly cleared or removed this plan. */
+  removed?: boolean
+}
 
 export type TurnItemStatus =
   | 'streaming'
@@ -999,6 +1037,7 @@ export interface TurnItemRecord {
   status: TurnItemStatus
   text: string
   meta: Record<string, unknown> | null
+  plan?: PlanItemPayload | null
   updatedAt: number
 }
 
@@ -1122,6 +1161,19 @@ export type EngineStreamEvent =
       threadId: string
       turnId: string
       item: TurnItemRecord
+    }
+  | {
+      type: 'item.deleted'
+      threadId: string
+      turnId: string
+      itemId: string
+    }
+  | {
+      type: 'turn.replySettled'
+      threadId: string
+      turnId: string
+      text: string
+      backgroundTasks: BackgroundTaskInfo[]
     }
   | {
       type: 'approval.requested'

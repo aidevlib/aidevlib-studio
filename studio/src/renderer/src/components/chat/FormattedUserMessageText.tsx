@@ -2,37 +2,42 @@ import { Fragment, memo, useMemo } from 'react'
 import { FileTypeIcon, FolderIcon } from '@/components/file-tree'
 import { openChatLink } from '@/lib/chat-link-router'
 import { cn } from '@/lib/cn'
+import { useActiveKnownSlashCategories } from '@/store/slash-command-store'
 import {
   SlashCommandIcon,
   getCommandFlagChipStyle,
   getSlashCommandChipStyle,
-  parsePlainTextToComposerContent
+  hasComposerTokens,
+  parsePlainTextToComposerContent,
+  type SlashCommandCategory
 } from '@/components/composer/composer-token-nodes'
 
 /**
- * Renders user turn text with read-only semantic badges for leading `/command`, workflow flags,
- * and inline `@file` mentions, matching the composer token styling while keeping plain text intact.
+ * Renders user turn text with read-only semantic badges for leading or inline `/command` and
+ * `/skill` tokens, workflow flags, and inline `@file` mentions, matching the composer token
+ * styling while keeping plain text intact.
  */
 export const FormattedUserMessageText = memo(function FormattedUserMessageText({
-  text
+  text,
+  compact = false,
+  knownCategories
 }: {
   text: string
+  compact?: boolean
+  knownCategories?: ReadonlyMap<string, SlashCommandCategory>
 }): React.JSX.Element {
+  const activeKnownCategories = useActiveKnownSlashCategories()
+  const resolvedCategories = knownCategories ?? activeKnownCategories
+
   const parsed = useMemo(
     () =>
-      parsePlainTextToComposerContent(text, undefined, {
+      parsePlainTextToComposerContent(text, resolvedCategories, {
         fallbackUnknownSlashCategory: 'agent'
       }),
-    [text]
+    [text, resolvedCategories]
   )
 
-  const hasTokens = useMemo(
-    () =>
-      parsed.content.some((para) =>
-        (para.content ?? []).some((node) => node.type !== 'text')
-      ),
-    [parsed]
-  )
+  const hasTokens = useMemo(() => hasComposerTokens(parsed), [parsed])
 
   if (!hasTokens) {
     return <>{text}</>
@@ -60,15 +65,17 @@ export const FormattedUserMessageText = memo(function FormattedUserMessageText({
                     key={nIdx}
                     data-user-token="slash"
                     data-command={node.attrs.name}
+                    data-category={node.attrs.category}
                     className={cn(
-                      'mx-[1px] inline-flex h-[22px] -translate-y-[0.5px] items-center gap-1 rounded-md px-1.5 align-middle font-mono text-[12.5px] font-medium leading-none select-text',
+                      'mx-[1px] inline-flex -translate-y-[0.5px] items-center gap-1 rounded-md align-middle font-mono font-medium leading-none select-text',
+                      compact ? 'h-[18px] px-1 text-[11px]' : 'h-[22px] px-1.5 text-[12.5px]',
                       style
                     )}
                   >
                     <SlashCommandIcon
                       name={node.attrs.name}
                       category={node.attrs.category}
-                      className="size-3 shrink-0"
+                      className={compact ? 'size-2.5 shrink-0' : 'size-3 shrink-0'}
                     />
                     <span>/{node.attrs.name}</span>
                   </span>
@@ -82,7 +89,8 @@ export const FormattedUserMessageText = memo(function FormattedUserMessageText({
                     data-user-token="flag"
                     data-flag={node.attrs.flag}
                     className={cn(
-                      'mx-[1px] inline-flex h-[20px] -translate-y-[0.5px] items-center rounded-md px-1.5 align-middle font-mono text-[11.5px] font-medium leading-none select-text',
+                      'mx-[1px] inline-flex -translate-y-[0.5px] items-center rounded-md align-middle font-mono font-medium leading-none select-text',
+                      compact ? 'h-[17px] px-1 text-[10.5px]' : 'h-[20px] px-1.5 text-[11.5px]',
                       style
                     )}
                   >
@@ -100,12 +108,21 @@ export const FormattedUserMessageText = memo(function FormattedUserMessageText({
                   onClick={() =>
                     void openChatLink(node.attrs.path, { label: node.attrs.name })
                   }
-                  className="mx-[1px] inline-flex h-[22px] max-w-[240px] -translate-y-[0.5px] cursor-pointer items-center gap-1 rounded-md bg-black/[0.07] px-1.5 align-middle text-[12.5px] font-medium leading-none text-[var(--text-primary)] ring-1 ring-inset ring-[var(--border-whisper)] transition-colors duration-120 hover:bg-black/[0.12] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] dark:bg-white/[0.12] dark:hover:bg-white/[0.18]"
+                  className={cn(
+                    'mx-[1px] inline-flex max-w-[240px] -translate-y-[0.5px] cursor-pointer items-center gap-1 rounded-md bg-black/[0.07] align-middle font-medium leading-none text-[var(--text-primary)] ring-1 ring-inset ring-[var(--border-whisper)] transition-colors duration-120 hover:bg-black/[0.12] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] dark:bg-white/[0.12] dark:hover:bg-white/[0.18]',
+                    compact ? 'h-[18px] px-1 text-[11px]' : 'h-[22px] px-1.5 text-[12.5px]'
+                  )}
                 >
                   {node.attrs.isDirectory ? (
-                    <FolderIcon name={node.attrs.name} className="size-3.5 shrink-0" />
+                    <FolderIcon
+                      name={node.attrs.name}
+                      className={compact ? 'size-3 shrink-0' : 'size-3.5 shrink-0'}
+                    />
                   ) : (
-                    <FileTypeIcon name={node.attrs.name} className="size-3.5 shrink-0" />
+                    <FileTypeIcon
+                      name={node.attrs.name}
+                      className={compact ? 'size-3 shrink-0' : 'size-3.5 shrink-0'}
+                    />
                   )}
                   <span className="truncate">{node.attrs.name}</span>
                 </button>

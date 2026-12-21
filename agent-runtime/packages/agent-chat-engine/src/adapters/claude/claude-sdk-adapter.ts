@@ -26,8 +26,36 @@ import {
   type SteerTurnInput,
   type StructuredAgentAdapter
 } from '../adapter-contract.js'
+import { mapClaudeToolUseToPlan } from '../plan-capture.js'
 
 export { isHighRiskShellCommand }
+
+/**
+ * Thrown when resuming a forked Claude session fails AND re-forking from its recorded parent
+ * session also fails (Contract §12.5, D29; upstream orca `claude-fork-resume-fallback.ts`).
+ */
+export class ClaudeForkUnrecoverableError extends Error {
+  readonly code = 'CLAUDE_FORK_UNRECOVERABLE'
+  override readonly cause?: unknown
+
+  constructor(message: string, cause?: unknown) {
+    super(message)
+    this.name = 'ClaudeForkUnrecoverableError'
+    this.cause = cause
+  }
+}
+
+export function isClaudeSessionNotFoundError(errOrMsg: unknown): boolean {
+  const msg =
+    typeof errOrMsg === 'string'
+      ? errOrMsg
+      : errOrMsg instanceof Error
+        ? errOrMsg.message
+        : ''
+  return /no conversation found|session(?:\s+id)?\s+not found|could not find (?:session|conversation)|会话不存在/i.test(
+    msg
+  )
+}
 
 const CLAUDE_MUTATING_TOOLS: ReadonlySet<string> = new Set([
   'Edit',
@@ -973,6 +1001,7 @@ interface ActiveClaudeTurn {
   accumulatedStepOutputTokens: number
   currentStepOutputTokens: number
   activeTools: Map<string, ToolCallMeta>
+  exitPlanCaptured: boolean
   observedPrimaryModel: string | null
   effectiveConfiguredWindow: number | null
   taskTracker: ClaudeTaskFrameTracker
@@ -1136,6 +1165,7 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
     modelId: string | null
     effort: EffortLevel | null
     nativeSessionId: string | null
+    forkFromParent?: { parentSessionId: string; checkpoint?: string | null }
     claudePerm: ReturnType<typeof resolveClaudePermissionConfig>
   }): Promise<PersistentClaudeSession> {
     const queryFn =
@@ -1227,6 +1257,20 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
           }
         }
         if (turn.claudePerm.effectiveMode === 'read_only') {
+          if (toolName === 'ExitPlanMode') {
+            if (!turn.exitPlanCaptured) {
+              const planUpdate = mapClaudeToolUseToPlan(toolName, toolInput)
+              if (planUpdate) {
+                turn.request.callbacks.onPlanUpdate?.(planUpdate)
+              }
+              turn.exitPlanCaptured = true
+            }
+            return {
+              behavior: 'deny',
+              message:
+                'Plan has been captured and received by Workbench. Read-only mode is active; please end your turn now without modifying files or calling ExitPlanMode again.'
+            }
+          }
           if (isClaudeMutatingTool(toolName) || toolName === 'Bash') {
             return {
               behavior: 'deny',
@@ -1282,7 +1326,14 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
     if (input.effort) {
       options.effort = input.effort
     }
-    if (input.nativeSessionId) {
+    if (input.forkFromParent) {
+      // Contract §12.5 (D29): SDK 0.3.346 `resume` + `forkSession: true` + `resumeSessionAt`
+      options.resume = input.forkFromParent.parentSessionId
+      options.forkSession = true
+      if (input.forkFromParent.checkpoint) {
+        options.resumeSessionAt = input.forkFromParent.checkpoint
+      }
+    } else if (input.nativeSessionId) {
       options.resume = input.nativeSessionId
     }
 
@@ -1550,6 +1601,17 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
               const meta = this.buildToolCallMeta(b)
               turn.activeTools.set(meta.toolCallId!, meta)
               turn.request.callbacks.onToolCall({ ...meta, status: 'running' })
+              const planUpdate = mapClaudeToolUseToPlan(meta.toolName, b.input)
+              if (planUpdate) {
+                if (planUpdate.source === 'claude_exit_plan') {
+                  if (!turn.exitPlanCaptured) {
+                    turn.exitPlanCaptured = true
+                    turn.request.callbacks.onPlanUpdate?.(planUpdate)
+                  }
+                } else {
+                  turn.request.callbacks.onPlanUpdate?.(planUpdate)
+                }
+              }
             }
           }
           // Reset partial delta flag between assistant turns inside a multi-tool loop
@@ -1629,7 +1691,12 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
             continue
           }
           if (!stopped && msg.is_error === true) {
-            const error = new Error(readNonEmptyString(msg.result) ?? 'Claude 执行失败')
+            const errorsText = Array.isArray(msg.errors)
+              ? msg.errors
+                  .filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+                  .join('; ')
+              : ''
+            const error = new Error(readNonEmptyString(msg.result) ?? (errorsText || 'Claude 执行失败'))
             if (turn.awaitingEcho.size) this.disposeSession(session, error)
             else this.settleTurn(session, { ok: false, error })
           } else {
@@ -1694,6 +1761,48 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
     usage: TurnUsage | null
     stopped: boolean
   }> {
+    try {
+      return await this.executeTurn(request)
+    } catch (err) {
+      // Upstream orca `claude-fork-resume-fallback.ts` (Contract §12.5, D29):
+      // If resuming a forked session fails because the fork transcript is missing,
+      // re-fork ONCE from the recorded parent session + checkpoint.
+      if (
+        !request.signal.aborted &&
+        request.nativeSessionId &&
+        request.forkParentNativeSessionId &&
+        request.forkParentNativeSessionId !== request.nativeSessionId &&
+        isClaudeSessionNotFoundError(err)
+      ) {
+        const failedSession = this.persistentSessions.get(request.threadId)
+        if (failedSession) {
+          this.disposeSession(failedSession)
+        }
+        try {
+          return await this.executeTurn(request, {
+            parentSessionId: request.forkParentNativeSessionId,
+            checkpoint: request.forkCheckpoint ?? null
+          })
+        } catch (retryErr) {
+          const msg = retryErr instanceof Error ? retryErr.message : String(retryErr)
+          throw new ClaudeForkUnrecoverableError(
+            `Claude fork session recovery failed: ${msg}`,
+            retryErr
+          )
+        }
+      }
+      throw err
+    }
+  }
+
+  private async executeTurn(
+    request: AdapterRunTurnRequest,
+    forkFromParent?: { parentSessionId: string; checkpoint?: string | null }
+  ): Promise<{
+    nativeSessionId: string | null
+    usage: TurnUsage | null
+    stopped: boolean
+  }> {
     const probe = this.cachedProbe ?? (await this.probe())
     if (request.signal.aborted) {
       return { nativeSessionId: request.nativeSessionId, stopped: true, usage: null }
@@ -1712,6 +1821,7 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
     let session = this.persistentSessions.get(request.threadId)
     if (session?.activeTurn) throw new Error('Claude 已有进行中的回合')
     let canReuse =
+      !forkFromParent &&
       session !== undefined &&
       !session.closed &&
       !session.interrupting &&
@@ -1770,7 +1880,8 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
         executablePath: probe.executablePath,
         modelId: requestedModelId,
         effort: requestedEffort,
-        nativeSessionId: request.nativeSessionId,
+        nativeSessionId: forkFromParent ? null : request.nativeSessionId,
+        ...(forkFromParent ? { forkFromParent } : {}),
         claudePerm
       })
     }
@@ -1822,6 +1933,7 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
       accumulatedStepOutputTokens: 0,
       currentStepOutputTokens: 0,
       activeTools: new Map(),
+      exitPlanCaptured: false,
       observedPrimaryModel: null,
       effectiveConfiguredWindow: baseConfiguredWindow,
       taskTracker: new ClaudeTaskFrameTracker(),

@@ -31,6 +31,7 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger
 } from '@/components/ui/menu'
+import { Tooltip } from '@/components/ui/tooltip'
 import { KindBadge, PriorityGlyph, StatusGlyph } from '@/components/work/StatusGlyph'
 import {
   WORK_ITEM_STATUSES,
@@ -41,11 +42,18 @@ import {
 import { cn } from '@/lib/cn'
 import { getStepProgress, openWorkItemCopilot } from './board-utils'
 
+export interface ParentRequirementSummary {
+  id: string
+  code: string
+  title: string
+}
+
 export interface KanbanCardProps {
   item: WorkItemRecord
   host: WorkbenchModuleHostApi
   isLaunching: boolean
   teamRun?: TeamRunRecord | null
+  parentRequirement?: ParentRequirementSummary | null
   unmetDeps?: string[]
   onOpenDetail: (id: string) => void
   onOpenTeamRun?: (runId: string, tab?: TeamDetailTab) => void
@@ -68,6 +76,7 @@ interface KanbanCardContentProps {
   host: WorkbenchModuleHostApi
   isLaunching: boolean
   teamRun?: TeamRunRecord | null
+  parentRequirement?: ParentRequirementSummary | null
   unmetDeps?: string[]
   isDragging?: boolean
   isOverlay?: boolean
@@ -88,6 +97,7 @@ export function KanbanCardContent({
   host,
   isLaunching,
   teamRun = null,
+  parentRequirement = null,
   unmetDeps = [],
   isDragging = false,
   isOverlay = false,
@@ -154,6 +164,7 @@ export function KanbanCardContent({
     effectiveProgress.total > 0 ||
     changedFiles.length > 0 ||
     showModuleTag ||
+    Boolean(parentRequirement) ||
     Boolean(activeTeamStep?.workerHandle) ||
     teamTokens > 0 ||
     item.status === 'blocked' ||
@@ -364,6 +375,25 @@ export function KanbanCardContent({
               <FileDiff className="size-3 shrink-0" strokeWidth={1.75} />
               <span className="tabular-nums">{changedFiles.length} 文件</span>
             </button>
+          )}
+
+          {parentRequirement && (
+            <Tooltip content={`所属需求：${parentRequirement.code} ${parentRequirement.title}（点击跳转）`}>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onOpenDetail(parentRequirement.id)
+                }}
+                onPointerDown={stopCardEvent}
+                className="inline-flex max-w-[168px] cursor-pointer items-center gap-1 rounded-md bg-indigo-500/10 px-1.5 py-0.5 text-[11px] font-medium text-indigo-700 transition-colors hover:bg-indigo-500/18 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] dark:bg-indigo-500/18 dark:text-indigo-300 dark:hover:bg-indigo-500/26"
+              >
+                <span className="shrink-0">所属需求</span>
+                <span className="truncate font-mono text-[10.5px] opacity-85">
+                  {parentRequirement.code}
+                </span>
+              </button>
+            </Tooltip>
           )}
 
           {showModuleTag && (

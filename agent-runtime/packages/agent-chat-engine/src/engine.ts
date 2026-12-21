@@ -1,9 +1,10 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, isAbsolute, join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import type {
-  AppSettings,
+import {
+  CORE_PROVIDER_IDS,
+  type AppSettings,
   ApprovalMeta,
   BotEscalationFilter,
   BotEscalationRecord,
@@ -33,6 +34,7 @@ import type {
   InitialWorkItemStepInput,
   ModelOption,
   PermissionMode,
+  PlanItemPayload,
   PlanRecord,
   ProjectMilestoneRecord,
   ProjectPortfolioSummary,
@@ -136,6 +138,11 @@ export class AgentChatEngine {
   constructor(options: AgentChatEngineOptions) {
     this.db = new WorkbenchDb(options.dbPath)
     this.registry = new ProviderRegistry()
+    for (const providerId of CORE_PROVIDER_IDS) {
+      this.registry.get(providerId).setReactiveUpdateHandler?.((threadId, update) => {
+        this.recordReactiveBackgroundReport(threadId, update)
+      })
+    }
     this.queue = new ChatDeliveryQueue(this.db, {
       emit: (event) => this.emit(event),
       running: (id) => this.activeRuns.get(id),
@@ -840,9 +847,51 @@ export class AgentChatEngine {
         }
       }
     }
-    const child = this.db.forkThread(source, target.id, nativeId)
+    const child = this.db.forkThread(
+      source,
+      target.id,
+      nativeId,
+      nativeId && saved
+        ? { parentNativeSessionId: saved.nativeSessionId, checkpoint: saved.checkpoint }
+        : null
+    )
     this.emit({ type: 'thread.updated', thread: child })
     return child
+  }
+
+  private recordReactiveBackgroundReport(
+    threadId: string,
+    update: { text: string; title?: string; source?: string }
+  ): void {
+    if (this.activeRuns.has(threadId)) return
+    const body = update.text.trim()
+    if (!body) return
+    const transcript = this.db.getThreadTranscript(threadId)
+    if (!transcript) return
+    const lastAssistantTurn = [...transcript.turns]
+      .reverse()
+      .find((t) => t.role === 'assistant')
+    if (!lastAssistantTurn) return
+
+    // Contract §12.4 rule 7 (D28): record out-of-turn reactive report as a system/background_report
+    // item under the most recent assistant turn without altering turn status or advancing workflow.
+    const persisted = this.db.upsertTurnItem({
+      turnId: lastAssistantTurn.id,
+      kind: 'background_report',
+      status: 'completed',
+      text: body,
+      meta: {
+        ...(update.title ? { title: update.title } : {}),
+        ...(update.source ? { source: update.source } : {}),
+        reactive: true
+      }
+    })
+    this.emit({
+      type: 'item.updated',
+      threadId,
+      turnId: lastAssistantTurn.id,
+      item: persisted
+    })
   }
 
   // ---- Turn Execution with 60ms Delta Coalescer & Lifecycle Barriers ----
@@ -1152,6 +1201,8 @@ export class AgentChatEngine {
     let activeThinkingItemId: string | null = null
     let thinkingStartedAt: number | null = null
     const toolItemIds = new Map<string, string>()
+    const textItemIdsByStreamId = new Map<string, string>()
+    const planItemIdsByKey = new Map<string, string>()
     const activeToolStates = new Map<
       string,
       { itemId: string; seq: number; meta: ToolCallMeta; status: 'running' | 'completed' | 'error' }
@@ -1352,6 +1403,8 @@ export class AgentChatEngine {
         permissionMode,
         executionMode,
         nativeSessionId: thread.nativeSessionId,
+        forkParentNativeSessionId: thread.forkParentNativeSessionId ?? null,
+        forkCheckpoint: thread.forkCheckpoint ?? null,
         signal: abortController.signal,
         callbacks: {
           onSteerReady: () => {
@@ -1392,12 +1445,34 @@ export class AgentChatEngine {
             }
             appendDelta(activeThinkingItemId, delta)
           },
-          onTextDelta: (delta) => {
+          onTextDelta: (delta, meta) => {
+            active.replySettled = false
             timing.onStreamDelta(delta.length)
             if (activeThinkingItemId) {
               sealActiveStreamingItems('thinking')
             }
-            if (!activeTextItemId) {
+            const streamId = meta?.streamId?.trim() || null
+            if (streamId) {
+              const existingId = textItemIdsByStreamId.get(streamId)
+              if (existingId) {
+                if (activeTextItemId && activeTextItemId !== existingId) {
+                  sealActiveStreamingItems('text')
+                }
+                activeTextItemId = existingId
+              } else {
+                if (activeTextItemId) {
+                  sealActiveStreamingItems('text')
+                }
+                const newId = randomUUID()
+                textItemIdsByStreamId.set(streamId, newId)
+                activeTextItemId = newId
+                liveItemMeta.set(newId, {
+                  kind: 'text',
+                  seq: nextItemSeq++,
+                  meta: { streamId }
+                })
+              }
+            } else if (!activeTextItemId) {
               activeTextItemId = randomUUID()
               liveItemMeta.set(activeTextItemId, {
                 kind: 'text',
@@ -1406,6 +1481,43 @@ export class AgentChatEngine {
               })
             }
             appendDelta(activeTextItemId, delta)
+          },
+          onDiscardText: (streamIds) => {
+            // Contract §12.3 (D26): drop retried/superseded open draft items from coalescer, DB, and renderer store
+            for (const streamId of streamIds) {
+              const textItemId = textItemIdsByStreamId.get(streamId)
+              if (textItemId) {
+                coalescer.forget(textItemId)
+                liveItemMeta.delete(textItemId)
+                textItemIdsByStreamId.delete(streamId)
+                if (activeTextItemId === textItemId) {
+                  activeTextItemId = null
+                }
+                if (active.liveItem?.id === textItemId) {
+                  active.liveItem = undefined
+                }
+                this.db.deleteTurnItem(textItemId)
+                this.emit({
+                  type: 'item.deleted',
+                  threadId: thread.id,
+                  turnId: assistantTurnId,
+                  itemId: textItemId
+                })
+              }
+              const planKey = `codex_plan_item::${streamId}`
+              const planItemId = planItemIdsByKey.get(planKey)
+              if (planItemId) {
+                planItemIdsByKey.delete(planKey)
+                liveItemMeta.delete(planItemId)
+                this.db.deleteTurnItem(planItemId)
+                this.emit({
+                  type: 'item.deleted',
+                  threadId: thread.id,
+                  turnId: assistantTurnId,
+                  itemId: planItemId
+                })
+              }
+            }
           },
           onStreamActivity: (chars, meta) => {
             timing.onStreamDelta(chars, meta)
@@ -1489,6 +1601,108 @@ export class AgentChatEngine {
           onBackgroundTasks: (tasks) => {
             reportedBackgroundTasks = true
             this.emit({ type: 'thread.background_tasks', threadId: thread.id, tasks })
+          },
+          onPlanUpdate: (update) => {
+            const payload: PlanItemPayload = { ...update }
+            const planKey = `${payload.source}::${payload.planId ?? ''}`
+
+            if (payload.removed) {
+              const existingId = planItemIdsByKey.get(planKey)
+              if (existingId) {
+                planItemIdsByKey.delete(planKey)
+                liveItemMeta.delete(existingId)
+                this.db.deleteTurnItem(existingId)
+                this.emit({
+                  type: 'item.deleted',
+                  threadId: thread.id,
+                  turnId: assistantTurnId,
+                  itemId: existingId
+                })
+              }
+              return
+            }
+
+            if (!payload.markdown && payload.filePath) {
+              const MAX_PLAN_FILE_BYTES = 200 * 1024
+              try {
+                const candidatePath = isAbsolute(payload.filePath)
+                  ? payload.filePath
+                  : resolve(cwd, payload.filePath)
+                const st = statSync(candidatePath)
+                if (st.isFile() && st.size > 0 && st.size <= MAX_PLAN_FILE_BYTES) {
+                  const content = readFileSync(candidatePath, 'utf8').trim()
+                  if (content) {
+                    payload.markdown = content
+                  }
+                }
+              } catch {
+                // Ignore unreadable plan file paths gracefully
+              }
+            }
+            let itemId = planItemIdsByKey.get(planKey)
+            let seq: number
+            if (!itemId) {
+              itemId = randomUUID()
+              planItemIdsByKey.set(planKey, itemId)
+              seq = nextItemSeq++
+              liveItemMeta.set(itemId, { kind: 'plan', seq, meta: null })
+            } else {
+              seq = liveItemMeta.get(itemId)?.seq ?? nextItemSeq++
+            }
+            const summaryText =
+              payload.markdown ??
+              payload.explanation ??
+              (payload.entries
+                ? payload.entries
+                    .map((entry) => {
+                      const mark =
+                        entry.status === 'completed'
+                          ? 'x'
+                          : entry.status === 'in_progress'
+                            ? '/'
+                            : ' '
+                      return `- [${mark}] ${entry.text}`
+                    })
+                    .join('\n')
+                : '')
+            const persisted = this.db.upsertTurnItem({
+              id: itemId,
+              turnId: assistantTurnId,
+              seq,
+              kind: 'plan',
+              status: 'completed',
+              text: summaryText,
+              plan: payload
+            })
+            this.emit({
+              type: 'item.updated',
+              threadId: thread.id,
+              turnId: assistantTurnId,
+              item: persisted
+            })
+          },
+          onModelStepSettled: ({ backgroundTasks }) => {
+            // Contract §12.4 (D27): seal visible text, emit turn.replySettled, and drain queued follow-ups
+            sealActiveStreamingItems('text')
+            const transcript = this.db.getThreadTranscript(thread.id)
+            const currentTurn = transcript?.turns.find((t) => t.id === assistantTurnId)
+            const settledText = (currentTurn?.items ?? [])
+              .filter((item) => item.kind === 'text' && item.text.length > 0)
+              .map((item) => item.text)
+              .join('\n\n')
+              .trim()
+            active.replySettled = true
+            this.emit({
+              type: 'turn.replySettled',
+              threadId: thread.id,
+              turnId: assistantTurnId,
+              text: settledText,
+              backgroundTasks
+            })
+            queueMicrotask(() => this.queue.pump(thread.id))
+          },
+          onReactiveUpdate: (update) => {
+            this.recordReactiveBackgroundReport(thread.id, update)
           },
           onQuestionRequest: (question, reply) => {
             sealActiveStreamingItems()
