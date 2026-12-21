@@ -1032,6 +1032,41 @@ export interface GuidedTestCasesState {
   completedAt: number | null
 }
 
+export type TeamRunNoticeKind = 'blocking' | 'completion' | 'failure'
+export type TeamRunNoticeStatus = 'open' | 'resolved' | 'dismissed' | 'final'
+
+export type TeamRunNoticeAction =
+  | { type: 'awaiting_run' }
+  | { type: 'approval'; requestId: string }
+  | { type: 'blocker'; blockerId: string }
+  | { type: 'manual'; stepId: string; manualKind: 'user_input' | 'question' | 'action' }
+  | { type: 'budget' }
+
+export interface TeamRunNoticeAdvice {
+  status: 'queued' | 'running' | 'done' | 'failed' | 'skipped'
+  userTurnId?: string
+  assistantTurnId?: string
+  /** 'no_source' | 'not_chat_thread' | 'thread_missing' | error message */
+  reason?: string
+  updatedAt: number
+}
+
+export interface TeamRunNotice {
+  id: string
+  key: string
+  kind: TeamRunNoticeKind
+  status: TeamRunNoticeStatus
+  title: string
+  bodyMd: string
+  stepId: string | null
+  roleLabel: string | null
+  action?: TeamRunNoticeAction
+  resolution?: string | null
+  advice?: TeamRunNoticeAdvice
+  createdAt: number
+  resolvedAt?: number | null
+}
+
 export interface TeamRunRecord {
   id: string
   projectId: string
@@ -1090,6 +1125,7 @@ export interface TeamRunRecord {
   }>
   blockerQueue?: TeamQueuedBlocker[]
   approvalQueue?: TeamPendingApproval[]
+  notices?: TeamRunNotice[]
   userPrompt: string
   title: string
   summary: string
@@ -1269,7 +1305,22 @@ export type TeamStreamEvent =
   | { type: 'team.run_deleted'; projectId: string; runId: string }
   | { type: 'team.roles_updated'; projectId: string; configs: TeamRoleConfig[] }
   | { type: 'team.project_settings_updated'; settings: TeamProjectSettings }
-  | { type: 'team.focus_run'; runId: string; stepId?: string | null }
+  | {
+      type: 'team.notice_posted'
+      runId: string
+      noticeId: string
+      sourceThreadId: string | null
+      kind: TeamRunNoticeKind
+      title: string
+      body: string
+    }
+  | {
+      type: 'team.focus_run'
+      runId: string
+      stepId?: string | null
+      threadId?: string | null
+      noticeId?: string | null
+    }
   | { type: 'team.changelog_added'; entry: ProjectChangeLogRecord }
 
 export interface WorkbenchApi {
@@ -1531,6 +1582,7 @@ export interface WorkbenchApi {
   completeTeamManualStep(input: CompleteTeamManualStepInput): Promise<TeamRunRecord | null>
   takeoverTeamStep(input: TakeoverTeamStepInput): Promise<TeamRunRecord | null>
   handbackTeamStep(input: HandbackTeamStepInput): Promise<TeamRunRecord | null>
+  requestTeamRunAdvice(runId: string): Promise<TeamRunRecord | null>
   listProjectChangeLogs(projectId?: string | null): Promise<ProjectChangeLogRecord[]>
   recordQuickDelivery(input: RecordQuickDeliveryInput): Promise<RecordQuickDeliveryResult>
   onTeamEvent(listener: (event: TeamStreamEvent) => void): () => void

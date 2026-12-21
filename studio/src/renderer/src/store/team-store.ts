@@ -1,5 +1,7 @@
 import { create } from 'zustand'
 import type { ProjectRoleRecord } from '@aidevlib/agent-chat-engine'
+import { useWorkbenchStore } from './workbench-store'
+import { showToast } from '@/components/ui/toast'
 import type {
   CompleteTeamManualStepInput,
   PostTeamBoardMessageInput,
@@ -35,6 +37,7 @@ interface TeamState {
   allChangeLogs: ProjectChangeLogRecord[]
   activeDetailRunId: string | null
   activeDetailTab: TeamDetailTab
+  pendingFocusNoticeId: string | null
   loadingByProject: Record<string, boolean>
 
   subscribeTeamEvents: () => () => void
@@ -68,10 +71,12 @@ interface TeamState {
   deleteTeamRun: (runId: string) => Promise<void>
   resolveTeamApproval: (input: ResolveTeamApprovalInput) => Promise<boolean>
   completeTeamManualStep: (input: CompleteTeamManualStepInput) => Promise<TeamRunRecord | null>
+  requestTeamRunAdvice: (runId: string) => Promise<TeamRunRecord | null>
   recordQuickDelivery: (input: RecordQuickDeliveryInput) => Promise<RecordQuickDeliveryResult>
   openTeamRunDetail: (runId: string, tab?: TeamDetailTab) => void
   setActiveDetailTab: (tab: TeamDetailTab) => void
   closeTeamRunDetail: () => void
+  clearPendingFocusNotice: () => void
 }
 
 function mergeRunIntoState(
@@ -127,6 +132,7 @@ export const useTeamStore = create<TeamState>((set, get) => ({
   allChangeLogs: [],
   activeDetailRunId: null,
   activeDetailTab: 'plan',
+  pendingFocusNoticeId: null,
   loadingByProject: {},
 
   subscribeTeamEvents: () => {
@@ -137,8 +143,49 @@ export const useTeamStore = create<TeamState>((set, get) => ({
 
   handleTeamEvent: (event) => {
     if (event.type === 'team.focus_run') {
-      // Clicked a system notification: open the run detail on the plan tab
+      if (event.threadId) {
+        set({ pendingFocusNoticeId: event.noticeId ?? null })
+        void useWorkbenchStore.getState().selectThread(event.threadId)
+        return
+      }
+      // Clicked a system notification for a run without source thread: open run detail
       get().openTeamRunDetail(event.runId, 'plan')
+      return
+    }
+    if (event.type === 'team.notice_posted') {
+      const ws = useWorkbenchStore.getState()
+      const viewingSource = Boolean(
+        event.sourceThreadId && ws.activeThreadId === event.sourceThreadId
+      )
+      if (event.sourceThreadId && !viewingSource && event.kind !== 'blocking') {
+        ws.markThreadUnread(
+          event.sourceThreadId,
+          event.kind === 'failure' ? 'failed' : 'completed'
+        )
+      }
+      if (!viewingSource) {
+        const toastKind =
+          event.kind === 'blocking'
+            ? 'warning'
+            : event.kind === 'failure'
+              ? 'error'
+              : 'success'
+        const durationMs = event.kind === 'completion' ? 5000 : 8000
+        showToast(event.body ? `${event.title} · ${event.body}` : event.title, toastKind, {
+          durationMs,
+          action: {
+            label: '查看',
+            onClick: () => {
+              if (event.sourceThreadId) {
+                set({ pendingFocusNoticeId: event.noticeId })
+                void useWorkbenchStore.getState().selectThread(event.sourceThreadId)
+              } else {
+                get().openTeamRunDetail(event.runId, 'plan')
+              }
+            }
+          }
+        })
+      }
       return
     }
     if (event.type === 'team.run_updated') {
@@ -430,6 +477,14 @@ export const useTeamStore = create<TeamState>((set, get) => ({
     return updated
   },
 
+  requestTeamRunAdvice: async (runId) => {
+    const updated = await window.workbenchApi.requestTeamRunAdvice(runId)
+    if (updated) {
+      set((state) => mergeRunIntoState(state, updated))
+    }
+    return updated
+  },
+
   recordQuickDelivery: async (input) => {
     const res = await window.workbenchApi.recordQuickDelivery(input)
     set((state) => {
@@ -458,5 +513,9 @@ export const useTeamStore = create<TeamState>((set, get) => ({
 
   closeTeamRunDetail: () => {
     set({ activeDetailRunId: null })
+  },
+
+  clearPendingFocusNotice: () => {
+    set({ pendingFocusNoticeId: null })
   }
 }))

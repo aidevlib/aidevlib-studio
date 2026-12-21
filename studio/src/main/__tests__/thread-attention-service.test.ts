@@ -321,4 +321,33 @@ describe('ThreadAttentionService', () => {
     h.service.clearThread('t1')
     expect(h.service.getBadgeCount()).toBe(0)
   })
+
+  it('tracks active thread and external team blocking/done attention badges (AC-15)', () => {
+    const h = createHarness({ focused: true })
+    h.service.setActiveThread('t1')
+    expect(h.service.getActiveThreadId()).toBe('t1')
+
+    // Blocking attention persists even when switching to the thread until explicitly cleared
+    h.service.setExternalAttention('t1', 'approval:r1', 'blocking')
+    expect(h.service.getBadgeCount()).toBe(1)
+    h.service.setActiveThread('t2')
+    h.service.setActiveThread('t1')
+    expect(h.service.getBadgeCount()).toBe(1)
+
+    h.service.setExternalAttention('t1', 'approval:r1', null)
+    expect(h.service.getBadgeCount()).toBe(0)
+
+    // Done attention on background thread bumps badge and clears when viewed
+    h.service.setActiveThread('t2')
+    h.service.setExternalAttention('t1', 'end:run_1:completed', 'done')
+    expect(h.service.getBadgeCount()).toBe(1)
+    h.service.setActiveThread('t1')
+    expect(h.service.getBadgeCount()).toBe(0)
+
+    // clearThread clears external blocking badge as well
+    h.service.setExternalAttention('t2', 'manual:s1:1', 'blocking')
+    expect(h.service.getBadgeCount()).toBe(1)
+    h.service.clearThread('t2')
+    expect(h.service.getBadgeCount()).toBe(0)
+  })
 })

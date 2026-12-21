@@ -2,6 +2,7 @@ import { create } from 'zustand'
 import { getPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { useAccountStore } from './account-store'
 import { useTeamStore } from './team-store'
+import { isHiddenInternalSidebarThread } from '@/components/sidebar/sidebar-utils'
 import { showToast } from '@/components/ui/toast'
 import type {
   AppSettings,
@@ -210,6 +211,7 @@ interface WorkbenchState {
   pinThread: (threadId: string, pinned: boolean) => Promise<void>
   deleteThread: (threadId: string) => Promise<void>
   markThreadRead: (threadId: string) => void
+  markThreadUnread: (threadId: string, kind: 'completed' | 'failed') => void
 
   sendTurn: (
     text: string,
@@ -695,16 +697,47 @@ async function findReusableEmptyChatThread(
   return null
 }
 
-function isActiveTeamManagedThread(threadId: string): boolean {
+function isActiveTeamManagedThread(
+  threadId: string,
+  threads?: readonly ThreadRecord[]
+): boolean {
   const runs = Object.values(useTeamStore.getState().runsById)
-  return runs.some(
-    (run) =>
-      (run.status === 'planning' ||
-        run.status === 'running' ||
-        run.status === 'awaiting_approval' ||
-        run.status === 'awaiting_manual') &&
-      (run.coordinatorThreadId === threadId || run.steps.some((step) => step.threadId === threadId))
-  )
+  const isInternalRunThread = runs.some((run) => {
+    if (threadId === run.sourceThreadId) {
+      // Source thread is only suppressed while a step is actively running directly on it
+      return (
+        (run.status === 'planning' ||
+          run.status === 'running' ||
+          run.status === 'awaiting_approval' ||
+          run.status === 'awaiting_manual') &&
+        run.steps.some((step) => step.threadId === threadId && step.status === 'running')
+      )
+    }
+    if (
+      run.coordinatorThreadId === threadId ||
+      run.guidedPlannerThreadId === threadId ||
+      run.guidedTestCases?.threadId === threadId ||
+      run.steps.some((step) => step.threadId === threadId)
+    ) {
+      return true
+    }
+    if (run.roleThreads && Object.values(run.roleThreads).includes(threadId)) {
+      return true
+    }
+    if (
+      run.roleThreadHistory &&
+      Object.values(run.roleThreadHistory).some((list) => list.includes(threadId))
+    ) {
+      return true
+    }
+    if (run.leadThreadByUnit && Object.values(run.leadThreadByUnit).includes(threadId)) {
+      return true
+    }
+    return false
+  })
+  if (isInternalRunThread) return true
+  const thread = threads?.find((t) => t.id === threadId)
+  return Boolean(thread && isHiddenInternalSidebarThread(thread))
 }
 
 function isWindowCurrentlyFocused(): boolean {
@@ -1329,6 +1362,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const nextUnread = { ...s.unreadThreads }
       delete nextUnread[threadId]
       return { unreadThreads: nextUnread }
+    })
+  },
+
+  markThreadUnread: (threadId, kind) => {
+    set((s) => {
+      if (s.activeThreadId === threadId) return s
+      return {
+        unreadThreads: {
+          ...s.unreadThreads,
+          [threadId]: { kind, at: Date.now() }
+        }
+      }
     })
   },
 
@@ -2394,7 +2439,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         if (
           isWindowCurrentlyFocused() &&
           !isThreadVisibleInChat(get(), event.threadId) &&
-          !isActiveTeamManagedThread(event.threadId)
+          !isActiveTeamManagedThread(event.threadId, get().threads)
         ) {
           const threadTitle =
             get().threads.find((t) => t.id === event.threadId)?.title?.trim() || '对话'
@@ -2456,7 +2501,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         if (
           isWindowCurrentlyFocused() &&
           !isThreadVisibleInChat(get(), event.threadId) &&
-          !isActiveTeamManagedThread(event.threadId)
+          !isActiveTeamManagedThread(event.threadId, get().threads)
         ) {
           const threadTitle =
             get().threads.find((t) => t.id === event.threadId)?.title?.trim() || '对话'
@@ -2534,7 +2579,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
 
       case 'turn.completed': {
-        const isTeamThread = isActiveTeamManagedThread(event.threadId)
+        const isTeamThread = isActiveTeamManagedThread(event.threadId, get().threads)
         const focused = isWindowCurrentlyFocused()
         const visibleNow = isThreadVisibleInChat(get(), event.threadId)
         const shouldMarkUnread =
@@ -2607,7 +2652,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
 
       case 'turn.failed': {
-        const isTeamThread = isActiveTeamManagedThread(event.threadId)
+        const isTeamThread = isActiveTeamManagedThread(event.threadId, get().threads)
         const focused = isWindowCurrentlyFocused()
         const visibleNow = isThreadVisibleInChat(get(), event.threadId)
         const shouldMarkUnread = !isTeamThread && (!focused || !visibleNow)

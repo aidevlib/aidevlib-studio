@@ -255,6 +255,7 @@ export interface MessageTurnRowProps {
   isThreadRunning?: boolean
   isPlanPromptReply?: boolean
   isLatestPlanReply?: boolean
+  isTeamAdvicePrompt?: boolean
   onCopyText: (text: string) => void
   onReusePrompt: (text: string) => void
   onRegenerate: (turnId: string) => void
@@ -1008,6 +1009,18 @@ export const MessageTurnRow = memo(function MessageTurnRow(
     return <SystemDividerRow turn={props.turn} />
   }
   if (props.turn.role === 'user') {
+    if (props.isTeamAdvicePrompt) {
+      return (
+        <div
+          data-turn-anchor={props.turn.id}
+          className="my-2 flex items-center gap-2 select-none px-1 py-0.5 text-[11.5px] text-[var(--text-tertiary)]"
+        >
+          <div className="h-px flex-1 bg-[var(--border-whisper)]" />
+          <span className="shrink-0">Studio 请求下一步建议</span>
+          <div className="h-px flex-1 bg-[var(--border-whisper)]" />
+        </div>
+      )
+    }
     return (
       <UserTurnRow
         turn={props.turn}

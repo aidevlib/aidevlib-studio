@@ -446,9 +446,37 @@ void app.whenReady().then(() => {
     onWorkEvent: emitWorkEvent,
     onPmEvent: emitPmEvent,
     onAttention: (notice) => {
-      // D17: only nudge the user when Studio is not in front
+      const sourceThreadId = notice.run.sourceThreadId
+      const noticeKind = notice.notice?.kind ?? 'blocking'
+      if (sourceThreadId) {
+        threadAttentionService?.setExternalAttention(
+          sourceThreadId,
+          notice.key,
+          noticeKind === 'blocking'
+            ? 'blocking'
+            : noticeKind === 'failure'
+              ? 'failed'
+              : 'done'
+        )
+      }
+
       const win = mainWindow
-      if (!win || win.isDestroyed() || win.isFocused()) return
+      if (!win || win.isDestroyed()) return
+      if (win.isFocused()) {
+        // Window is focused: show in-app toast when user is viewing a different thread (or no source thread)
+        if (!sourceThreadId || threadAttentionService?.getActiveThreadId() !== sourceThreadId) {
+          emitTeamEvent({
+            type: 'team.notice_posted',
+            runId: notice.run.id,
+            noticeId: notice.notice?.id ?? notice.key,
+            sourceThreadId,
+            kind: noticeKind,
+            title: notice.notice?.title ?? notice.title,
+            body: notice.body
+          })
+        }
+        return
+      }
       if (!Notification.isSupported()) return
       const notification = new Notification({ title: notice.title, body: notice.body })
       notification.on('click', () => {
@@ -457,9 +485,20 @@ void app.whenReady().then(() => {
         if (target.isMinimized()) target.restore()
         target.show()
         target.focus()
-        emitTeamEvent({ type: 'team.focus_run', runId: notice.run.id, stepId: notice.stepId })
+        emitTeamEvent({
+          type: 'team.focus_run',
+          runId: notice.run.id,
+          stepId: notice.stepId,
+          threadId: sourceThreadId,
+          noticeId: notice.notice?.id ?? null
+        })
       })
       notification.show()
+    },
+    onAttentionResolved: ({ run, notice }) => {
+      if (run.sourceThreadId) {
+        threadAttentionService?.setExternalAttention(run.sourceThreadId, notice.key, null)
+      }
     }
   })
 
@@ -471,7 +510,11 @@ void app.whenReady().then(() => {
   threadAttentionService = createThreadAttentionService({
     engine,
     isWindowFocused: () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()),
-    isTeamManagedThread: (threadId) => teamOrchestratorService?.isTrackedThread(threadId) ?? false,
+    isTeamManagedThread: (threadId) =>
+      Boolean(
+        teamOrchestratorService?.isTrackedThread(threadId) ||
+          teamOrchestratorService?.isTeamInternalThread(threadId)
+      ),
     onBadgeChange: (count) => {
       try {
         if (process.platform === 'darwin') {

@@ -69,6 +69,7 @@ export class ThreadAttentionService {
 
   private readonly pendingApprovalsByThread = new Map<string, Set<string>>()
   private readonly pendingQuestionsByThread = new Map<string, Set<string>>()
+  private readonly externalBlockingByThread = new Map<string, Set<string>>()
   private readonly unreadThreads = new Map<string, 'completed' | 'failed'>()
   private activeThreadId: string | null = null
   private lastBadgeCount = 0
@@ -86,6 +87,43 @@ export class ThreadAttentionService {
     this.unsubscribeEngine = this.engine.onEvent((event) => {
       this.handleEngineEvent(event)
     })
+  }
+
+  getActiveThreadId(): string | null {
+    return this.activeThreadId
+  }
+
+  setExternalAttention(
+    threadId: string,
+    key: string,
+    kind: 'blocking' | 'done' | 'failed' | null
+  ): void {
+    if (!threadId) return
+    if (kind === 'blocking') {
+      let set = this.externalBlockingByThread.get(threadId)
+      if (!set) {
+        set = new Set<string>()
+        this.externalBlockingByThread.set(threadId, set)
+      }
+      set.add(key)
+      this.syncBadge()
+      return
+    }
+    if (kind === null) {
+      const set = this.externalBlockingByThread.get(threadId)
+      if (set && set.delete(key)) {
+        if (set.size === 0) {
+          this.externalBlockingByThread.delete(threadId)
+        }
+        this.syncBadge()
+      }
+      return
+    }
+    // done / failed: clear automatically once user views the thread while focused
+    if (threadId !== this.activeThreadId || !this.isWindowFocused()) {
+      this.unreadThreads.set(threadId, kind === 'failed' ? 'failed' : 'completed')
+      this.syncBadge()
+    }
   }
 
   setActiveThread(threadId: string | null): void {
@@ -108,6 +146,7 @@ export class ThreadAttentionService {
     const changed =
       this.pendingApprovalsByThread.delete(threadId) ||
       this.pendingQuestionsByThread.delete(threadId) ||
+      this.externalBlockingByThread.delete(threadId) ||
       this.unreadThreads.delete(threadId)
     if (this.activeThreadId === threadId) {
       this.activeThreadId = null
@@ -125,6 +164,9 @@ export class ThreadAttentionService {
     for (const [threadId, set] of this.pendingQuestionsByThread) {
       if (set.size > 0) attentionThreads.add(threadId)
     }
+    for (const [threadId, set] of this.externalBlockingByThread) {
+      if (set.size > 0) attentionThreads.add(threadId)
+    }
     for (const threadId of this.unreadThreads.keys()) {
       attentionThreads.add(threadId)
     }
@@ -136,6 +178,7 @@ export class ThreadAttentionService {
     this.unsubscribeEngine = null
     this.pendingApprovalsByThread.clear()
     this.pendingQuestionsByThread.clear()
+    this.externalBlockingByThread.clear()
     this.unreadThreads.clear()
     if (this.lastBadgeCount !== 0) {
       this.lastBadgeCount = 0

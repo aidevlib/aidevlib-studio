@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type {
@@ -22,6 +23,7 @@ import type {
   ProjectRoleRecord,
   ProviderId,
   ProviderProbeInfo,
+  QueuedMessage,
   ResolveApprovalInput,
   ResolveQuestionInput,
   SendTurnInput,
@@ -85,6 +87,8 @@ import type {
   TeamProjectSettings,
   TeamRoleConfig,
   TeamRoleSlot,
+  TeamRunNotice,
+  TeamRunNoticeAdvice,
   TeamRunRecord,
   TeamStreamEvent,
   TeamTaskComplexity,
@@ -99,7 +103,19 @@ import type {
   UpsertTeamRoleConfigInput,
   WorkSyncEvent
 } from '../../shared/ipc-contract'
-import { classifyBlockerTier, parsePlanBundle, parsePlanMarkdown, resolveInRepo } from './plan-importer'
+import {
+  classifyBlockerTier,
+  parseAcceptanceMarkdown,
+  parsePlanBundle,
+  parsePlanMarkdown,
+  resolveInRepo,
+  type ParsedAcceptanceCase
+} from './plan-importer'
+import {
+  buildAdvicePrompt,
+  reconcileRunNotices,
+  stampNoticeResolution
+} from './team-run-notices'
 import {
   PlanFileSyncService,
   type PlanSyncRepository,
@@ -203,6 +219,8 @@ export interface TeamOrchestratorEngine {
   resolveQuestion?(input: ResolveQuestionInput): boolean | Promise<boolean>
   clearThreadContext?(threadId: string): Promise<ClearThreadContextResult>
   forkThread?(threadId: string, assistantTurnId?: string): Promise<ThreadRecord>
+  isThreadRunning?(threadId: string): boolean
+  listQueuedMessages?(threadId?: string): QueuedMessage[]
 }
 
 export interface TeamOrchestratorGitService {
@@ -228,6 +246,7 @@ export interface TeamAttentionNotice {
   title: string
   body: string
   stepId: string | null
+  notice?: TeamRunNotice
 }
 
 export interface TeamOrchestratorPlanSyncService {
@@ -285,6 +304,8 @@ export interface TeamOrchestratorOptions {
   onPmEvent?: (event: PmSyncEvent) => void
   /** Called once per newly-appearing "needs human" item (approval, Tier C, manual, budget, run end). */
   onAttention?: (notice: TeamAttentionNotice) => void
+  /** Called when an open blocking notice transitions to resolved or dismissed. */
+  onAttentionResolved?: (event: { run: TeamRunRecord; notice: TeamRunNotice }) => void
   /** Injectable clock for deterministic tests. */
   now?: () => number
 }
@@ -452,7 +473,14 @@ interface ActiveThreadTrack {
     | 'guided_cold_read'
     | 'lead_freeze'
     | 'tester_cases'
+    | 'source_advice'
   stepId?: string
+  noticeId?: string
+  restoreSelection?: {
+    provider: ProviderId
+    modelId: string | null
+    effort: EffortLevel | null
+  }
   /** lead_verify_triage: implementer step that will receive the fix. */
   targetStepId?: string
   unitKey?: string
@@ -2484,7 +2512,13 @@ export class TeamOrchestratorService {
   private readonly onWorkEvent: (event: WorkSyncEvent) => void
   private readonly onPmEvent?: (event: PmSyncEvent) => void
   private readonly onAttention?: (notice: TeamAttentionNotice) => void
+  private readonly onAttentionResolved?: (event: {
+    run: TeamRunRecord
+    notice: TeamRunNotice
+  }) => void
   private readonly now: () => number
+  private readonly bootAt: number
+  private disposed = false
 
   private readonly activeThreads = new Map<string, ActiveThreadTrack>()
   /** Turn IDs already finalized via `turn.replySettled`, preventing duplicate processing on subsequent `turn.completed`. */
@@ -2505,7 +2539,6 @@ export class TeamOrchestratorService {
       pending: boolean
     }
   >()
-  private readonly notifiedAttentionKeys = new Map<string, Set<string>>()
   private readonly unsubscribeEngine: () => void
 
   constructor(options: TeamOrchestratorOptions) {
@@ -2521,15 +2554,21 @@ export class TeamOrchestratorService {
     this.onWorkEvent = options.onWorkEvent
     this.onPmEvent = options.onPmEvent
     this.onAttention = options.onAttention
+    this.onAttentionResolved = options.onAttentionResolved
     this.now = options.now ?? (() => Date.now())
+    this.bootAt = this.now()
 
     this.store.recoverStaleRuns()
     this.unsubscribeEngine = this.engine.onEvent((event) => {
       void this.handleEngineEvent(event)
     })
+    queueMicrotask(() => {
+      if (!this.disposed) void this.scanQueuedSourceAdviceOnStartup()
+    })
   }
 
   dispose(): void {
+    this.disposed = true
     this.unsubscribeEngine()
     for (const timer of this.settledIdleTimers.values()) {
       clearTimeout(timer)
@@ -2565,7 +2604,47 @@ export class TeamOrchestratorService {
 
   /** Whether `threadId` is currently orchestrated by an active /team planning or step run. */
   isTrackedThread(threadId: string): boolean {
-    return this.activeThreads.has(threadId)
+    const track = this.activeThreads.get(threadId)
+    return Boolean(track && track.phase !== 'source_advice')
+  }
+
+  /**
+   * Whether `threadId` belongs to any /team internal role sub-thread (never the user's source chat).
+   * Unlike `isTrackedThread`, this stays true after `activeThreads.delete()` on turn completion so
+   * `ThreadAttentionService` never raises a stuck Dock badge or phantom OS notification for a hidden
+   * worker/coordinator/planner thread.
+   */
+  isTeamInternalThread(threadId: string): boolean {
+    if (!threadId) return false
+    for (const run of this.store.listRuns()) {
+      if (threadId === run.sourceThreadId) continue
+      if (
+        run.coordinatorThreadId === threadId ||
+        run.guidedPlannerThreadId === threadId ||
+        run.guidedTestCases?.threadId === threadId ||
+        run.steps.some((step) => step.threadId === threadId)
+      ) {
+        return true
+      }
+      if (run.roleThreads && Object.values(run.roleThreads).includes(threadId)) {
+        return true
+      }
+      if (
+        run.roleThreadHistory &&
+        Object.values(run.roleThreadHistory).some((list) => list.includes(threadId))
+      ) {
+        return true
+      }
+      if (run.leadThreadByUnit && Object.values(run.leadThreadByUnit).includes(threadId)) {
+        return true
+      }
+    }
+    const thread = this.engine.getThread(threadId)
+    return Boolean(
+      thread &&
+        thread.threadKind === 'task_exec' &&
+        (thread.title.startsWith('Team 规划 · ') || thread.title.startsWith('Team · '))
+    )
   }
 
   getTeamProjectSettings(projectId: string): TeamProjectSettings {
@@ -3663,6 +3742,14 @@ export class TeamOrchestratorService {
       startedAt: existing.startedAt ?? now,
       error: null,
       pendingApproval: null,
+      notices: stampNoticeResolution(
+        existing.notices,
+        (n) =>
+          existing.budgetPaused
+            ? n.action?.type === 'budget'
+            : n.action?.type === 'awaiting_run',
+        existing.budgetPaused ? '已放行预算并继续执行' : '已批准启动'
+      ),
       steps: resetSteps,
       boardMessages: nextBoardMessages
     })
@@ -3749,7 +3836,6 @@ export class TeamOrchestratorService {
     if (!existing) return
     await this.cancelTeamRun(runId)
     this.store.deleteRun(runId)
-    this.notifiedAttentionKeys.delete(runId)
     this.onTeamEvent({
       type: 'team.run_deleted',
       projectId: existing.projectId,
@@ -3826,6 +3912,11 @@ export class TeamOrchestratorService {
     const updated = this.store.saveRun({
       ...promoted,
       status: computeRunStatusFromSteps(promoted.steps, promoted.pendingApproval),
+      notices: stampNoticeResolution(
+        promoted.notices,
+        (n) => n.action?.type === 'approval' && n.action.requestId === approval.requestId,
+        `已选择：${chosenLabel}`
+      ),
       steps: promoted.steps,
       boardMessages: [
         ...run.boardMessages,
@@ -4062,6 +4153,11 @@ export class TeamOrchestratorService {
     const saved = this.store.saveRun({
       ...promoted,
       status: computeRunStatusFromSteps(promoted.steps, promoted.pendingApproval),
+      notices: stampNoticeResolution(
+        promoted.notices,
+        (n) => n.action?.type === 'approval' && n.action.requestId === approval.requestId,
+        `已选择：${chosenLabel}${note ? `（${note}）` : ''}`
+      ),
       boardMessages: [...promoted.boardMessages, userMsg]
     })
     this.syncLinkedWorkItem(saved)
@@ -4210,6 +4306,11 @@ export class TeamOrchestratorService {
     const nextRun = this.store.saveRun({
       ...run,
       status: computeRunStatusFromSteps(updatedSteps, run.pendingApproval),
+      notices: stampNoticeResolution(
+        run.notices,
+        (n) => n.action?.type === 'manual' && n.action.stepId === step.id,
+        `已标记完成：${note}`
+      ),
       steps: updatedSteps,
       changedFiles: snapshotFiles.length > 0 ? snapshotFiles : run.changedFiles,
       boardMessages: [
@@ -4297,6 +4398,11 @@ export class TeamOrchestratorService {
     const nextRun = this.store.saveRun({
       ...run,
       status: 'running',
+      notices: stampNoticeResolution(
+        run.notices,
+        (n) => n.action?.type === 'manual' && n.action.stepId === targetStep.id,
+        `已标记完成：${noteText}`
+      ),
       steps: updatedSteps,
       boardMessages: [
         ...run.boardMessages,
@@ -4383,6 +4489,11 @@ export class TeamOrchestratorService {
     if (step.manualKind === 'user_input' && !step.takeover?.active) {
       const saved = this.store.saveRun({
         ...run,
+        notices: stampNoticeResolution(
+          run.notices,
+          (n) => n.action?.type === 'manual' && n.action.stepId === step.id,
+          note ? `已回复并继续：${note}` : '已回复并继续'
+        ),
         steps: run.steps.map((s) =>
           s.id === step.id
             ? {
@@ -4488,6 +4599,15 @@ export class TeamOrchestratorService {
       const nextRun = this.store.saveRun({
         ...cleared,
         status: computeRunStatusFromSteps(cleared.steps, cleared.pendingApproval),
+        notices: stampNoticeResolution(
+          cleared.notices,
+          (n) =>
+            (n.action?.type === 'blocker' && n.action.blockerId === blocker.id) ||
+            (n.action?.type === 'approval' &&
+              n.action.requestId === run.pendingApproval?.requestId &&
+              run.pendingApproval?.blockerId === blocker.id),
+          '已跳过阻塞步骤'
+        ),
         boardMessages: [
           ...cleared.boardMessages,
           this.makeBoardMessage(cleared, {
@@ -4526,6 +4646,15 @@ export class TeamOrchestratorService {
       const nextRun = this.store.saveRun({
         ...cleared,
         status: computeRunStatusFromSteps(cleared.steps, cleared.pendingApproval),
+        notices: stampNoticeResolution(
+          cleared.notices,
+          (n) =>
+            (n.action?.type === 'blocker' && n.action.blockerId === blocker.id) ||
+            (n.action?.type === 'approval' &&
+              n.action.requestId === run.pendingApproval?.requestId &&
+              run.pendingApproval?.blockerId === blocker.id),
+          '已转为手动处理'
+        ),
         boardMessages: [
           ...cleared.boardMessages,
           this.makeBoardMessage(cleared, {
@@ -4567,6 +4696,11 @@ export class TeamOrchestratorService {
       const cleared = clearOwnApproval({ ...run })
       const updated = this.store.saveRun({
         ...cleared,
+        notices: stampNoticeResolution(
+          cleared.notices,
+          (n) => n.action?.type === 'blocker' && n.action.blockerId === blocker.id,
+          selectedOption ? `已拍板：${selectedOption.id} ${selectedOption.label}` : `已拍板：${input.decisionText?.trim() || '已确认修复方案'}`
+        ),
         boardMessages: [
           ...cleared.boardMessages,
           this.makeBoardMessage(cleared, {
@@ -4614,6 +4748,15 @@ export class TeamOrchestratorService {
       const updated = this.store.saveRun({
         ...cleared,
         status: computeRunStatusFromSteps(cleared.steps, cleared.pendingApproval),
+        notices: stampNoticeResolution(
+          cleared.notices,
+          (n) =>
+            (n.action?.type === 'blocker' && n.action.blockerId === blocker.id) ||
+            (n.action?.type === 'approval' &&
+              n.action.requestId === run.pendingApproval?.requestId &&
+              run.pendingApproval?.blockerId === blocker.id),
+          selectedOption ? `已批准补丁：${selectedOption.id} ${selectedOption.label}` : '已批准 Tier B 补丁'
+        ),
         boardMessages: [
           ...cleared.boardMessages,
           this.makeBoardMessage(cleared, {
@@ -4686,6 +4829,13 @@ export class TeamOrchestratorService {
     const updated = this.store.saveRun({
       ...cleared,
       status: computeRunStatusFromSteps(cleared.steps, cleared.pendingApproval),
+      notices: stampNoticeResolution(
+        cleared.notices,
+        (n) => n.action?.type === 'blocker' && n.action.blockerId === blocker.id,
+        selectedOption
+          ? `已拍板：${selectedOption.id} ${selectedOption.label}`
+          : `已拍板：${decision}`
+      ),
       boardMessages: [
         ...cleared.boardMessages,
         this.makeBoardMessage(cleared, {
@@ -4851,6 +5001,33 @@ export class TeamOrchestratorService {
           this.syncLinkedWorkItem(updated)
           this.emitRun(updated)
         }
+      } else if (event.type === 'turn.completed' || event.type === 'turn.failed') {
+        const threadId = event.threadId
+        queueMicrotask(() => {
+          if (!this.disposed) void this.drainQueuedSourceAdvice(threadId)
+        })
+      }
+      return
+    }
+
+    if (track.phase === 'source_advice') {
+      if (event.type === 'turn.completed') {
+        this.activeThreads.delete(event.threadId)
+        const failed = event.status === 'stopped'
+        await this.finalizeSourceAdviceTurn(
+          track,
+          event.threadId,
+          failed ? 'failed' : 'done',
+          failed ? '建议回合已停止' : undefined
+        )
+      } else if (event.type === 'turn.failed') {
+        this.activeThreads.delete(event.threadId)
+        await this.finalizeSourceAdviceTurn(
+          track,
+          event.threadId,
+          'failed',
+          event.message || '生成建议失败'
+        )
       }
       return
     }
@@ -9560,25 +9737,273 @@ export class TeamOrchestratorService {
     this.notifyAttention(run)
   }
 
-  /** D17: fire `onAttention` once per newly appearing "needs human" item. */
+  /** D17 + Source-Thread Reporting: reconcile persistent notices, fire callbacks, and schedule advice. */
   private notifyAttention(run: TeamRunRecord): void {
-    if (!this.onAttention) return
     const items = computeAttentionItems(run, (rid) => this.isLeadBusy(rid))
-    if (items.length === 0) return
-    let seen = this.notifiedAttentionKeys.get(run.id)
-    if (!seen) {
-      seen = new Set<string>()
-      this.notifiedAttentionKeys.set(run.id, seen)
+    const existingKeys = new Set((run.notices ?? []).map((n) => n.key))
+    const hasNewEndItem = items.some((i) => i.key.startsWith('end:') && !existingKeys.has(i.key))
+    const acceptCases = hasNewEndItem ? this.resolveAcceptCases(run) : undefined
+
+    const { notices, posted, resolved, changed } = reconcileRunNotices(run, items, {
+      now: this.now(),
+      bootAt: this.bootAt,
+      acceptCases
+    })
+
+    let targetRun = run
+    if (changed) {
+      targetRun = this.store.saveRun({ ...run, notices })
+      // Emit run update directly — never call emitRun() recursively inside notifyAttention
+      this.onTeamEvent({ type: 'team.run_updated', run: targetRun })
     }
-      for (const item of items) {
-      if (seen.has(item.key)) continue
-      seen.add(item.key)
+
+    for (const closed of resolved) {
+      if (!this.onAttentionResolved) continue
       try {
-        this.onAttention({ run, ...item })
+        this.onAttentionResolved({ run: targetRun, notice: closed })
       } catch {
         // Notification failures must never break orchestration
       }
     }
+
+    for (const { notice, item } of posted) {
+      if (this.onAttention) {
+        try {
+          this.onAttention({ run: targetRun, ...item, notice })
+        } catch {
+          // Notification failures must never break orchestration
+        }
+      }
+      if (notice.kind === 'completion' || notice.kind === 'failure') {
+        const runId = targetRun.id
+        const noticeId = notice.id
+        queueMicrotask(() => {
+          if (!this.disposed) void this.dispatchSourceAdvice(runId, noticeId)
+        })
+      }
+    }
+  }
+
+  private resolveAcceptCases(run: TeamRunRecord): ParsedAcceptanceCase[] | undefined {
+    const acceptPath = run.triadBundle?.acceptPath ?? run.guidedBundle?.acceptPath
+    if (!acceptPath) return undefined
+    const project = this.engine.getProject(run.projectId)
+    if (!project) return undefined
+    try {
+      const fullPath = resolveInRepo(project.rootPath, acceptPath)
+      const content = readFileSync(fullPath, 'utf8')
+      const cases = parseAcceptanceMarkdown(content)
+      return cases.length > 0 ? cases : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  private isSourceThreadBusy(threadId: string): boolean {
+    if (this.activeThreads.has(threadId)) return true
+    if (this.engine.isThreadRunning?.(threadId)) return true
+    const transcript = this.engine.getThreadTranscript(threadId)
+    if (transcript?.turns.some((t) => t.status === 'streaming')) return true
+    const queued = this.engine.listQueuedMessages?.(threadId) ?? []
+    if (queued.some((m) => m.state === 'waiting' || m.state === 'sending')) return true
+    return false
+  }
+
+  private updateNoticeAdvice(
+    runId: string,
+    noticeId: string,
+    advice: TeamRunNoticeAdvice
+  ): TeamRunRecord | null {
+    const current = this.store.getRun(runId)
+    if (!current || !current.notices) return current
+    const idx = current.notices.findIndex((n) => n.id === noticeId)
+    if (idx === -1) return current
+    const nextNotices = current.notices.map((n) => (n.id === noticeId ? { ...n, advice } : n))
+    const saved = this.store.saveRun({ ...current, notices: nextNotices })
+    this.onTeamEvent({ type: 'team.run_updated', run: saved })
+    return saved
+  }
+
+  private async restoreSourceThreadSelection(
+    threadId: string,
+    selection: { provider: ProviderId; modelId: string | null; effort: EffortLevel | null }
+  ): Promise<void> {
+    if (!this.engine.updateThreadSelection) return
+    try {
+      await this.engine.updateThreadSelection(threadId, selection, { persistPreference: false })
+    } catch {
+      // Best-effort effort restoration must never break orchestration
+    }
+  }
+
+  private async dispatchSourceAdvice(
+    runId: string,
+    noticeId: string,
+    options?: { allowRetry?: boolean }
+  ): Promise<TeamRunRecord | null> {
+    if (this.disposed) return null
+    const run = this.store.getRun(runId)
+    if (!run || !run.notices) return run ?? null
+    const notice = run.notices.find((n) => n.id === noticeId)
+    if (!notice || (notice.kind !== 'completion' && notice.kind !== 'failure')) return run
+    if (
+      !options?.allowRetry &&
+      (notice.advice?.status === 'running' || notice.advice?.status === 'done')
+    ) {
+      return run
+    }
+
+    const now = this.now()
+    const sourceThreadId = run.sourceThreadId
+    if (!sourceThreadId) {
+      return this.updateNoticeAdvice(runId, noticeId, {
+        status: 'skipped',
+        reason: 'no_source',
+        updatedAt: now
+      })
+    }
+
+    const sourceThread = this.engine.getThread(sourceThreadId)
+    if (!sourceThread) {
+      return this.updateNoticeAdvice(runId, noticeId, {
+        status: 'skipped',
+        reason: 'thread_missing',
+        updatedAt: now
+      })
+    }
+    if (sourceThread.threadKind !== 'chat') {
+      return this.updateNoticeAdvice(runId, noticeId, {
+        status: 'skipped',
+        reason: 'not_chat_thread',
+        updatedAt: now
+      })
+    }
+
+    if (this.isSourceThreadBusy(sourceThreadId)) {
+      return this.updateNoticeAdvice(runId, noticeId, {
+        status: 'queued',
+        updatedAt: now
+      })
+    }
+
+    const origSelection = {
+      provider: sourceThread.provider,
+      modelId: sourceThread.modelId,
+      effort: sourceThread.effort
+    }
+    this.activeThreads.set(sourceThreadId, {
+      runId,
+      phase: 'source_advice',
+      noticeId,
+      restoreSelection: origSelection,
+      accumulatedText: ''
+    })
+
+    try {
+      const prompt = buildAdvicePrompt(run, notice.bodyMd)
+      const turn = await this.engine.sendTurn({
+        threadId: sourceThreadId,
+        text: prompt,
+        displayText: 'Studio 请求下一步建议',
+        provider: origSelection.provider,
+        modelId: origSelection.modelId,
+        effort: 'low',
+        executionMode: 'plan',
+        persistPreference: false
+      })
+      const track = this.activeThreads.get(sourceThreadId)
+      if (track && track.phase === 'source_advice') {
+        track.turnId = turn.assistantTurnId
+      }
+      const saved = this.updateNoticeAdvice(runId, noticeId, {
+        status: 'running',
+        userTurnId: turn.userTurnId,
+        assistantTurnId: turn.assistantTurnId,
+        updatedAt: this.now()
+      })
+      if (origSelection.effort !== 'low') {
+        await this.restoreSourceThreadSelection(sourceThreadId, origSelection)
+      }
+      return saved
+    } catch (err) {
+      this.activeThreads.delete(sourceThreadId)
+      if (origSelection.effort !== 'low') {
+        await this.restoreSourceThreadSelection(sourceThreadId, origSelection)
+      }
+      return this.updateNoticeAdvice(runId, noticeId, {
+        status: 'failed',
+        reason: err instanceof Error ? err.message : '发起建议回合失败',
+        updatedAt: this.now()
+      })
+    }
+  }
+
+  private async finalizeSourceAdviceTurn(
+    track: ActiveThreadTrack,
+    threadId: string,
+    status: 'done' | 'failed',
+    reason?: string
+  ): Promise<void> {
+    if (track.restoreSelection && track.restoreSelection.effort !== 'low') {
+      await this.restoreSourceThreadSelection(threadId, track.restoreSelection)
+    }
+    if (!track.noticeId) return
+    const run = this.store.getRun(track.runId)
+    const prev = run?.notices?.find((n) => n.id === track.noticeId)?.advice
+    this.updateNoticeAdvice(track.runId, track.noticeId, {
+      status,
+      ...(prev?.userTurnId ? { userTurnId: prev.userTurnId } : {}),
+      ...(prev?.assistantTurnId ? { assistantTurnId: prev.assistantTurnId } : {}),
+      ...(reason ? { reason } : {}),
+      updatedAt: this.now()
+    })
+    queueMicrotask(() => {
+      if (!this.disposed) void this.drainQueuedSourceAdvice(threadId)
+    })
+  }
+
+  private async drainQueuedSourceAdvice(threadId: string): Promise<void> {
+    if (this.disposed) return
+    if (this.isSourceThreadBusy(threadId)) return
+    const runs = this.store.listRuns(null, threadId)
+    for (const run of runs) {
+      const queued = run.notices?.find(
+        (n) =>
+          (n.kind === 'completion' || n.kind === 'failure') &&
+          n.advice?.status === 'queued'
+      )
+      if (queued) {
+        await this.dispatchSourceAdvice(run.id, queued.id)
+        return
+      }
+    }
+  }
+
+  private async scanQueuedSourceAdviceOnStartup(): Promise<void> {
+    if (this.disposed) return
+    const seenThreads = new Set<string>()
+    for (const run of this.store.listRuns()) {
+      if (!run.sourceThreadId || seenThreads.has(run.sourceThreadId)) continue
+      const hasQueued = run.notices?.some(
+        (n) =>
+          (n.kind === 'completion' || n.kind === 'failure') &&
+          n.advice?.status === 'queued'
+      )
+      if (hasQueued) {
+        seenThreads.add(run.sourceThreadId)
+        await this.drainQueuedSourceAdvice(run.sourceThreadId)
+      }
+    }
+  }
+
+  async requestTeamRunAdvice(runId: string): Promise<TeamRunRecord | null> {
+    const run = this.store.getRun(runId)
+    if (!run || !run.notices) return run ?? null
+    const terminalNotice = [...run.notices]
+      .reverse()
+      .find((n) => n.kind === 'completion' || n.kind === 'failure')
+    if (!terminalNotice) return run
+    return this.dispatchSourceAdvice(runId, terminalNotice.id, { allowRetry: true })
   }
 
   // ---------------------------------------------------------------------------
@@ -10178,6 +10603,11 @@ export class TeamOrchestratorService {
       ...updatedRun,
       status: 'planning',
       pendingApproval: null,
+      notices: stampNoticeResolution(
+        updatedRun.notices,
+        (n) => n.action?.type === 'approval' && n.action.requestId === run.pendingApproval?.requestId,
+        `已确认：${chosenLabel}`
+      ),
       boardMessages: [
         ...updatedRun.boardMessages,
         this.makeBoardMessage(updatedRun, {
@@ -11115,6 +11545,11 @@ export class TeamOrchestratorService {
         ...baseWithoutGate,
         status: nextStatus,
         verifyOutcome: 'unverified',
+        notices: stampNoticeResolution(
+          baseWithoutGate.notices,
+          (n) => n.action?.type === 'approval' && n.action.requestId === run.pendingApproval?.requestId,
+          '已跳过独立测试用例'
+        ),
         steps: nextSteps,
         guidedTestCases: nextCases,
         boardMessages: [
@@ -11161,6 +11596,11 @@ export class TeamOrchestratorService {
     const preparingRun = this.store.saveRun({
       ...withVerify,
       status: computeRunStatusFromSteps(withVerify.steps, withVerify.pendingApproval),
+      notices: stampNoticeResolution(
+        withVerify.notices,
+        (n) => n.action?.type === 'approval' && n.action.requestId === run.pendingApproval?.requestId,
+        '已确认编写测试用例'
+      ),
       guidedTestCases: writingCases,
       boardMessages: [
         ...withVerify.boardMessages,
@@ -12484,6 +12924,11 @@ export class TeamOrchestratorService {
     const cleared = this.store.saveRun({
       ...run,
       pendingApproval: null,
+      notices: stampNoticeResolution(
+        run.notices,
+        (n) => n.action?.type === 'approval' && n.action.requestId === approval.requestId,
+        `已拍板：${userChoice.label}`
+      ),
       guidedPhase: 'freezing',
       status: 'planning',
       leadFreeze: {

@@ -1045,6 +1045,9 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
   ipcMain.handle('team:completeManualStep', (_e, input: CompleteTeamManualStepInput) =>
     teamOrchestratorService.completeTeamManualStep(input)
   )
+  ipcMain.handle('team:requestAdvice', (_e, runId: string) =>
+    teamOrchestratorService.requestTeamRunAdvice(runId)
+  )
   ipcMain.handle('team:takeoverStep', (_e, input: TakeoverTeamStepInput) =>
     teamOrchestratorService.takeoverTeamStep(input)
   )

@@ -14,6 +14,9 @@ import { ProjectScopePicker } from './ProjectScopePicker'
 import { FloatingPillComposer } from '@/components/composer/FloatingPillComposer'
 import { BackgroundTasksBar } from './SubagentItems'
 import { TeamPlanCard } from '@/modules/team/TeamPlanCard'
+import { TeamNoticeRow } from '@/modules/team/TeamNoticeRow'
+import { collectAdviceUserTurnIds } from '@/modules/team/team-notice-logic'
+import type { TeamRunNotice, TeamRunRecord } from '../../../../shared/ipc-contract'
 import { Tooltip } from '@/components/ui/tooltip'
 import { showToast } from '@/components/ui/toast'
 import { cn } from '@/lib/cn'
@@ -73,6 +76,8 @@ export function ChatStage({
   const openCreatePrototypeDialog = useWorkbenchStore((s) => s.openCreatePrototypeDialog)
   const refreshProviders = useWorkbenchStore((s) => s.refreshProviders)
   const teamRunsById = useTeamStore((s) => s.runsById)
+  const pendingFocusNoticeId = useTeamStore((s) => s.pendingFocusNoticeId)
+  const clearPendingFocusNotice = useTeamStore((s) => s.clearPendingFocusNotice)
   const [probingCli, setProbingCli] = useState(false)
   const [startingGuidedPlanTurnId, setStartingGuidedPlanTurnId] = useState<string | null>(null)
   const prototypeExtEnabled = hasPrototypeExtension()
@@ -97,6 +102,7 @@ export function ChatStage({
     type TimelineItem =
       | { kind: 'turn'; createdAt: number; turn: (typeof activeTurns)[number] }
       | { kind: 'team'; createdAt: number; run: (typeof threadTeamRuns)[number] }
+      | { kind: 'notice'; createdAt: number; run: TeamRunRecord; notice: TeamRunNotice }
     const items: TimelineItem[] = [
       ...activeTurns.map((turn): TimelineItem => ({
         kind: 'turn',
@@ -107,11 +113,38 @@ export function ChatStage({
         kind: 'team',
         createdAt: run.createdAt,
         run
-      }))
+      })),
+      ...threadTeamRuns.flatMap((run) =>
+        (run.notices ?? []).map(
+          (notice): TimelineItem => ({
+            kind: 'notice',
+            createdAt: notice.createdAt,
+            run,
+            notice
+          })
+        )
+      )
     ]
     items.sort((a, b) => a.createdAt - b.createdAt)
     return items
   }, [activeTurns, threadTeamRuns])
+
+  const adviceUserTurnIds = useMemo(
+    () => collectAdviceUserTurnIds(threadTeamRuns),
+    [threadTeamRuns]
+  )
+
+  useEffect(() => {
+    if (!pendingFocusNoticeId || transcriptLoading) return
+    const container = scrollRef.current
+    if (!container) return
+    const target = container.querySelector<HTMLElement>(
+      `[data-team-notice-id="${CSS.escape(pendingFocusNoticeId)}"]`
+    )
+    if (!target) return
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    clearPendingFocusNotice()
+  }, [pendingFocusNoticeId, transcriptLoading, timelineEntries, clearPendingFocusNotice])
 
   const planPromptAssistantTurnIds = useMemo(() => {
     const ids = new Set<string>()
@@ -577,6 +610,12 @@ export function ChatStage({
             {timelineEntries.map((entry) =>
               entry.kind === 'team' ? (
                 <TeamPlanCard key={`team:${entry.run.id}`} run={entry.run} />
+              ) : entry.kind === 'notice' ? (
+                <TeamNoticeRow
+                  key={`notice:${entry.notice.id}`}
+                  run={entry.run}
+                  notice={entry.notice}
+                />
               ) : (
                 <MessageTurnRow
                   key={entry.turn.id}
@@ -586,6 +625,7 @@ export function ChatStage({
                   isThreadRunning={Boolean(activeThreadId && runningThreads[activeThreadId])}
                   isPlanPromptReply={planPromptAssistantTurnIds.has(entry.turn.id)}
                   isLatestPlanReply={entry.turn.id === latestPlanTurnId}
+                  isTeamAdvicePrompt={adviceUserTurnIds.has(entry.turn.id)}
                   onCopyText={handleCopyText}
                   onReusePrompt={handleReusePrompt}
                   onRegenerate={handleRegenerate}

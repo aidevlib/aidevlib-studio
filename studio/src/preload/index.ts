@@ -275,6 +275,7 @@ const workbenchApi: WorkbenchApi = {
   completeTeamManualStep: (input) => ipcRenderer.invoke('team:completeManualStep', input),
   takeoverTeamStep: (input) => ipcRenderer.invoke('team:takeoverStep', input),
   handbackTeamStep: (input) => ipcRenderer.invoke('team:handbackStep', input),
+  requestTeamRunAdvice: (runId) => ipcRenderer.invoke('team:requestAdvice', runId),
   listProjectChangeLogs: (projectId) => ipcRenderer.invoke('team:listChangeLogs', projectId),
   recordQuickDelivery: (input) => ipcRenderer.invoke('team:recordQuickDelivery', input),
   onTeamEvent: (listener) => {
