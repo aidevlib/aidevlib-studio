@@ -58,6 +58,7 @@ export interface MockImportPlanMarkdownCall {
 export interface MockEngineHarness {
   engine: TeamOrchestratorEngine
   emitEvent: (event: EngineStreamEvent) => void
+  flushEvents: () => Promise<void>
   sentTurns: Array<SendTurnInput & { turnId: string }>
   resolvedApprovals: ResolveApprovalInput[]
   plans: Map<string, PlanRecord>
@@ -89,6 +90,7 @@ export interface MockEngineHarness {
 
 export function createMockEngine(projectRoot: string): MockEngineHarness {
   const listeners = new Set<(event: EngineStreamEvent) => void>()
+  const pendingListenerTasks = new Set<Promise<unknown>>()
   const sentTurns: Array<SendTurnInput & { turnId: string }> = []
   const resolvedApprovals: ResolveApprovalInput[] = []
   const plans = new Map<string, PlanRecord>()
@@ -465,7 +467,7 @@ export function createMockEngine(projectRoot: string): MockEngineHarness {
       transcriptMetaByThread.delete(threadId)
       return { cleared: true, dividerTurn: null }
     },
-    forkThread: async (threadId, assistantTurnId): Promise<ThreadRecord> => {
+    forkThread: async (threadId, assistantTurnId, options): Promise<ThreadRecord> => {
       const source = threads.get(threadId)
       if (!source) {
         throw new Error(`Thread not found: ${threadId}`)
@@ -477,7 +479,8 @@ export function createMockEngine(projectRoot: string): MockEngineHarness {
       const child: ThreadRecord = {
         ...source,
         id: nextId('thr'),
-        title: `${source.title} (fork)`,
+        title: options?.title?.trim() || `${source.title} (fork)`,
+        threadKind: options?.threadKind ?? 'chat',
         createdAt: now,
         updatedAt: now
       }
@@ -657,7 +660,18 @@ export function createMockEngine(projectRoot: string): MockEngineHarness {
     engine,
     emitEvent: (event) => {
       for (const listener of listeners) {
-        listener(event)
+        const result: unknown = listener(event)
+        if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+          const tracked = Promise.resolve(result).finally(() => {
+            pendingListenerTasks.delete(tracked)
+          })
+          pendingListenerTasks.add(tracked)
+        }
+      }
+    },
+    flushEvents: async () => {
+      while (pendingListenerTasks.size > 0) {
+        await Promise.allSettled(pendingListenerTasks)
       }
     },
     sentTurns,
@@ -797,7 +811,8 @@ export async function replyOnThread(
     durationMs: 10,
     usage: options.usage ?? null
   })
-  await settle(options.waitMs ?? 30)
+  await harness.flushEvents()
+  await settle(options.waitMs ?? 10)
 }
 
 export interface TriadServiceFixture {

@@ -31,6 +31,10 @@ import { useWorkbenchStore } from '@/store/workbench-store'
 import { useUpdateStore } from '@/store/update-store'
 import { compareSemver } from '@shared/changelog-utils'
 import {
+  collectAllTeamInternalThreadIds,
+  findParentSourceThreadId
+} from '@shared/team-thread-utils'
+import {
   hasPrototypeExtension,
   usePrototypeSidebarSnapshot
 } from '@/extensions/studio-extension-registry'
@@ -56,6 +60,7 @@ import { SidebarThreadRow } from './SidebarThreadRow'
 import {
   buildProjectSidebarEntries,
   formatRememberedModelLabel,
+  isHiddenInternalSidebarThread,
   partitionSidebarThreads
 } from './sidebar-utils'
 
@@ -201,6 +206,7 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
   const settings = useWorkbenchStore((s) => s.settings)
   const activeProjectId = useWorkbenchStore((s) => s.activeProjectId)
   const activeThreadId = useWorkbenchStore((s) => s.activeThreadId)
+  const roleReturnThreadId = useWorkbenchStore((s) => s.roleReturnThreadId)
   const prototypeStudioOpen = useWorkbenchStore((s) => s.prototypeStudioOpen)
   const activePrototypeIdForStudio = useWorkbenchStore((s) => s.activePrototypeIdForStudio)
   const commandCenterOpen = useWorkbenchStore((s) => s.commandCenterOpen)
@@ -256,10 +262,28 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
     [projects]
   )
 
-  const { threadsByProject, pinnedGeneralThreads, generalTimeGroups } = useMemo(
-    () => partitionSidebarThreads(threads),
-    [threads]
+  const teamInternalThreadIds = useMemo(
+    () => collectAllTeamInternalThreadIds(Object.values(teamRunsById)),
+    [teamRunsById]
   )
+
+  const { threadsByProject, pinnedGeneralThreads, generalTimeGroups } = useMemo(
+    () => partitionSidebarThreads(threads, undefined, teamInternalThreadIds),
+    [threads, teamInternalThreadIds]
+  )
+
+  const effectiveSelectedThreadId = useMemo(() => {
+    if (!activeThreadId) return null
+    const activeThread = threads.find((t) => t.id === activeThreadId)
+    if (activeThread && !isHiddenInternalSidebarThread(activeThread, teamInternalThreadIds)) {
+      return activeThreadId
+    }
+    return (
+      findParentSourceThreadId(Object.values(teamRunsById), activeThreadId) ??
+      roleReturnThreadId ??
+      null
+    )
+  }, [activeThreadId, roleReturnThreadId, teamInternalThreadIds, teamRunsById, threads])
 
   const installedCliCount = useMemo(
     () => providers.filter((provider) => provider.installed).length,
@@ -408,7 +432,9 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
       key={rowKey}
       thread={thread}
       projects={projects}
-      isSelected={!prototypeStudioOpen && !commandCenterOpen && activeThreadId === thread.id}
+      isSelected={
+        !prototypeStudioOpen && !commandCenterOpen && effectiveSelectedThreadId === thread.id
+      }
       isRunning={Boolean(runningThreads[thread.id]) || teamStatusByThread.runningSet.has(thread.id)}
       waitingApproval={
         (pendingApprovalThreads[thread.id] ?? 0) > 0 ||
@@ -681,7 +707,11 @@ export function ProjectThreadsSidebar(): React.JSX.Element {
                   ? (prototypesByProject[project.id] ?? [])
                   : []
                 const projectThreads = threadsByProject.get(project.id) ?? []
-                const sidebarEntries = buildProjectSidebarEntries(projectPrototypes, projectThreads)
+                const sidebarEntries = buildProjectSidebarEntries(
+                  projectPrototypes,
+                  projectThreads,
+                  teamInternalThreadIds
+                )
                 const branch = gitStatusByProject[project.id]?.branch
                 const hasPendingApproval =
                   projectThreads.some((t) => (pendingApprovalThreads[t.id] ?? 0) > 0) ||

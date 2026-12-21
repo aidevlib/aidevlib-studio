@@ -157,6 +157,10 @@ import {
   inferDefaultTeamRoleSlot,
   inferDefaultWriteScope
 } from './team-collab-store'
+import {
+  isTeamInternalThreadRecord,
+  isTeamRunInternalThread
+} from '../../shared/team-thread-utils'
 
 export { inferPriorityFromPrompt, inferWorkItemKindFromPrompt }
 
@@ -218,7 +222,11 @@ export interface TeamOrchestratorEngine {
   resolveApproval(input: ResolveApprovalInput): boolean | Promise<boolean>
   resolveQuestion?(input: ResolveQuestionInput): boolean | Promise<boolean>
   clearThreadContext?(threadId: string): Promise<ClearThreadContextResult>
-  forkThread?(threadId: string, assistantTurnId?: string): Promise<ThreadRecord>
+  forkThread?(
+    threadId: string,
+    assistantTurnId?: string,
+    options?: { threadKind?: ThreadKind; title?: string }
+  ): Promise<ThreadRecord>
   isThreadRunning?(threadId: string): boolean
   listQueuedMessages?(threadId?: string): QueuedMessage[]
 }
@@ -2559,9 +2567,7 @@ export class TeamOrchestratorService {
     this.bootAt = this.now()
 
     this.store.recoverStaleRuns()
-    this.unsubscribeEngine = this.engine.onEvent((event) => {
-      void this.handleEngineEvent(event)
-    })
+    this.unsubscribeEngine = this.engine.onEvent((event) => this.handleEngineEvent(event))
     queueMicrotask(() => {
       if (!this.disposed) void this.scanQueuedSourceAdviceOnStartup()
     })
@@ -2617,34 +2623,10 @@ export class TeamOrchestratorService {
   isTeamInternalThread(threadId: string): boolean {
     if (!threadId) return false
     for (const run of this.store.listRuns()) {
-      if (threadId === run.sourceThreadId) continue
-      if (
-        run.coordinatorThreadId === threadId ||
-        run.guidedPlannerThreadId === threadId ||
-        run.guidedTestCases?.threadId === threadId ||
-        run.steps.some((step) => step.threadId === threadId)
-      ) {
-        return true
-      }
-      if (run.roleThreads && Object.values(run.roleThreads).includes(threadId)) {
-        return true
-      }
-      if (
-        run.roleThreadHistory &&
-        Object.values(run.roleThreadHistory).some((list) => list.includes(threadId))
-      ) {
-        return true
-      }
-      if (run.leadThreadByUnit && Object.values(run.leadThreadByUnit).includes(threadId)) {
-        return true
-      }
+      if (isTeamRunInternalThread(run, threadId)) return true
     }
     const thread = this.engine.getThread(threadId)
-    return Boolean(
-      thread &&
-        thread.threadKind === 'task_exec' &&
-        (thread.title.startsWith('Team 规划 · ') || thread.title.startsWith('Team · '))
-    )
+    return Boolean(thread && isTeamInternalThreadRecord(thread))
   }
 
   getTeamProjectSettings(projectId: string): TeamProjectSettings {
@@ -3059,7 +3041,7 @@ export class TeamOrchestratorService {
       modelId: coordinatorModelId,
       effort: coordinatorEffort,
       workItemId: linkedWorkItemId,
-      threadKind: 'task_exec'
+      threadKind: 'team_worker'
     })
 
     const modeBadge = executionMode === 'auto' ? '全自动 Auto' : '确认启动'
@@ -3251,7 +3233,7 @@ export class TeamOrchestratorService {
       provider: coordinator.provider,
       modelId: coordinator.modelId,
       effort: coordinator.effort,
-      threadKind: 'task_exec'
+      threadKind: 'team_worker'
     })
 
     const baseCommit = await this.gitService.getHeadCommit(project.rootPath).catch(() => null)
@@ -6385,7 +6367,7 @@ export class TeamOrchestratorService {
           ? { permissionMode: this.resolveImplementPermissionMode(run.projectId, run.sourceThreadId) }
           : {}),
         workItemId: run.workItemId,
-        threadKind: 'task_exec'
+        threadKind: 'team_worker'
       }).id
 
     const now = Date.now()
@@ -6568,7 +6550,7 @@ export class TeamOrchestratorService {
         modelId: targetStep.modelId,
         effort: targetStep.effort,
         workItemId: run.workItemId,
-        threadKind: 'task_exec'
+        threadKind: 'team_worker'
       }).id
 
     if (!targetStep.threadId) {
@@ -7777,7 +7759,7 @@ export class TeamOrchestratorService {
         provider: run.coordinatorProvider,
         modelId: run.coordinatorModelId,
         effort: run.coordinatorEffort,
-        threadKind: 'task_exec'
+        threadKind: 'team_worker'
       }).id
 
     let threadId: string | null = unitKey ? (byUnit[unitKey] ?? null) : null
@@ -10384,7 +10366,7 @@ export class TeamOrchestratorService {
       modelId: run.coordinatorModelId,
       effort: run.coordinatorEffort,
       workItemId: run.workItemId,
-      threadKind: 'task_exec'
+      threadKind: 'team_worker'
     })
     const withRole = this.appendRoleThread(run, 'lead', fresh.id, false)
     const updated = this.store.saveRun({
@@ -10701,7 +10683,7 @@ export class TeamOrchestratorService {
           modelId: implementer.modelId,
           effort: plannerEffort,
           workItemId: run.workItemId,
-          threadKind: 'task_exec'
+          threadKind: 'team_worker'
         })
         plannerThreadId = fresh.id
       }
@@ -10861,7 +10843,7 @@ export class TeamOrchestratorService {
         modelId: planner.modelId,
         effort: plannerEffort,
         workItemId: run.workItemId,
-        threadKind: 'task_exec'
+        threadKind: 'team_worker'
       }).id
     }
 
@@ -11846,7 +11828,7 @@ export class TeamOrchestratorService {
         modelId: implementer.modelId,
         effort: implEffort,
         workItemId: run.workItemId,
-        threadKind: 'task_exec'
+        threadKind: 'team_worker'
       })
       coldReadThreadId = freshThread.id
     } else {
@@ -12058,7 +12040,10 @@ export class TeamOrchestratorService {
 
       if (sourceThread && sameProvider && !sourceBusy && occupancyOk) {
         try {
-          const child = await this.engine.forkThread(sourceThread.id)
+          const child = await this.engine.forkThread(sourceThread.id, undefined, {
+            threadKind: 'team_worker',
+            title: `/dev 主控冻结 · ${run.title}`
+          })
           threadId = child.id
           forked = true
         } catch {
@@ -12077,7 +12062,7 @@ export class TeamOrchestratorService {
         modelId: run.coordinatorModelId,
         effort: run.coordinatorEffort,
         workItemId: run.workItemId,
-        threadKind: 'task_exec'
+        threadKind: 'team_worker'
       })
       threadId = fresh.id
       const parts: string[] = []
@@ -12186,7 +12171,7 @@ export class TeamOrchestratorService {
       modelId: run.coordinatorModelId,
       effort: run.coordinatorEffort,
       workItemId: run.workItemId,
-      threadKind: 'task_exec'
+      threadKind: 'team_worker'
     })
     const parts: string[] = []
     if (run.guidedBundle?.specPath) parts.push(`需求文件：\`${run.guidedBundle.specPath}\``)
@@ -12804,7 +12789,7 @@ export class TeamOrchestratorService {
         modelId: tester.modelId,
         effort: testerEffort,
         workItemId: run.workItemId,
-        threadKind: 'task_exec'
+        threadKind: 'team_worker'
       })
       testerThreadId = created.id
     }

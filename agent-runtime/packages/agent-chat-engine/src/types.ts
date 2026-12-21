@@ -50,6 +50,7 @@ export type ThreadKind =
   | 'prototype'
   | 'spec'
   | 'bot'
+  | 'team_worker'
 
 export type PlanStatus = 'draft' | 'active' | 'done' | 'archived'
 

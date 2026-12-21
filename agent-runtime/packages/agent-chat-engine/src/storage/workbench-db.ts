@@ -443,7 +443,8 @@ const VALID_THREAD_KINDS: ReadonlySet<string> = new Set([
   'doc_assist',
   'prototype',
   'spec',
-  'bot'
+  'bot',
+  'team_worker'
 ])
 
 const VALID_BOT_ROLE_TEMPLATES: ReadonlySet<string> = new Set([
@@ -1374,7 +1375,8 @@ export class WorkbenchDb {
     source: ThreadRecord,
     throughTurnId: string,
     nativeSessionId: string | null,
-    forkParentMeta?: { parentNativeSessionId: string; checkpoint: string } | null
+    forkParentMeta?: { parentNativeSessionId: string; checkpoint: string } | null,
+    options?: { threadKind?: ThreadKind; title?: string }
   ): ThreadRecord {
     return this.withTransaction(() => {
       const current = this.getThread(source.id)
@@ -1407,7 +1409,8 @@ export class WorkbenchDb {
         modelId: source.modelId,
         effort: source.effort,
         permissionMode: current.permissionMode,
-        title: current.title
+        title: options?.title?.trim() || current.title,
+        threadKind: options?.threadKind ?? 'chat'
       })
       const forkedFrom = {
         threadId: source.id,

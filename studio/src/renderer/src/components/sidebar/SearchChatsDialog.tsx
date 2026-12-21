@@ -2,10 +2,16 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Loader2, MessageSquare, Palette, Search, SquarePen, X } from 'lucide-react'
 import type { PrototypeRecord, ThreadRecord } from '@aidevlib/agent-chat-engine'
 import { useWorkbenchStore } from '@/store/workbench-store'
+import { useTeamStore } from '@/store/team-store'
+import { collectAllTeamInternalThreadIds } from '@shared/team-thread-utils'
 import { hasPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { cn } from '@/lib/cn'
-import { formatRelativeThreadTime, groupThreadsByTime } from './sidebar-utils'
+import {
+  formatRelativeThreadTime,
+  groupThreadsByTime,
+  isHiddenInternalSidebarThread
+} from './sidebar-utils'
 
 type SearchActionItem =
   | { kind: 'new-chat' }
@@ -27,6 +33,7 @@ function SearchChatsDialogBody({ onClose }: { onClose: () => void }): React.JSX.
   const runningThreads = useWorkbenchStore((s) => s.runningThreads)
   const pendingApprovalThreads = useWorkbenchStore((s) => s.pendingApprovalThreads)
   const pendingQuestionThreads = useWorkbenchStore((s) => s.pendingQuestionThreads)
+  const teamRunsById = useTeamStore((s) => s.runsById)
 
   const selectThread = useWorkbenchStore((s) => s.selectThread)
   const openPrototypeStudio = useWorkbenchStore((s) => s.openPrototypeStudio)
@@ -65,8 +72,13 @@ function SearchChatsDialogBody({ onClose }: { onClose: () => void }): React.JSX.
     })
   }, [prototypesByProject, trimmedQuery, projectNameById])
 
+  const teamInternalThreadIds = useMemo(
+    () => collectAllTeamInternalThreadIds(Object.values(teamRunsById)),
+    [teamRunsById]
+  )
+
   const matchedThreads = useMemo(() => {
-    const regularThreads = threads.filter((t) => t.threadKind !== 'prototype')
+    const regularThreads = threads.filter((t) => !isHiddenInternalSidebarThread(t, teamInternalThreadIds))
     if (!trimmedQuery) return regularThreads
     return regularThreads.filter((thread) => {
       if (thread.title.toLowerCase().includes(trimmedQuery)) return true
@@ -75,7 +87,7 @@ function SearchChatsDialogBody({ onClose }: { onClose: () => void }): React.JSX.
         : '通用对话'
       return scopeLabel.toLowerCase().includes(trimmedQuery)
     })
-  }, [threads, trimmedQuery, projectNameById])
+  }, [threads, trimmedQuery, projectNameById, teamInternalThreadIds])
 
   const sections = useMemo<SearchSection[]>(() => {
     const pinned = matchedThreads

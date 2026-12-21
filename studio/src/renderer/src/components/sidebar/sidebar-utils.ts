@@ -1,4 +1,5 @@
 import type { ModelOption, PrototypeRecord, ThreadRecord } from '@aidevlib/agent-chat-engine'
+import { isTeamInternalThreadRecord } from '@shared/team-thread-utils'
 
 export type TimeBucketKey = 'today' | 'yesterday' | 'week' | 'older'
 
@@ -97,19 +98,16 @@ export type ProjectSidebarEntry =
   | { kind: 'thread'; thread: ThreadRecord }
 
 /**
- * Internal sub-threads spawned by Prototype Studio or /team multi-agent workers
- * should never clutter the outer sidebar list — their live status rolls up into
- * the parent Prototype row or the parent /team chat thread row.
+ * Internal sub-threads spawned by Prototype Studio or /team / /dev multi-agent workers
+ * should never clutter the outer sidebar or search lists — their live status rolls up into
+ * the parent Prototype row or the parent chat thread row.
  */
-export function isHiddenInternalSidebarThread(thread: ThreadRecord): boolean {
+export function isHiddenInternalSidebarThread(
+  thread: ThreadRecord,
+  teamInternalThreadIds?: ReadonlySet<string>
+): boolean {
   if (thread.threadKind === 'prototype') return true
-  if (
-    thread.threadKind === 'task_exec' &&
-    (thread.title.startsWith('Team 规划 · ') || thread.title.startsWith('Team · '))
-  ) {
-    return true
-  }
-  return false
+  return isTeamInternalThreadRecord(thread, teamInternalThreadIds)
 }
 
 /**
@@ -118,12 +116,13 @@ export function isHiddenInternalSidebarThread(thread: ThreadRecord): boolean {
  */
 export function buildProjectSidebarEntries(
   prototypes: readonly PrototypeRecord[],
-  projectThreads: readonly ThreadRecord[]
+  projectThreads: readonly ThreadRecord[],
+  teamInternalThreadIds?: ReadonlySet<string>
 ): ProjectSidebarEntry[] {
   const entries: ProjectSidebarEntry[] = [
     ...prototypes.map((prototype): ProjectSidebarEntry => ({ kind: 'prototype', prototype })),
     ...projectThreads
-      .filter((thread) => !isHiddenInternalSidebarThread(thread))
+      .filter((thread) => !isHiddenInternalSidebarThread(thread, teamInternalThreadIds))
       .map((thread): ProjectSidebarEntry => ({ kind: 'thread', thread }))
   ]
   entries.sort((a, b) => {
@@ -142,19 +141,19 @@ export function buildProjectSidebarEntries(
  * (`projectId !== null`) appear ONLY under their parent project and General Chats
  * (`projectId === null`) appear ONLY under Pinned / Today / Yesterday / Last 7 days / Older.
  *
- * Internal `threadKind === 'prototype'` sub-sessions are excluded here because each Prototype
- * is rendered once as its own 1:1 PrototypeRecord row inside its project.
+ * Internal `threadKind === 'prototype'` and multi-role team sub-sessions are excluded here.
  */
 export function partitionSidebarThreads(
   threads: readonly ThreadRecord[],
-  now: number = Date.now()
+  now: number = Date.now(),
+  teamInternalThreadIds?: ReadonlySet<string>
 ): PartitionedSidebarThreads {
   const threadsByProject = new Map<string, ThreadRecord[]>()
   const pinnedGeneralThreads: ThreadRecord[] = []
   const unpinnedGeneralThreads: ThreadRecord[] = []
 
   for (const thread of threads) {
-    if (isHiddenInternalSidebarThread(thread)) continue
+    if (isHiddenInternalSidebarThread(thread, teamInternalThreadIds)) continue
     if (thread.projectId !== null) {
       const list = threadsByProject.get(thread.projectId) ?? []
       list.push(thread)

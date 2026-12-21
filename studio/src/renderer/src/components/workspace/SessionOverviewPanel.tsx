@@ -50,8 +50,10 @@ import { turnItemStore, useWorkbenchStore } from '@/store/workbench-store'
 import { useTeamStore } from '@/store/team-store'
 import {
   buildRoleSessionSummaries,
+  formatSubThreadDropdownLabel,
   TEAM_RUN_STATUS_META
 } from '@/modules/team/team-constants'
+import { isThreadLinkedToTeamRun } from '@shared/team-thread-utils'
 import { TeamRoleCardItem } from '@/modules/team/TeamRoleCardItem'
 import {
   computeActiveContextUsage,
@@ -666,14 +668,7 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
     if (runs.length === 0) return null
     if (activeThreadId) {
       const linked = runs
-        .filter(
-          (r) =>
-            r.sourceThreadId === activeThreadId ||
-            r.coordinatorThreadId === activeThreadId ||
-            r.steps.some((st) => st.threadId === activeThreadId) ||
-            Object.values(r.roleThreadHistory ?? {}).some((ids) => ids.includes(activeThreadId)) ||
-            Object.values(r.leadThreadByUnit ?? {}).includes(activeThreadId)
-        )
+        .filter((r) => isThreadLinkedToTeamRun(r, activeThreadId))
         .sort((a, b) => b.updatedAt - a.updatedAt)
       if (linked[0]) return linked[0]
     }
@@ -690,11 +685,11 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
     return liveRun ?? null
   }, [activeProjectId, activeThreadId, teamRunsById])
 
-  const roleSessions = useMemo(
-    () => (relevantTeamRun ? buildRoleSessionSummaries(relevantTeamRun) : []),
-    [relevantTeamRun]
-  )
   const threadsById = useMemo(() => new Map(threads.map((t) => [t.id, t])), [threads])
+  const roleSessions = useMemo(
+    () => (relevantTeamRun ? buildRoleSessionSummaries(relevantTeamRun, threadsById) : []),
+    [relevantTeamRun, threadsById]
+  )
 
   const [compacting, setCompacting] = useState(false)
   const handleCompactOrClear = useCallback(async () => {
@@ -836,6 +831,9 @@ export function SessionOverviewPanel(): React.JSX.Element | null {
                       activeProject ? () => openRightDrawerTab('terminal') : undefined
                     }
                     onOpenRunDetail={() => openRunDetail(relevantTeamRun.id)}
+                    resolveSubThreadLabel={(tid, idx) =>
+                      formatSubThreadDropdownLabel(threadsById.get(tid)?.title, idx)
+                    }
                   />
                 )
               })}

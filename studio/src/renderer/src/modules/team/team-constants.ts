@@ -1,4 +1,10 @@
-import type { EffortLevel, ProviderId, WorkItemKind } from '@aidevlib/agent-chat-engine'
+import type {
+  EffortLevel,
+  ProviderId,
+  ThreadRecord,
+  WorkItemKind
+} from '@aidevlib/agent-chat-engine'
+import { LEGACY_TEAM_INTERNAL_TITLE_PREFIXES } from '../../../../shared/team-thread-utils'
 import type {
   TeamApprovalPolicy,
   TeamBoardMessage,
@@ -376,7 +382,46 @@ function defaultRoleDisplayName(roleKey: string, slot: TeamRoleSlot, fallback: s
   return fallback || roleKey
 }
 
-export function buildRoleSessionSummaries(run: TeamRunRecord): RoleSessionSummary[] {
+function inferRoleSlotFromKey(roleKey: string): TeamRoleSlot {
+  const normalized = roleKey.trim().toLowerCase()
+  if (normalized === 'lead' || normalized === 'coordinator') return 'coordinator'
+  if (normalized.includes('test')) return 'tester'
+  if (normalized.includes('review')) return 'reviewer'
+  return 'implementer'
+}
+
+function emptyTeamTokenUsage(): TeamTokenUsage {
+  return { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, totalTokens: 0, turns: 0 }
+}
+
+/**
+ * Produces a concise display label for a role's extra sub-thread inside the
+ * `+N` dropdown menu, stripping redundant internal prefixes and trailing run titles.
+ */
+export function formatSubThreadDropdownLabel(
+  threadTitle: string | undefined,
+  index: number
+): string {
+  const raw = threadTitle?.trim() ?? ''
+  if (!raw) return `子对话 #${index + 1}`
+  let stripped = raw
+  for (const prefix of LEGACY_TEAM_INTERNAL_TITLE_PREFIXES) {
+    if (stripped.startsWith(prefix)) {
+      stripped = stripped.slice(prefix.length).trim()
+      break
+    }
+  }
+  const sepIdx = stripped.indexOf(' · ')
+  if (sepIdx > 0) {
+    stripped = stripped.slice(0, sepIdx).trim()
+  }
+  return stripped || raw
+}
+
+export function buildRoleSessionSummaries(
+  run: TeamRunRecord,
+  threadsById?: ReadonlyMap<string, ThreadRecord>
+): RoleSessionSummary[] {
   const enabledSteps = run.steps.filter((s) => s.enabled !== false)
   const isLeadStep = (s: TeamPlanStep): boolean => s.owner === 'lead' || s.teamSlot === 'coordinator'
   const leadSteps = enabledSteps.filter(isLeadStep)
@@ -384,13 +429,20 @@ export function buildRoleSessionSummaries(run: TeamRunRecord): RoleSessionSummar
   const summaries: RoleSessionSummary[] = []
 
   // 1. Coordinator / Lead role summary
+  const leadGuidedPlannerThreadId =
+    run.guidedPlannerRole === 'coordinator' ? (run.guidedPlannerThreadId ?? null) : null
   const leadPrimary =
-    run.roleThreads?.lead ?? run.coordinatorThreadId ?? leadSteps.find((s) => s.threadId)?.threadId ?? null
+    run.roleThreads?.lead ??
+    run.coordinatorThreadId ??
+    leadGuidedPlannerThreadId ??
+    leadSteps.find((s) => s.threadId)?.threadId ??
+    null
   const leadExtras = dedupeThreadIds(
     [
       ...(run.roleThreadHistory?.lead ?? []),
       ...Object.values(run.leadThreadByUnit ?? {}),
       run.coordinatorThreadId,
+      leadGuidedPlannerThreadId,
       ...leadSteps.map((s) => s.threadId)
     ],
     leadPrimary
@@ -434,7 +486,7 @@ export function buildRoleSessionSummaries(run: TeamRunRecord): RoleSessionSummar
     status: leadStatus
   })
 
-  // 2. Worker roles grouped by roleKey (or teamSlot fallback)
+  // 2. Worker roles grouped by roleKey (or teamSlot fallback), including early /dev roles without steps yet
   const workerGroups = new Map<string, TeamPlanStep[]>()
   for (const step of enabledSteps) {
     if (isLeadStep(step)) continue
@@ -442,6 +494,29 @@ export function buildRoleSessionSummaries(run: TeamRunRecord): RoleSessionSummar
     const arr = workerGroups.get(key)
     if (arr) arr.push(step)
     else workerGroups.set(key, [step])
+  }
+
+  const implGuidedPlannerThreadId =
+    run.guidedPlannerRole !== 'coordinator' ? (run.guidedPlannerThreadId ?? null) : null
+  const guidedTesterThreadId = run.guidedTestCases?.threadId ?? null
+
+  const extraWorkerKeys = new Set<string>()
+  const registerExtraWorkerKey = (rawKey: string): void => {
+    const key = rawKey.trim().toLowerCase()
+    if (!key || key === 'lead' || key === 'coordinator') return
+    if (!workerGroups.has(key)) extraWorkerKeys.add(key)
+  }
+  for (const key of Object.keys(run.roleThreads ?? {})) {
+    registerExtraWorkerKey(key)
+  }
+  for (const key of Object.keys(run.roleThreadHistory ?? {})) {
+    registerExtraWorkerKey(key)
+  }
+  if (implGuidedPlannerThreadId && implGuidedPlannerThreadId !== run.sourceThreadId) {
+    registerExtraWorkerKey('implementer')
+  }
+  if (guidedTesterThreadId && guidedTesterThreadId !== run.sourceThreadId) {
+    registerExtraWorkerKey('tester')
   }
 
   const slotRank: Record<TeamRoleSlot, number> = {
@@ -461,10 +536,24 @@ export function buildRoleSessionSummaries(run: TeamRunRecord): RoleSessionSummar
     const first = groupSteps[0]!
     const activeStep = groupSteps.find((s) => s.status === 'running')
     const latestWithThread = [...groupSteps].reverse().find((s) => s.threadId)
+    const guidedThreadId =
+      key === 'implementer'
+        ? implGuidedPlannerThreadId
+        : key === 'tester'
+          ? guidedTesterThreadId
+          : null
     const primaryThreadId =
-      run.roleThreads?.[key] ?? activeStep?.threadId ?? latestWithThread?.threadId ?? null
+      run.roleThreads?.[key] ??
+      activeStep?.threadId ??
+      latestWithThread?.threadId ??
+      guidedThreadId ??
+      null
     const extraThreadIds = dedupeThreadIds(
-      [...(run.roleThreadHistory?.[key] ?? []), ...groupSteps.map((s) => s.threadId)],
+      [
+        ...(run.roleThreadHistory?.[key] ?? []),
+        ...groupSteps.map((s) => s.threadId),
+        guidedThreadId
+      ],
       primaryThreadId
     )
     const usage = sumTeamTokenUsages(groupSteps.map((s) => s.usage))
@@ -519,6 +608,63 @@ export function buildRoleSessionSummaries(run: TeamRunRecord): RoleSessionSummar
     })
   }
 
+  const extraWorkerSummaries: RoleSessionSummary[] = []
+  for (const key of extraWorkerKeys) {
+    const teamSlot = inferRoleSlotFromKey(key)
+    const historyIds = run.roleThreadHistory?.[key] ?? []
+    const guidedThreadId =
+      key === 'implementer'
+        ? implGuidedPlannerThreadId
+        : key === 'tester'
+          ? guidedTesterThreadId
+          : null
+    const primaryThreadId =
+      run.roleThreads?.[key] ?? guidedThreadId ?? historyIds[historyIds.length - 1] ?? null
+    const extraThreadIds = dedupeThreadIds([...historyIds, guidedThreadId], primaryThreadId)
+    if (!primaryThreadId && extraThreadIds.length === 0) continue
+
+    const primaryThread = primaryThreadId ? threadsById?.get(primaryThreadId) : undefined
+    const stat = primaryThreadId ? run.threadContextStats?.[primaryThreadId] : undefined
+    let status: RoleSessionSummary['status'] = 'idle'
+    if (key === 'implementer') {
+      if (
+        run.status === 'planning' &&
+        (run.guidedPhase === 'cold_read' ||
+          (run.guidedPhase === 'planning' && run.guidedPlannerRole !== 'coordinator'))
+      ) {
+        status = 'running'
+      } else if (run.coldReadReport || run.guidedPlanMarkdown) {
+        status = 'completed'
+      }
+    } else if (key === 'tester') {
+      if (run.guidedTestCases?.status === 'writing') status = 'running'
+      else if (run.guidedTestCases?.status === 'failed') status = 'failed'
+      else if (run.guidedTestCases?.status === 'ready') status = 'completed'
+    }
+
+    extraWorkerSummaries.push({
+      roleKey: key,
+      roleName: defaultRoleDisplayName(key, teamSlot, key),
+      teamSlot,
+      provider: primaryThread?.provider ?? run.coordinatorProvider,
+      modelId: primaryThread?.modelId ?? run.coordinatorModelId,
+      effort: primaryThread?.effort ?? run.coordinatorEffort ?? null,
+      primaryThreadId,
+      extraThreadIds,
+      usage: emptyTeamTokenUsage(),
+      totalDurationMs: 0,
+      latestContextTokens: stat?.contextTokens ?? null,
+      contextWindow: stat?.contextWindow ?? null,
+      activeStepCount: status === 'running' ? 1 : 0,
+      completedStepCount: 0,
+      totalStepCount: 0,
+      hasAwaitingStep: false,
+      status
+    })
+  }
+  extraWorkerSummaries.sort((a, b) => (slotRank[a.teamSlot] ?? 9) - (slotRank[b.teamSlot] ?? 9))
+  summaries.push(...extraWorkerSummaries)
+
   return summaries
 }
 
@@ -535,13 +681,14 @@ export interface ActiveTeamRoleContext {
  */
 export function findActiveTeamRoleContext(
   runsById: Readonly<Record<string, TeamRunRecord>>,
-  threadId: string | null | undefined
+  threadId: string | null | undefined,
+  threadsById?: ReadonlyMap<string, ThreadRecord>
 ): ActiveTeamRoleContext | null {
   if (!threadId) return null
   const sortedRuns = Object.values(runsById).sort((a, b) => b.updatedAt - a.updatedAt)
   for (const run of sortedRuns) {
     if (run.sourceThreadId === threadId) continue
-    const summaries = buildRoleSessionSummaries(run)
+    const summaries = buildRoleSessionSummaries(run, threadsById)
     for (const role of summaries) {
       if (role.primaryThreadId === threadId) {
         return { run, role, isExtraSubThread: false, subThreadIndex: null }

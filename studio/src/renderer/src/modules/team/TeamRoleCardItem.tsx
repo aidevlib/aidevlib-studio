@@ -100,6 +100,7 @@ export interface TeamRoleCardItemProps {
   onOpenFile?: (filePath: string) => void
   onOpenTerminal?: () => void
   onOpenRunDetail?: () => void
+  resolveSubThreadLabel?: (threadId: string, index: number) => string
 }
 
 export function TeamRoleCardItem({
@@ -111,7 +112,8 @@ export function TeamRoleCardItem({
   onSelectThread,
   onOpenFile,
   onOpenTerminal,
-  onOpenRunDetail
+  onOpenRunDetail,
+  resolveSubThreadLabel
 }: TeamRoleCardItemProps): React.JSX.Element {
   const [previewOpen, setPreviewOpen] = useState(false)
   const [nowTick, setNowTick] = useState(() => Date.now())
@@ -431,11 +433,22 @@ export function TeamRoleCardItem({
                 />
                 <DropdownMenuContent side="left" align="start">
                   <DropdownMenuLabel>{role.roleName} 子对话</DropdownMenuLabel>
-                  {role.extraThreadIds.map((tid, idx) => (
-                    <DropdownMenuItem key={tid} onClick={() => onSelectThread(tid)}>
-                      子对话 #{idx + 1}
-                    </DropdownMenuItem>
-                  ))}
+                  {role.extraThreadIds.map((tid, idx) => {
+                    const label = resolveSubThreadLabel
+                      ? resolveSubThreadLabel(tid, idx)
+                      : `子对话 #${idx + 1}`
+                    return (
+                      <DropdownMenuItem
+                        key={tid}
+                        className="max-w-[220px]"
+                        onClick={() => onSelectThread(tid)}
+                      >
+                        <span className="truncate" title={label}>
+                          {label}
+                        </span>
+                      </DropdownMenuItem>
+                    )
+                  })}
                 </DropdownMenuContent>
               </DropdownMenu>
             )}

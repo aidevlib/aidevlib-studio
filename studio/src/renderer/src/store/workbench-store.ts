@@ -3,6 +3,7 @@ import { getPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { useAccountStore } from './account-store'
 import { useTeamStore } from './team-store'
 import { isHiddenInternalSidebarThread } from '@/components/sidebar/sidebar-utils'
+import { isTeamInternalThreadRecord, isTeamRunInternalThread } from '@shared/team-thread-utils'
 import { showToast } from '@/components/ui/toast'
 import type {
   AppSettings,
@@ -713,31 +714,13 @@ function isActiveTeamManagedThread(
         run.steps.some((step) => step.threadId === threadId && step.status === 'running')
       )
     }
-    if (
-      run.coordinatorThreadId === threadId ||
-      run.guidedPlannerThreadId === threadId ||
-      run.guidedTestCases?.threadId === threadId ||
-      run.steps.some((step) => step.threadId === threadId)
-    ) {
-      return true
-    }
-    if (run.roleThreads && Object.values(run.roleThreads).includes(threadId)) {
-      return true
-    }
-    if (
-      run.roleThreadHistory &&
-      Object.values(run.roleThreadHistory).some((list) => list.includes(threadId))
-    ) {
-      return true
-    }
-    if (run.leadThreadByUnit && Object.values(run.leadThreadByUnit).includes(threadId)) {
-      return true
-    }
-    return false
+    return isTeamRunInternalThread(run, threadId)
   })
   if (isInternalRunThread) return true
   const thread = threads?.find((t) => t.id === threadId)
-  return Boolean(thread && isHiddenInternalSidebarThread(thread))
+  return Boolean(
+    thread && (isHiddenInternalSidebarThread(thread) || isTeamInternalThreadRecord(thread))
+  )
 }
 
 function isWindowCurrentlyFocused(): boolean {

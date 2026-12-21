@@ -822,7 +822,11 @@ export class AgentChatEngine {
     this.queue.change(input)
   }
 
-  async forkThread(threadId: string, assistantTurnId?: string): Promise<ThreadRecord> {
+  async forkThread(
+    threadId: string,
+    assistantTurnId?: string,
+    options?: { threadKind?: ThreadKind; title?: string }
+  ): Promise<ThreadRecord> {
     const source = this.db.getThread(threadId)
     if (source?.threadKind !== 'chat') throw new Error('只能从普通聊天创建对话分支')
     const target = this.db.findForkTarget(threadId, assistantTurnId)
@@ -853,7 +857,8 @@ export class AgentChatEngine {
       nativeId,
       nativeId && saved
         ? { parentNativeSessionId: saved.nativeSessionId, checkpoint: saved.checkpoint }
-        : null
+        : null,
+      options
     )
     this.emit({ type: 'thread.updated', thread: child })
     return child

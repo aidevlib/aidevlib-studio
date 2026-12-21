@@ -303,6 +303,16 @@ describe('Guided implementation & testing role split + smoke_only path (T7, AC-1
     expect(afterFreeze.steps.find((s) => s.id === 'step_verify')?.description).toContain('pnpm test')
 
     // Parallel turns: tester_cases (antigravity, read_only) + step_impl (codex, cold-read thread, auto)
+    await vi.waitFor(() => {
+      expect(
+        harness.sentTurns.find((t) => t.provider === 'antigravity' && t.executionMode === 'plan')
+      ).toBeTruthy()
+      expect(
+        harness.sentTurns.find(
+          (t) => t.threadId === coldTurn.threadId && t.executionMode === 'default'
+        )
+      ).toBeTruthy()
+    })
     const testerCasesTurn = harness.sentTurns.find(
       (t) => t.provider === 'antigravity' && t.executionMode === 'plan'
     )!

@@ -104,9 +104,10 @@ export function TopHeaderBar(): React.JSX.Element {
   const activeThread = activeThreadId
     ? (threads.find((t) => t.id === activeThreadId) ?? null)
     : null
+  const threadsById = useMemo(() => new Map(threads.map((t) => [t.id, t])), [threads])
   const activeRoleCtx = useMemo(
-    () => findActiveTeamRoleContext(teamRunsById, activeThreadId),
-    [activeThreadId, teamRunsById]
+    () => findActiveTeamRoleContext(teamRunsById, activeThreadId, threadsById),
+    [activeThreadId, teamRunsById, threadsById]
   )
   const backTargetId = activeRoleCtx
     ? (roleReturnThreadId ??

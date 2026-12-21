@@ -620,9 +620,12 @@ describe('Lead optimize & freeze (T6, AC-15, AC-16, AC-27 policy)', () => {
       '```cold-read\n{"understanding":"ok","questions":[],"risks":[],"suggestions":[],"readyAsIs":true}\n```'
     )
 
-    // Forked thread was used for freeze
+    // Forked thread was used for freeze and marked as internal team_worker
     expect(harness.forkedThreads).toHaveLength(1)
     const brokenForkThreadId = harness.forkedThreads[0]!.threadId
+    expect(harness.threads.get(brokenForkThreadId)?.threadKind).toBe('team_worker')
+    expect(harness.threads.get(brokenForkThreadId)?.title).toContain('/dev 主控冻结 · ')
+    expect(service.isTeamInternalThread(brokenForkThreadId)).toBe(true)
     const brokenFreezeTurn = harness.sentTurns[1]!
     expect(brokenFreezeTurn.threadId).toBe(brokenForkThreadId)
 
@@ -634,12 +637,17 @@ describe('Lead optimize & freeze (T6, AC-15, AC-16, AC-27 policy)', () => {
       message: 'No conversation found with session ID: sess-missing-1',
       recoverable: false
     })
-    await new Promise((r) => setTimeout(r, 40))
+    await harness.flushEvents()
+    await vi.waitFor(() => {
+      expect(harness.sentTurns).toHaveLength(3)
+    })
 
     // Should have created a fresh thread with handoff pack and posted fallback board message
     expect(harness.sentTurns).toHaveLength(3)
     const retryFreezeTurn = harness.sentTurns[2]!
     expect(retryFreezeTurn.threadId).not.toBe(brokenForkThreadId)
+    expect(harness.threads.get(retryFreezeTurn.threadId)?.threadKind).toBe('team_worker')
+    expect(service.isTeamInternalThread(retryFreezeTurn.threadId)).toBe(true)
     expect(retryFreezeTurn.text).toContain('主对话交接摘录')
     const afterFallback = service.getTeamRun(run.id)!
     expect(

@@ -11,12 +11,12 @@ import {
 function makeThread(
   id: string,
   updatedAt: number,
-  overrides: Partial<Pick<ThreadRecord, 'projectId' | 'pinned' | 'threadKind'>> = {}
+  overrides: Partial<Pick<ThreadRecord, 'projectId' | 'pinned' | 'threadKind' | 'title'>> = {}
 ): ThreadRecord {
   return {
     id,
     projectId: overrides.projectId !== undefined ? overrides.projectId : 'proj-1',
-    title: `Thread ${id}`,
+    title: overrides.title ?? `Thread ${id}`,
     titleSource: 'user',
     provider: 'claude',
     modelId: null,
@@ -197,5 +197,76 @@ describe('sidebar-utils', () => {
     expect(formatRememberedModelLabel('Antigravity', 'gemini-4-hydrogen')).toBe(
       'Antigravity · gemini-4-hydrogen'
     )
+  })
+
+  it('hides team_worker, all /dev and legacy prefixes, and run-linked historical fork chats while keeping normal forks and kanban tasks', () => {
+    const t = new Date(2026, 11, 5, 12, 0, 0).getTime()
+    const threads: ThreadRecord[] = [
+      makeThread('src-chat', t, { projectId: 'proj-a', title: '需求讨论' }),
+      makeThread('user-fork', t + 1, { projectId: 'proj-a', title: '需求讨论' }),
+      makeThread('kanban-task', t + 2, {
+        projectId: 'proj-a',
+        threadKind: 'task_exec',
+        title: '[T-001] 看板单任务执行'
+      }),
+      makeThread('worker-new', t + 3, {
+        projectId: 'proj-a',
+        threadKind: 'team_worker',
+        title: '任意标题'
+      }),
+      makeThread('legacy-dev-req', t + 4, {
+        projectId: 'proj-a',
+        threadKind: 'task_exec',
+        title: '/dev 需求整理 · 登录'
+      }),
+      makeThread('legacy-dev-plan', t + 5, {
+        projectId: 'proj-a',
+        threadKind: 'task_exec',
+        title: '/dev Plan (实施端) · 登录'
+      }),
+      makeThread('legacy-dev-cold', t + 6, {
+        projectId: 'proj-a',
+        threadKind: 'task_exec',
+        title: '/dev 冷读 (研发实施) · 登录'
+      }),
+      makeThread('legacy-dev-freeze', t + 7, {
+        projectId: 'proj-a',
+        threadKind: 'task_exec',
+        title: '/dev 主控冻结 · 登录'
+      }),
+      makeThread('legacy-dev-test', t + 8, {
+        projectId: 'proj-a',
+        threadKind: 'task_exec',
+        title: '/dev 验收用例 (测试角色) · 登录'
+      }),
+      makeThread('legacy-triad', t + 9, {
+        projectId: 'proj-a',
+        threadKind: 'task_exec',
+        title: '三角色闭环 · P1 登录'
+      }),
+      makeThread('legacy-lead', t + 10, {
+        projectId: 'proj-a',
+        threadKind: 'task_exec',
+        title: '主控处理 · 修复报错'
+      }),
+      makeThread('hist-fork-freeze', t + 11, {
+        projectId: 'proj-a',
+        threadKind: 'chat',
+        title: '需求讨论'
+      })
+    ]
+
+    const internalIds = new Set(['hist-fork-freeze'])
+    const partitioned = partitionSidebarThreads(threads, now, internalIds)
+    const projThreads = partitioned.threadsByProject.get('proj-a') ?? []
+    expect(projThreads.map((x) => x.id).sort()).toEqual(['kanban-task', 'src-chat', 'user-fork'])
+
+    const entries = buildProjectSidebarEntries([], threads, internalIds)
+    expect(
+      entries
+        .filter((e) => e.kind === 'thread')
+        .map((e) => e.thread.id)
+        .sort()
+    ).toEqual(['kanban-task', 'src-chat', 'user-fork'])
   })
 })

@@ -15,6 +15,7 @@
 
 ### 优化与修复
 - **修复多角色内部子线程完成时泄漏应用红色角标与误弹通知**：新增 `isTeamInternalThread` 覆盖全部内部角色子线程（`coordinatorThreadId`、`guidedPlannerThreadId`、`guidedTestCases.threadId`、`steps[].threadId`、`roleThreads`、`roleThreadHistory`、`leadThreadByUnit`，排除 `sourceThreadId` 并兜底识别 `Team · ` / `Team 规划 · ` 子线程），解决 `activeThreads.delete()` 在 `turn.completed`/`turn.failed` 中先行执行导致 `ThreadAttentionService` 误判漏标的问题；同步加固渲染层 `workbench-store` 中的 `isActiveTeamManagedThread`，消除对 `run.status` 活跃态的依赖与遗漏。
+- **修复多角色协同（`/dev` / `/team`）子会话泄漏到左侧项目列表与搜索框**：为 `agent-chat-engine` 新增一等 `team_worker` 线程类型并支持 `forkThread` 内部标记，抽象共享的 `team-thread-utils` 统一收口侧边栏、搜索对话、通知抑制与主进程判定（兼容历史 `/dev ` / `三角色闭环 · ` / `主控处理 · ` 与历史主控冻结分支）；同步完善右侧「Team 角色」面板与顶栏对 `/dev` 早期阶段角色子会话的识别、父对话持续高亮及 `+N` 子对话可读标题，并修复 Windows CI 下 `team-orchestrator` 单测异步等待竞态。
 
 ## [0.2.17] - 2026-12-21
 

@@ -1956,4 +1956,73 @@ describe('WorkbenchDb (node:sqlite WAL)', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('persists team_worker threads and supports internal forkThread options without affecting default user forks', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wb-team-worker-db-'))
+    try {
+      const db = new WorkbenchDb(join(dir, 'workbench.sqlite'))
+      const project = db.upsertProject({ name: 'Demo', rootPath: dir, isGitRepo: false })
+      const source = db.createThread({
+        projectId: project.id,
+        title: '需求讨论',
+        provider: 'claude',
+        modelId: 'claude-opus-4-6',
+        effort: 'high',
+        threadKind: 'chat'
+      })
+      db.createTurn({
+        threadId: source.id,
+        role: 'user',
+        provider: 'claude',
+        modelId: 'claude-opus-4-6',
+        effort: 'high',
+        status: 'completed',
+        userText: '规划导出功能'
+      })
+      const assistant = db.createTurn({
+        threadId: source.id,
+        role: 'assistant',
+        provider: 'claude',
+        modelId: 'claude-opus-4-6',
+        effort: 'high',
+        status: 'completed'
+      })
+      db.upsertTurnItem({
+        turnId: assistant.id,
+        seq: 1,
+        kind: 'text',
+        status: 'completed',
+        text: '计划如下...'
+      })
+
+      // 1. Direct team_worker thread persists and reloads cleanly
+      const worker = db.createThread({
+        projectId: project.id,
+        title: '/dev 冷读 · 导出功能',
+        provider: 'claude',
+        modelId: 'claude-opus-4-6',
+        effort: 'medium',
+        threadKind: 'team_worker'
+      })
+      expect(db.getThread(worker.id)?.threadKind).toBe('team_worker')
+
+      // 2. Default user fork preserves chat kind and original title
+      const userFork = db.forkThread(source, assistant.id, null, null)
+      expect(userFork.threadKind).toBe('chat')
+      expect(userFork.title).toBe('需求讨论')
+
+      // 3. Internal multi-role fork marks child as team_worker with custom title
+      const internalFork = db.forkThread(source, assistant.id, null, null, {
+        threadKind: 'team_worker',
+        title: '/dev 主控冻结 · 导出功能'
+      })
+      expect(internalFork.threadKind).toBe('team_worker')
+      expect(internalFork.title).toBe('/dev 主控冻结 · 导出功能')
+      expect(db.getThread(internalFork.id)?.threadKind).toBe('team_worker')
+
+      db.close()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
