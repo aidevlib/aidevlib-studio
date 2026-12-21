@@ -211,7 +211,9 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
       durationMs: 25,
       usage: null
     })
-    await new Promise((r) => setTimeout(r, 30))
+    await vi.waitFor(() => {
+      expect(service.getTeamRun(reqRun.id)?.pendingApproval?.kind).toBe('requirements_gate')
+    })
 
     const atReqGate = service.getTeamRun(reqRun.id)!
     expect(atReqGate.status).toBe('awaiting_approval')
@@ -239,7 +241,9 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
       requestId: atReqGate.pendingApproval!.requestId,
       optionId: 'continue_after_edit'
     })
-    await new Promise((r) => setTimeout(r, 30))
+    await vi.waitFor(() => {
+      expect(harness.sentTurns.length).toBeGreaterThanOrEqual(2)
+    })
 
     const planningRun = service.getTeamRun(reqRun.id)!
     expect(planningRun.guidedPhase).toBe('planning')
@@ -321,7 +325,9 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
       durationMs: 20,
       usage: null
     })
-    await new Promise((r) => setTimeout(r, 40))
+    await vi.waitFor(() => {
+      expect(harness.sentTurns.length).toBeGreaterThanOrEqual(3)
+    })
 
     const freezingRun = service.getTeamRun(reqRun.id)!
     expect(freezingRun.guidedPhase).toBe('freezing')
@@ -374,7 +380,9 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
       durationMs: 25,
       usage: null
     })
-    await new Promise((r) => setTimeout(r, 40))
+    await vi.waitFor(() => {
+      expect(service.getTeamRun(reqRun.id)?.pendingApproval?.kind).toBe('freeze_confirm')
+    })
 
     const atFreezeConfirm = service.getTeamRun(reqRun.id)!
     expect(atFreezeConfirm.status).toBe('awaiting_approval')
@@ -387,7 +395,9 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
       requestId: atFreezeConfirm.pendingApproval!.requestId,
       optionId: 'confirm_start'
     })
-    await new Promise((r) => setTimeout(r, 40))
+    await vi.waitFor(() => {
+      expect(harness.sentTurns.length).toBeGreaterThanOrEqual(5)
+    })
 
     // Turn 3: Implementer executes in THE EXACT SAME thread as its Plan turn (no cold read, write mode unlocked!)
     const implTurn = harness.sentTurns[3]!
@@ -448,7 +458,9 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
       durationMs: 15,
       usage: null
     })
-    await new Promise((r) => setTimeout(r, 40))
+    await vi.waitFor(() => {
+      expect(harness.sentTurns.length).toBeGreaterThanOrEqual(2)
+    })
 
     // Auto mode does NOT pause at requirements_gate -> immediately dispatches implementer Plan turn
     const afterReq = service.getTeamRun(autoRun.id)!
@@ -472,7 +484,9 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
       durationMs: 15,
       usage: null
     })
-    await new Promise((r) => setTimeout(r, 40))
+    await vi.waitFor(() => {
+      expect(harness.sentTurns.length).toBeGreaterThanOrEqual(3)
+    })
 
     // Lead freeze turn
     const freezeTurn = harness.sentTurns[2]!
@@ -505,7 +519,9 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
       durationMs: 15,
       usage: null
     })
-    await new Promise((r) => setTimeout(r, 40))
+    await vi.waitFor(() => {
+      expect(harness.sentTurns.length).toBeGreaterThanOrEqual(4)
+    })
 
     // Auto mode does NOT pause at freeze_confirm -> immediately runs implementer in SAME thread
     const runningAuto = service.getTeamRun(autoRun.id)!
@@ -540,7 +556,9 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
       durationMs: 15,
       usage: null
     })
-    await new Promise((r) => setTimeout(r, 40))
+    await vi.waitFor(() => {
+      expect(harness.sentTurns.length).toBeGreaterThanOrEqual(6)
+    })
 
     // Lead plans on the SAME lead thread (no implementer turn yet)
     const leadPlanTurn = harness.sentTurns[5]!
@@ -560,7 +578,9 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
       durationMs: 15,
       usage: null
     })
-    await new Promise((r) => setTimeout(r, 40))
+    await vi.waitFor(() => {
+      expect(harness.sentTurns.length).toBeGreaterThanOrEqual(7)
+    })
 
     // Lead freezes directly (no cold read)
     const leadFreezeTurn = harness.sentTurns[6]!
@@ -595,7 +615,9 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
       durationMs: 15,
       usage: null
     })
-    await new Promise((r) => setTimeout(r, 40))
+    await vi.waitFor(() => {
+      expect(harness.sentTurns.length).toBeGreaterThanOrEqual(8)
+    })
 
     // Implementer runs on a fresh codex thread (NEVER reusing coordinator's claude thread)
     const leadImplTurn = harness.sentTurns[7]!

@@ -125,12 +125,18 @@ describe('T9 Native CLI progress write-back (S9, AC-21)', () => {
   })
 
   it('throttles native plan updates by 2s, avoids duplicate writes, skips skipped/failed entries, and writes board message when unmatched', async () => {
-    const flushIo = async (rounds = 20): Promise<void> => {
-      for (let i = 0; i < rounds; i += 1) {
-        await new Promise<void>((resolve) => setImmediate(resolve))
+    const realSetTimeout = globalThis.setTimeout.bind(globalThis)
+    const waitRealMs = (ms = 20): Promise<void> => new Promise((r) => realSetTimeout(r, ms))
+    const waitUntil = async (check: () => boolean, timeoutMs = 5000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs
+      let loops = 0
+      while (!check() && loops < 500) {
+        if (Date.now() > deadline && loops > 5) break
+        loops += 1
+        await waitRealMs(10)
       }
+      expect(check()).toBe(true)
     }
-    const waitMs = (ms = 30): Promise<void> => new Promise((r) => setTimeout(r, ms))
     const dataDir = makeDir()
     const repoDir = makeDir()
     const store = new TeamCollabStore(dataDir)
@@ -231,7 +237,7 @@ describe('T9 Native CLI progress write-back (S9, AC-21)', () => {
       durationMs: 10,
       usage: null
     })
-    await waitMs(40)
+    await waitUntil(() => harness.sentTurns.length >= 2)
 
     const freezeTurn = harness.sentTurns[1]!
     harness.setTranscriptReply(
@@ -266,7 +272,7 @@ describe('T9 Native CLI progress write-back (S9, AC-21)', () => {
       durationMs: 10,
       usage: null
     })
-    await waitMs(40)
+    await waitUntil(() => Boolean(service.getTeamRun(run.id)?.pendingApproval?.requestId))
 
     const atConfirm = service.getTeamRun(run.id)!
     await service.resolveTeamApproval({
@@ -274,17 +280,18 @@ describe('T9 Native CLI progress write-back (S9, AC-21)', () => {
       requestId: atConfirm.pendingApproval!.requestId,
       optionId: 'confirm_start'
     })
-    await waitMs(40)
+    await waitUntil(() => harness.sentTurns.length >= 4)
 
     const implTurn = harness.sentTurns[2]!
     const tcTurn = harness.sentTurns[3]!
 
     // Enable fake timers for deterministic 2000ms throttle verification
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
-    const waitForCondition = async (check: () => boolean): Promise<void> => {
-      for (let i = 0; i < 100 && !check(); i += 1) {
-        await new Promise<void>((resolve) => setImmediate(resolve))
+    const waitForFakeIo = async (check: () => boolean): Promise<void> => {
+      for (let i = 0; i < 300 && !check(); i += 1) {
+        await waitRealMs(10)
       }
+      expect(check()).toBe(true)
     }
 
     // 1. First native plan update: T1 completed, T2 skipped, unmatched entry completed -> leading edge flushes immediately!
@@ -312,8 +319,17 @@ describe('T9 Native CLI progress write-back (S9, AC-21)', () => {
         updatedAt: Date.now()
       }
     })
-    await waitForCondition(() => harness.writePlanStepStateCalls.length >= 1)
-    await flushIo(10)
+    await waitForFakeIo(
+      () =>
+        harness.writePlanStepStateCalls.length >= 1 &&
+        Boolean(
+          service
+            .getTeamRun(run.id)
+            ?.boardMessages.some(
+              (m) => m.content.includes('检查本地缓存目录结构') && m.content.includes('未匹配')
+            )
+        )
+    )
 
     expect(harness.writePlanStepStateCalls).toHaveLength(1)
     expect(harness.writePlanStepStateCalls[0]).toMatchObject({
@@ -362,14 +378,14 @@ describe('T9 Native CLI progress write-back (S9, AC-21)', () => {
       }
     })
     vi.advanceTimersByTime(200)
-    await flushIo(15)
+    await waitRealMs(30)
     // Still inside 2000ms throttle window -> NOT written yet!
     expect(harness.writePlanStepStateCalls).toHaveLength(1)
 
     // Advance past 2000ms -> trailing flush fires ONCE for T2 (and does NOT re-write T1, does NOT write failed T3)
     vi.advanceTimersByTime(1400)
-    await waitForCondition(() => harness.writePlanStepStateCalls.length >= 2)
-    await flushIo(10)
+    await waitForFakeIo(() => harness.writePlanStepStateCalls.length >= 2)
+    await waitRealMs(20)
     expect(harness.writePlanStepStateCalls).toHaveLength(2)
     expect(harness.writePlanStepStateCalls[1]!.stepTitle).toContain('增加日期范围筛选')
 
@@ -394,7 +410,7 @@ describe('T9 Native CLI progress write-back (S9, AC-21)', () => {
       durationMs: 10,
       usage: null
     })
-    await waitMs(40)
+    await waitUntil(() => service.getTeamRun(run.id)?.guidedTestCases?.status === 'ready')
 
     harness.setTranscriptReply(implTurn.threadId, '[done] 已完成主要功能与冒烟验证')
     harness.emitEvent({
@@ -405,7 +421,7 @@ describe('T9 Native CLI progress write-back (S9, AC-21)', () => {
       durationMs: 15,
       usage: null
     })
-    await waitMs(40)
+    await waitUntil(() => service.getTeamRun(run.id)?.pendingApproval?.kind === 'verify_gate')
 
     const afterDone = service.getTeamRun(run.id)!
     // R6 tampering warning written to board
