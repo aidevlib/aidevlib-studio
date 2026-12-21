@@ -4,6 +4,18 @@
 
 ---
 
+## [0.2.18] - 2026-12-21
+
+### 新增
+- **`/team` 源对话汇报闭环（遇阻通知 + 完成摘要 + 下一步建议）**：
+  - **持久化通知台账**：在运行记录 `TeamRunRecord.notices` 上统一按 `computeAttentionItems` 去重落盘（最多保留 60 条、优先淘汰已处理项、不补发历史终态运行），重启后不重复提醒，无源对话运行同样记账。
+  - **遇阻就地通知与直接处理**：授权审批、`verify_gate`、`tier_b_patch`、Tier C 阻断（含主控研判根因与推荐项）、`user_input`/`question`/手动操作、待批准启动与预算暂停均以独立 `TeamNoticeRow` 渲染在源对话时间线中（不唤醒源对话 AI）；支持在通知行内批准、拍板、回复并继续或标记完成，处理后就地折叠为「已处理 · 结论」，取消后标记为已取消。
+  - **完成 / 失败确定性摘要 + AI 短建议**：运行结束时先发出 ≤ 1500 字模板摘要（结论、失败原因、每步一句话、逐条受限/失败/未验证用例、改动规模与遗留项），再在源对话空闲时以只读（`executionMode: 'plan'`）、低推理强度（`effort: 'low'`，立即及收尾恢复原线程 `effort`）生成 ≤ 300 字「建议下一步」（Eco 档位同样自动生成；忙时排队并在空闲或启动时补发一次；发起回合显示为一行系统提示「Studio 请求下一步建议」，不伪装为用户气泡；失败或可重试跳过时支持点击「重新生成建议」）。
+- **应用内提示、外部角标与卡片摘要展开**：窗口聚焦但不在源对话时弹出 Toast（带「查看」按钮）并标记源对话未读 / 需处理角标；窗口未聚焦时保持系统通知，点击切回源对话并滚动定位到对应通知（无源对话时打开运行详情）。`TeamPlanCard` 已完成步骤总结改为 `line-clamp-2` 并支持溢出时展开全文。
+
+### 优化与修复
+- **修复多角色内部子线程完成时泄漏应用红色角标与误弹通知**：新增 `isTeamInternalThread` 覆盖全部内部角色子线程（`coordinatorThreadId`、`guidedPlannerThreadId`、`guidedTestCases.threadId`、`steps[].threadId`、`roleThreads`、`roleThreadHistory`、`leadThreadByUnit`，排除 `sourceThreadId` 并兜底识别 `Team · ` / `Team 规划 · ` 子线程），解决 `activeThreads.delete()` 在 `turn.completed`/`turn.failed` 中先行执行导致 `ThreadAttentionService` 误判漏标的问题；同步加固渲染层 `workbench-store` 中的 `isActiveTeamManagedThread`，消除对 `run.status` 活跃态的依赖与遗漏。
+
 ## [0.2.17] - 2026-12-21
 
 ### 新增
