@@ -1518,6 +1518,17 @@ export function FloatingPillComposer({
         </div>
       )}
 
+      {isChat && queue && queue.length > 0 && (
+        <FollowUpQueue
+          key={activeThreadId}
+          messages={queue}
+          provider={provider}
+          running={isRunning}
+          permissionMode={permissionMode}
+          compact={compact}
+        />
+      )}
+
       {/* Authentic ChatGPT Elevated Floating Composer */}
       <div
         onPasteCapture={(e) => {
@@ -1642,16 +1653,6 @@ export function FloatingPillComposer({
           <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center rounded-[25px] bg-[var(--surface-composer)]/90 text-xs font-medium text-[var(--text-primary)] backdrop-blur-xs">
             松开以添加文件或图片附件
           </div>
-        )}
-
-        {isChat && queue && queue.length > 0 && (
-          <FollowUpQueue
-            key={activeThreadId}
-            messages={queue}
-            provider={provider}
-            running={isRunning}
-            permissionMode={permissionMode}
-          />
         )}
 
         {/* Attachment strip inside top of composer */}

@@ -121,12 +121,14 @@ export function FollowUpQueue({
   messages,
   provider,
   running,
-  permissionMode
+  permissionMode,
+  compact = false
 }: {
   messages: QueuedMessage[]
   provider: ProviderId
   running: boolean
   permissionMode: PermissionMode
+  compact?: boolean
 }): React.JSX.Element {
   const change = useWorkbenchStore((s) => s.changeQueuedMessage)
   const [edit, setEdit] = useState<{ id: string; text: string; resume: boolean } | null>(null)
@@ -134,6 +136,11 @@ export function FollowUpQueue({
   const paused = messages.filter((m) => m.state === 'paused' && m.reason !== '编辑中')
   const interruptOnly = followUpOptions(provider).alternate === 'interrupt'
   const editing = edit && messages.find((m) => m.id === edit.id)
+  const isSingleCompact =
+    messages.length === 1 &&
+    !editing &&
+    messages[0]!.state !== 'paused' &&
+    messages[0]!.state !== 'unknown'
   const action = async (
     m: QueuedMessage,
     name: ChangeQueuedMessageInput['action'],
@@ -166,22 +173,31 @@ export function FollowUpQueue({
   }
 
   return (
-    <section aria-label="待发消息" className="mx-4 pt-2">
-      <div className="flex h-6 items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]">
-        <Clock3 className="size-3.5" />
-        待发消息 · {messages.length}
-        {paused.length > 1 && (
-          <Button
-            size="sm"
-            disabled={pending || Boolean(editing)}
-            className="ml-auto h-6 px-2 text-[11px]"
-            onClick={() => void action(paused[0]!, 'resumeAll')}
-          >
-            继续队列
-          </Button>
-        )}
-      </div>
-      <ol className="thin-scroll -mx-1 max-h-[min(168px,25vh)] overflow-y-auto px-1 py-1">
+    <section
+      aria-label="待发消息"
+      className={cn(
+        'rounded-t-2xl border border-b-0 border-[var(--border-composer)] bg-[var(--surface-sidebar)] px-3.5 transition-colors dark:bg-[var(--surface-elevated)]',
+        compact ? 'mx-4' : 'mx-6',
+        isSingleCompact ? 'py-1.5' : 'pt-2 pb-1.5'
+      )}
+    >
+      {!isSingleCompact && (
+        <div className="mb-1 flex h-5 items-center gap-1.5 text-[11px] font-medium text-[var(--text-tertiary)]">
+          <Clock3 className="size-3" />
+          <span>待发消息 · {messages.length}</span>
+          {paused.length > 1 && (
+            <Button
+              size="sm"
+              disabled={pending || Boolean(editing)}
+              className="ml-auto h-5 rounded-md bg-[var(--surface-active)] px-2 text-[11px] text-[var(--text-primary)] hover:opacity-85"
+              onClick={() => void action(paused[0]!, 'resumeAll')}
+            >
+              继续队列
+            </Button>
+          )}
+        </div>
+      )}
+      <ol className="thin-scroll -m-1 max-h-[min(168px,25vh)] overflow-y-auto p-1">
         {messages.map((m, index) => {
           const sending = m.state === 'sending'
           const unknown = m.state === 'unknown'
@@ -195,7 +211,7 @@ export function FollowUpQueue({
           return (
             <li key={m.id} className="min-w-0 text-xs">
               {isEditing ? (
-                <div className="flex flex-col gap-1 py-1">
+                <div className="flex flex-col gap-1.5 py-1">
                   <textarea
                     autoFocus
                     aria-label="编辑待发消息"
@@ -209,20 +225,26 @@ export function FollowUpQueue({
                         void action(m, 'edit')
                       }
                     }}
-                    className="thin-scroll h-16 resize-none rounded-lg bg-[var(--surface-pill)] p-2 text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                    className="thin-scroll h-16 resize-none rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-composer)] p-2 text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
                   />
-                  <div className="flex items-center justify-end gap-1 pt-1">
+                  <div className="flex items-center justify-end gap-1.5">
                     {count > 0 && (
                       <span className="mr-auto text-[var(--text-tertiary)]">
                         保留 {count} 个附件
                       </span>
                     )}
-                    <Button size="sm" disabled={pending} onClick={() => void action(m, 'edit')}>
+                    <Button
+                      size="sm"
+                      className="h-7 px-2.5 text-xs"
+                      disabled={pending}
+                      onClick={() => void action(m, 'edit')}
+                    >
                       取消
                     </Button>
                     <Button
                       size="sm"
                       variant="primary"
+                      className="h-7 px-2.5 text-xs"
                       disabled={
                         pending || (!edit.text.trim() && !count) || isCommandDraft(edit.text)
                       }
@@ -233,7 +255,22 @@ export function FollowUpQueue({
                   </div>
                 </div>
               ) : (
-                <div className="flex min-h-8 items-center gap-2">
+                <div
+                  className={cn(
+                    '-mx-1.5 flex items-center gap-2 rounded-lg px-1.5 transition-colors hover:bg-[var(--surface-hover)]',
+                    isSingleCompact ? 'min-h-7' : 'min-h-8'
+                  )}
+                >
+                  {isSingleCompact ? (
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[var(--surface-hover)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                      <Clock3 className="size-3" />
+                      待发
+                    </span>
+                  ) : messages.length > 1 ? (
+                    <span className="w-4 shrink-0 text-center font-mono text-[11px] tabular-nums text-[var(--text-tertiary)]">
+                      {index + 1}
+                    </span>
+                  ) : null}
                   <div className="min-w-0 flex-1">
                     <p
                       className="truncate text-[var(--text-primary)]"
@@ -268,6 +305,12 @@ export function FollowUpQueue({
                       {m.state === 'paused' || unknown ? (
                         <Button
                           size="sm"
+                          variant={unknown ? 'destructive' : 'ghost'}
+                          className={cn(
+                            'h-6 rounded-md px-2 text-[11px]',
+                            !unknown &&
+                              'bg-[var(--surface-active)] text-[var(--text-primary)] hover:opacity-85'
+                          )}
                           disabled={disabled}
                           onClick={() => void action(m, 'resume')}
                         >
@@ -278,16 +321,23 @@ export function FollowUpQueue({
                           size="sm"
                           variant={delivery === 'interrupt' ? 'destructive' : 'ghost'}
                           disabled={disabled}
+                          className={cn(
+                            'h-6 gap-1 rounded-md px-2 text-[11px]',
+                            delivery !== 'interrupt' &&
+                              'bg-[var(--surface-active)] text-[var(--text-primary)] hover:opacity-85'
+                          )}
                           onClick={() => void action(m, delivery)}
                         >
+                          <Zap className="size-3" />
                           {DELIVERY_LABELS[delivery]}
                         </Button>
                       ) : null}
                       <DropdownMenu>
                         <DropdownMenuTrigger
                           disabled={disabled}
+                          title="更多操作"
                           aria-label={`管理第 ${index + 1} 条待发消息`}
-                          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] disabled:opacity-50"
+                          className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-active)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)] disabled:opacity-50"
                         >
                           <Ellipsis className="size-4" />
                         </DropdownMenuTrigger>
