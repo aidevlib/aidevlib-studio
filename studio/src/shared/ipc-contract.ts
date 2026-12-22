@@ -816,6 +816,7 @@ export interface TeamPendingApproval {
     | 'requirements_gate'
     | 'freeze_decision'
     | 'freeze_confirm'
+    | 'do_plan_gate'
   blockerId?: string
   affectedFiles?: string[]
   options: Array<{
@@ -1067,6 +1068,26 @@ export interface TeamRunNotice {
   resolvedAt?: number | null
 }
 
+export interface TeamTempPlanPaths {
+  slug: string
+  implPath: string
+  testPath?: string | null
+  contextPath?: string | null
+}
+
+export interface StartWorkflowRunInput {
+  projectId: string
+  sourceThreadId?: string | null
+  workflowMode: 'do' | 'team'
+  prompt?: string
+  flow?: 'auto' | 'from_plan' | 'from_req'
+  testPolicy?: GuidedTestPolicyRequest
+  preferredProvider?: ProviderId
+  preferredModelId?: string | null
+  preferredEffort?: EffortLevel | null
+  permissionMode?: PermissionMode
+}
+
 export interface TeamRunRecord {
   id: string
   projectId: string
@@ -1077,6 +1098,8 @@ export interface TeamRunRecord {
   coordinatorEffort: EffortLevel | null
   executionMode?: TeamExecutionMode
   costProfile?: TeamCostProfile
+  workflowMode?: 'do' | 'team'
+  tempPlanPaths?: TeamTempPlanPaths | null
   flowKind?: 'standard' | 'triad' | 'guided_plan'
   specPackageId?: string | null
   planStorageMode?: TeamPlanStorageMode
@@ -1564,6 +1587,7 @@ export interface WorkbenchApi {
   startTeamPlanning(input: StartTeamPlanningInput): Promise<TeamRunRecord>
   startTriadAutopilot(input: StartTriadAutopilotInput): Promise<TeamRunRecord>
   startGuidedDev(input: StartGuidedDevInput): Promise<TeamRunRecord>
+  startWorkflowRun(input: StartWorkflowRunInput): Promise<TeamRunRecord>
   reviseGuidedPlan(input: ReviseGuidedPlanInput): Promise<TeamRunRecord | null>
   startGuidedPlanRun(input: StartGuidedPlanRunInput): Promise<TeamRunRecord>
   respondGuidedTestCases(input: RespondGuidedTestCasesInput): Promise<TeamRunRecord | null>

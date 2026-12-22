@@ -260,6 +260,7 @@ const workbenchApi: WorkbenchApi = {
   startTeamPlanning: (input) => ipcRenderer.invoke('team:startPlanning', input),
   startTriadAutopilot: (input) => ipcRenderer.invoke('team:startTriadAutopilot', input),
   startGuidedDev: (input) => ipcRenderer.invoke('team:startGuidedDev', input),
+  startWorkflowRun: (input) => ipcRenderer.invoke('team:startWorkflowRun', input),
   reviseGuidedPlan: (input) => ipcRenderer.invoke('team:reviseGuidedPlan', input),
   startGuidedPlanRun: (input) => ipcRenderer.invoke('team:startGuidedPlanRun', input),
   respondGuidedTestCases: (input) => ipcRenderer.invoke('team:respondGuidedTestCases', input),

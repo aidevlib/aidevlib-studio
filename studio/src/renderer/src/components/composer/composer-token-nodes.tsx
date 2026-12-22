@@ -6,7 +6,7 @@ import {
   type NodeViewProps
 } from '@tiptap/react'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
-import { ClipboardCheck, Command, Layers, Sparkles, Terminal, Users, Wrench, X, Zap } from 'lucide-react'
+import { Command, Sparkles, Terminal, Users, X, Zap } from 'lucide-react'
 import { FileTypeIcon, FolderIcon } from '@/components/file-tree'
 import { cn } from '@/lib/cn'
 
@@ -107,13 +107,10 @@ const KNOWN_ROOT_FILENAMES = new Set([
 ])
 
 export const BUILTIN_SLASH_CHIP_CATEGORIES: Readonly<Record<string, SlashCommandCategory>> = {
-  // Workbench commands
+  // Workbench workflow commands (only /do and /team)
   do: 'workbench',
-  fix: 'workbench',
-  dev: 'workbench',
   team: 'workbench',
-  spec: 'workbench',
-  log: 'workbench',
+  // Workbench utility commands
   clear: 'workbench',
   fork: 'workbench',
   new: 'workbench',
@@ -141,20 +138,8 @@ export const BUILTIN_SLASH_CHIP_CATEGORIES: Readonly<Record<string, SlashCommand
 }
 
 export const WORKFLOW_COMMAND_ALLOWED_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
-  do: new Set(['--plan']),
-  fix: new Set(['--plan']),
-  dev: new Set([
-    '--from-plan',
-    '--from-req',
-    '--by=lead',
-    '--by=impl',
-    '--auto',
-    '--confirm',
-    '--test',
-    '--no-test'
-  ]),
-  team: new Set(['--auto', '--confirm', '--eco', '--balanced', '--max']),
-  spec: new Set(['run', '--auto', '--confirm'])
+  do: new Set(['--from-plan', '--from-req', '--test', '--no-test']),
+  team: new Set(['--from-plan', '--from-req', '--test', '--no-test'])
 }
 
 export function isAllowedCommandFlag(command: string, token: string): boolean {
@@ -163,148 +148,220 @@ export function isAllowedCommandFlag(command: string, token: string): boolean {
   return allowed.has(token.trim().toLowerCase())
 }
 
-export type ParsedWorkbenchCommand =
-  | { command: 'do' | 'fix'; preflight: boolean; prompt: string }
-  | {
-      command: 'dev'
-      flow?: 'from_plan' | 'from_req'
-      plannerRole?: 'coordinator' | 'implementer'
-      executionMode?: 'auto' | 'confirm'
-      testPolicy?: 'tester' | 'smoke_only'
-      supplement: string
-    }
-  | {
-      command: 'team'
-      executionMode?: 'auto' | 'confirm'
-      costProfile?: 'eco' | 'balanced' | 'max'
-      prompt: string
-    }
-  | {
-      command: 'spec'
-      subcommand: 'run'
-      planQuery: string
-      executionMode?: 'auto' | 'confirm'
-    }
-  | {
-      command: 'spec'
-      subcommand: 'draft'
-      prompt: string
-    }
-  | {
-      command: 'log'
-      summary: string
-    }
+export type ParsedWorkbenchCommand = {
+  command: 'do' | 'team'
+  flow?: 'from_plan' | 'from_req'
+  testPolicy?: 'tester' | 'smoke_only'
+  prompt: string
+}
 
-export function parseWorkbenchCommandInput(rawText: string): ParsedWorkbenchCommand | null {
+export const WORKBENCH_WORKFLOW_COMMANDS = new Set(['do', 'team'] as const)
+
+export type WorkbenchWorkflowCommandName = 'do' | 'team'
+
+export interface MisplacedWorkbenchCommand {
+  command: WorkbenchWorkflowCommandName
+  start: number
+  end: number
+}
+
+const LEADING_MENTION_PREFIX_RE = /^(@([^\s@,，。；：！？()（）[\]{}<>"'`]+)\s+)+/
+
+function splitLeadingFileMentions(trimmed: string): { prefix: string; rest: string } | null {
+  let cursor = 0
+  let matchedCount = 0
+  while (cursor < trimmed.length) {
+    const rest = trimmed.slice(cursor)
+    const tokenMatch = /^@([^\s@,，。；：！？()（）[\]{}<>"'`]+)(\s+)/.exec(rest)
+    if (!tokenMatch?.[1] || !tokenMatch[2]) break
+    const cleaned = tokenMatch[1].replace(/[.;:!?]+$/, '')
+    if (!isLikelyFileMentionPath(cleaned)) break
+    matchedCount += 1
+    cursor += tokenMatch[0].length
+  }
+  if (matchedCount === 0) return null
+  return {
+    prefix: trimmed.slice(0, cursor).trim(),
+    rest: trimmed.slice(cursor)
+  }
+}
+
+function parseLeadingWorkbenchCommand(rawText: string): {
+  parsed: ParsedWorkbenchCommand
+  leadingPrefix: string
+} | null {
   const trimmed = rawText.trim()
-  const match = /^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(trimmed)
+  let leadingPrefix = ''
+  let commandInput = trimmed
+
+  if (!trimmed.startsWith('/')) {
+    const split = splitLeadingFileMentions(trimmed)
+    if (!split || !split.rest.startsWith('/')) return null
+    const candidateCmd = /^\/([a-zA-Z0-9_-]+)(?=\s|$)/.exec(split.rest)?.[1]?.toLowerCase()
+    if (
+      !candidateCmd ||
+      !WORKBENCH_WORKFLOW_COMMANDS.has(candidateCmd as WorkbenchWorkflowCommandName)
+    ) {
+      return null
+    }
+    leadingPrefix = split.prefix
+    commandInput = split.rest
+  }
+
+  const match = /^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(commandInput)
   if (!match?.[1]) return null
 
   const cmd = match[1].toLowerCase()
   let remaining = (match[2] ?? '').trim()
+  const joinWithPrefix = (body: string): string =>
+    leadingPrefix ? (body ? `${leadingPrefix} ${body}` : leadingPrefix) : body
 
-  if (cmd === 'do' || cmd === 'fix') {
-    let preflight = false
-    while (true) {
-      const flagMatch = /^(--plan)(?=\s|$)\s*/i.exec(remaining)
-      if (!flagMatch?.[1]) break
-      preflight = true
-      remaining = remaining.slice(flagMatch[0].length).trim()
-    }
-    return { command: cmd, preflight, prompt: remaining }
-  }
-
-  if (cmd === 'team') {
-    let executionMode: 'auto' | 'confirm' | undefined
-    let costProfile: 'eco' | 'balanced' | 'max' | undefined
-    while (true) {
-      const flagMatch = /^(--(?:auto|confirm|eco|balanced|max))(?=\s|$)\s*/i.exec(remaining)
-      if (!flagMatch?.[1]) break
-      const flag = flagMatch[1].toLowerCase()
-      if (flag === '--auto' || flag === '--confirm') {
-        executionMode = flag === '--auto' ? 'auto' : 'confirm'
-      } else {
-        costProfile = flag.slice(2) as 'eco' | 'balanced' | 'max'
-      }
-      remaining = remaining.slice(flagMatch[0].length).trim()
-    }
-    return { command: 'team', executionMode, costProfile, prompt: remaining }
-  }
-
-  if (cmd === 'spec') {
-    const rawBody = remaining
-    let hasRun = false
-    let executionMode: 'auto' | 'confirm' | undefined
-    while (true) {
-      const flagMatch = /^(run|--auto|--confirm)(?=\s|$)\s*/i.exec(remaining)
-      if (!flagMatch?.[1]) break
-      const tok = flagMatch[1].toLowerCase()
-      if (tok === 'run') {
-        hasRun = true
-      } else {
-        executionMode = tok === '--auto' ? 'auto' : 'confirm'
-      }
-      remaining = remaining.slice(flagMatch[0].length).trim()
-    }
-    if (hasRun) {
-      return {
-        command: 'spec',
-        subcommand: 'run',
-        planQuery: remaining,
-        executionMode
-      }
-    }
-    return {
-      command: 'spec',
-      subcommand: 'draft',
-      prompt: rawBody
-    }
-  }
-
-  if (cmd === 'dev') {
+  if (cmd === 'do' || cmd === 'team') {
     let flow: 'from_plan' | 'from_req' | undefined
-    let plannerRole: 'coordinator' | 'implementer' | undefined
-    let executionMode: 'auto' | 'confirm' | undefined
     let testPolicy: 'tester' | 'smoke_only' | undefined
     while (true) {
-      const flagMatch =
-        /^(--from-plan|--from-req|--by=(?:lead|impl)|--(?:auto|confirm)|--test|--no-test)(?=\s|$)\s*/i.exec(
-          remaining
-        )
+      const flagMatch = /^(--from-plan|--from-req|--test|--no-test)(?=\s|$)\s*/i.exec(remaining)
       if (!flagMatch?.[1]) break
       const flag = flagMatch[1].toLowerCase()
       if (flag === '--from-plan') {
         flow = 'from_plan'
       } else if (flag === '--from-req') {
         flow = 'from_req'
-      } else if (flag === '--by=lead') {
-        plannerRole = 'coordinator'
-      } else if (flag === '--by=impl') {
-        plannerRole = 'implementer'
       } else if (flag === '--test') {
         testPolicy = 'tester'
       } else if (flag === '--no-test') {
         testPolicy = 'smoke_only'
-      } else {
-        executionMode = flag === '--auto' ? 'auto' : 'confirm'
       }
       remaining = remaining.slice(flagMatch[0].length).trim()
     }
     return {
-      command: 'dev',
-      ...(flow ? { flow } : {}),
-      ...(plannerRole ? { plannerRole } : {}),
-      ...(executionMode ? { executionMode } : {}),
-      ...(testPolicy ? { testPolicy } : {}),
-      supplement: remaining
+      parsed: {
+        command: cmd,
+        ...(flow ? { flow } : {}),
+        ...(testPolicy ? { testPolicy } : {}),
+        prompt: joinWithPrefix(remaining)
+      },
+      leadingPrefix
     }
   }
 
-  if (cmd === 'log') {
-    return { command: 'log', summary: remaining }
+  return null
+}
+
+// Reference constant kept documented alongside splitLeadingFileMentions
+void LEADING_MENTION_PREFIX_RE
+
+export function parseWorkbenchCommandInput(rawText: string): ParsedWorkbenchCommand | null {
+  return parseLeadingWorkbenchCommand(rawText)?.parsed ?? null
+}
+
+export function findMisplacedWorkbenchCommand(rawText: string): MisplacedWorkbenchCommand | null {
+  if (!rawText || parseWorkbenchCommandInput(rawText)) return null
+
+  const len = rawText.length
+  let i = 0
+  while (i < len) {
+    // Skip fenced code blocks (```...```)
+    if (rawText.startsWith('```', i)) {
+      const closeIdx = rawText.indexOf('```', i + 3)
+      if (closeIdx < 0) break
+      i = closeIdx + 3
+      continue
+    }
+
+    // Skip inline code spans (`...`)
+    if (rawText[i] === '`') {
+      let tickLen = 1
+      while (i + tickLen < len && rawText[i + tickLen] === '`') tickLen += 1
+      const fence = '`'.repeat(tickLen)
+      const closeIdx = rawText.indexOf(fence, i + tickLen)
+      if (closeIdx < 0) break
+      i = closeIdx + tickLen
+      continue
+    }
+
+    // Skip @file mention tokens atomically so `@dir/do.ts` or `@src/do/index.ts` never triggers
+    if (rawText[i] === '@') {
+      const prevChar = i > 0 ? rawText[i - 1] : undefined
+      if (prevChar === undefined || INLINE_SLASH_PREV_BOUNDARY_RE.test(prevChar)) {
+        const mentionMatch = /^@[^\s@,，。；：！？()（）[\]{}<>"'`]+/.exec(rawText.slice(i))
+        if (mentionMatch) {
+          i += mentionMatch[0].length
+          continue
+        }
+      }
+    }
+
+    if (rawText[i] === '/') {
+      const prevChar = i > 0 ? rawText[i - 1] : undefined
+      const validPrev = prevChar === undefined || INLINE_SLASH_PREV_BOUNDARY_RE.test(prevChar)
+      if (validPrev) {
+        const cmdMatch = /^\/(do|team)/i.exec(rawText.slice(i))
+        if (cmdMatch?.[1]) {
+          const end = i + cmdMatch[0].length
+          const nextChar = rawText[end]
+          const validNext = nextChar === undefined || !INLINE_SLASH_NEXT_FORBIDDEN_RE.test(nextChar)
+          if (validNext) {
+            return {
+              command: cmdMatch[1].toLowerCase() as WorkbenchWorkflowCommandName,
+              start: i,
+              end
+            }
+          }
+        }
+      }
+    }
+
+    i += 1
   }
 
   return null
+}
+
+export function promoteWorkbenchCommandToStart(rawText: string): string {
+  const found = findMisplacedWorkbenchCommand(rawText)
+  if (!found) return rawText
+
+  const extractedFlags: string[] = []
+  let sliceEnd = found.end
+
+  while (sliceEnd < rawText.length) {
+    const tail = rawText.slice(sliceEnd)
+    const spaceMatch = /^([ \t]+)/.exec(tail)
+    if (!spaceMatch?.[1]) break
+    const afterSpace = tail.slice(spaceMatch[1].length)
+    const tokenMatch = /^([^\s]+)/.exec(afterSpace)
+    if (!tokenMatch?.[1] || !isAllowedCommandFlag(found.command, tokenMatch[1])) break
+    extractedFlags.push(tokenMatch[1].toLowerCase())
+    sliceEnd += spaceMatch[1].length + tokenMatch[1].length
+  }
+
+  const before = rawText.slice(0, found.start)
+  const after = rawText.slice(sliceEnd)
+  const head = [`/${found.command}`, ...extractedFlags].join(' ')
+
+  let remaining: string
+  const beforeEndsLineStart = before.length === 0 || before.endsWith('\n')
+  const afterStartsLineEnd = after.length === 0 || after.startsWith('\n')
+  if (beforeEndsLineStart && afterStartsLineEnd) {
+    const trimmedBefore = before.replace(/\n$/, '')
+    const trimmedAfter = after.replace(/^\n/, '')
+    remaining = [trimmedBefore, trimmedAfter].filter((part) => part.length > 0).join('\n')
+  } else if (beforeEndsLineStart) {
+    remaining = `${before}${after.replace(/^[ \t]+/, '')}`
+  } else if (afterStartsLineEnd) {
+    remaining = `${before.replace(/[ \t]+$/, '')}${after}`
+  } else {
+    const cleanedBefore = before.replace(/[ \t]+$/, '')
+    const cleanedAfter = after.replace(/^[ \t]+/, '')
+    remaining =
+      cleanedBefore && cleanedAfter
+        ? `${cleanedBefore} ${cleanedAfter}`
+        : `${cleanedBefore}${cleanedAfter}`
+  }
+
+  remaining = remaining.trim()
+  return remaining ? `${head} ${remaining}` : `${head} `
 }
 
 export function basenameOfPath(rawPath: string): string {
@@ -639,15 +696,10 @@ export function getSlashCommandChipStyle(
       ? 'bg-amber-500/15 text-amber-800 dark:bg-amber-500/22 dark:text-amber-300'
       : 'bg-amber-500/12 text-amber-800 hover:bg-amber-500/18 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/28'
   }
-  if (lowerName === 'dev' || category === 'skill') {
+  if (category === 'skill') {
     return variant === 'bubble'
       ? 'bg-sky-500/15 text-sky-700 dark:bg-sky-500/22 dark:text-sky-300'
       : 'bg-sky-500/12 text-sky-700 hover:bg-sky-500/18 dark:bg-sky-500/20 dark:text-sky-300 dark:hover:bg-sky-500/28'
-  }
-  if (lowerName === 'log') {
-    return variant === 'bubble'
-      ? 'bg-teal-500/15 text-teal-700 dark:bg-teal-500/22 dark:text-teal-300'
-      : 'bg-teal-500/12 text-teal-700 hover:bg-teal-500/18 dark:bg-teal-500/20 dark:text-teal-300 dark:hover:bg-teal-500/28'
   }
   return variant === 'bubble'
     ? 'bg-black/[0.07] text-[var(--text-primary)] ring-1 ring-inset ring-[var(--border-whisper)] dark:bg-white/[0.12]'
@@ -659,22 +711,17 @@ export function getCommandFlagChipStyle(
   variant: 'composer' | 'bubble' = 'composer'
 ): string {
   const lowerFlag = flag.toLowerCase()
-  if (lowerFlag === '--plan') {
+  if (lowerFlag === '--from-plan' || lowerFlag === '--from-req') {
     return variant === 'bubble'
       ? 'bg-sky-500/15 text-sky-700 dark:bg-sky-500/22 dark:text-sky-300'
       : 'bg-sky-500/12 text-sky-700 hover:bg-sky-500/18 dark:bg-sky-500/20 dark:text-sky-300 dark:hover:bg-sky-500/28'
   }
-  if (lowerFlag === '--auto') {
-    return variant === 'bubble'
-      ? 'bg-violet-500/15 text-violet-700 dark:bg-violet-500/22 dark:text-violet-300'
-      : 'bg-violet-500/12 text-violet-700 hover:bg-violet-500/18 dark:bg-violet-500/20 dark:text-violet-300 dark:hover:bg-violet-500/28'
-  }
-  if (lowerFlag === '--eco') {
+  if (lowerFlag === '--test') {
     return variant === 'bubble'
       ? 'bg-emerald-500/15 text-emerald-700 dark:bg-emerald-500/22 dark:text-emerald-300'
       : 'bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/18 dark:bg-emerald-500/20 dark:text-emerald-300 dark:hover:bg-emerald-500/28'
   }
-  if (lowerFlag === 'run') {
+  if (lowerFlag === '--no-test') {
     return variant === 'bubble'
       ? 'bg-amber-500/15 text-amber-800 dark:bg-amber-500/22 dark:text-amber-300'
       : 'bg-amber-500/12 text-amber-800 hover:bg-amber-500/18 dark:bg-amber-500/20 dark:text-amber-300 dark:hover:bg-amber-500/28'
@@ -695,10 +742,7 @@ export function SlashCommandIcon({
 }): React.JSX.Element {
   const lowerName = name.toLowerCase()
   if (lowerName === 'do') return <Zap className={className} strokeWidth={2.1} />
-  if (lowerName === 'fix') return <Wrench className={className} strokeWidth={2} />
   if (lowerName === 'team') return <Users className={className} strokeWidth={2.1} />
-  if (lowerName === 'spec') return <Layers className={className} strokeWidth={2} />
-  if (lowerName === 'log') return <ClipboardCheck className={className} strokeWidth={2} />
   if (category === 'skill') return <Sparkles className={className} strokeWidth={2} />
   if (category === 'workbench') return <Command className={className} strokeWidth={2} />
   return <Terminal className={className} strokeWidth={2} />
@@ -724,18 +768,10 @@ function SlashCommandChipView({
 
   const tooltipTitle =
     lowerName === 'do'
-      ? '/do 1 档轻量直做并同步看板（悬停点击 × 移除）'
-      : lowerName === 'fix'
-        ? '/fix 1 档缺陷快修并同步看板（悬停点击 × 移除）'
-        : isTeam
-          ? '/team 2 档跨 CLI 智能协同（悬停点击 × 移除）'
-          : lowerName === 'spec'
-            ? '/spec 3 档三件套规划与三角色闭环（悬停点击 × 移除）'
-            : lowerName === 'dev'
-              ? '/dev 承接主对话需求并触发角色原生 Plan 计划，核实后进入多角色实施与验收（悬停点击 × 移除）'
-              : lowerName === 'log'
-              ? '/log 补录当前改动至看板（悬停点击 × 移除）'
-              : `/${name} 指令（悬停点击 × 移除）`
+      ? '/do 协同模式：当前对话生成临时计划 → 确认门（计划+测试）→ 实施测试 → 主控评审（悬停点击 × 移除）'
+      : isTeam
+        ? '/team 自动模式：当前对话生成临时计划自动冻结 → 冷读裁决 → 并行测试与实施 → 主控评审（悬停点击 × 移除）'
+        : `/${name} 指令（悬停点击 × 移除）`
 
   const handleRemove = (e: React.MouseEvent): void => {
     e.preventDefault()

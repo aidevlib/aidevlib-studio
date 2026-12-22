@@ -159,6 +159,10 @@ export interface StructuredAgentAdapter {
   setReactiveUpdateHandler?(
     handler: (threadId: string, update: { text: string; title?: string; source?: string }) => void
   ): void
+  /** Optional hook for predicted next-user prompt suggestions emitted after a turn settles. */
+  setPromptSuggestionHandler?(
+    handler: (threadId: string, suggestion: string | null) => void
+  ): void
   disposeThread?(threadId: string): Promise<void>
   disposeAll(): Promise<void>
 }

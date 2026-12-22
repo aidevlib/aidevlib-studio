@@ -223,6 +223,34 @@ describe('Claude chat delivery', () => {
     await h.adapter.disposeAll()
   })
 
+  it('enables promptSuggestions and delivers post-result suggestions without mismatching turns or sessions', async () => {
+    const h = harness()
+    const received: Array<{ threadId: string; suggestion: string | null }> = []
+    h.adapter.setPromptSuggestionHandler((threadId, suggestion) => {
+      received.push({ threadId, suggestion })
+    })
+
+    const turn = h.start()
+    await turn.ready
+    expect(h.options[0]?.promptSuggestions).toBe(true)
+
+    // Ignored while the active turn is still running (unsettled)
+    h.emit({ type: 'prompt_suggestion', suggestion: '运行中应忽略' })
+    h.emit({ type: 'assistant', uuid: 'reply-1', message: { content: [{ type: 'text', text: '已修改' }] } })
+    h.emit({ type: 'result', user_message_uuid: h.messages[0]?.uuid })
+    expect(await turn.run).toMatchObject({ nativeSessionId, stopped: false })
+    expect(received).toEqual([])
+
+    // Mismatched session_id is ignored
+    h.emit({ type: 'prompt_suggestion', session_id: 'other-session', suggestion: '错误会话建议' })
+    // Matching post-result suggestion is delivered
+    h.emit({ type: 'prompt_suggestion', suggestion: '运行单测验证修复' })
+    await setImmediate()
+
+    expect(received).toEqual([{ threadId: followUp.threadId, suggestion: '运行单测验证修复' }])
+    await h.adapter.disposeAll()
+  })
+
   it('forks a local SDK transcript through the selected reply, excluding the later conversation', async () => {
     const config = realpathSync(mkdtempSync(join(tmpdir(), 'studio-claude-test-')))
     vi.stubEnv('CLAUDE_CONFIG_DIR', config)

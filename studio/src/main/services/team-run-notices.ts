@@ -160,6 +160,8 @@ function formatApprovalOptions(approval: TeamPendingApproval): string {
 
 function formatApprovalKindLabel(kind: TeamPendingApproval['kind']): string {
   switch (kind) {
+    case 'do_plan_gate':
+      return '确认计划与测试'
     case 'requirements_gate':
       return '需求文件确认'
     case 'freeze_decision':
@@ -649,8 +651,13 @@ export function reconcileRunNotices(
   const existingKeys = new Set(nextNotices.map((n) => n.key))
   const posted: Array<{ notice: TeamRunNotice; item: RunAttentionItem }> = []
 
+  const hasExistingTerminal = nextNotices.some(
+    (n) => n.kind === 'completion' || n.kind === 'failure'
+  )
+
   for (const item of items) {
     if (existingKeys.has(item.key)) continue
+    if (item.key.startsWith('end:') && hasExistingTerminal) continue
     existingKeys.add(item.key)
     changed = true
     let notice: TeamRunNotice

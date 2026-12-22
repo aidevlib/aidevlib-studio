@@ -142,6 +142,11 @@ export class AgentChatEngine {
       this.registry.get(providerId).setReactiveUpdateHandler?.((threadId, update) => {
         this.recordReactiveBackgroundReport(threadId, update)
       })
+      this.registry.get(providerId).setPromptSuggestionHandler?.((threadId, suggestion) => {
+        if (!this.activeRuns.has(threadId)) {
+          this.emit({ type: 'thread.prompt_suggestion', threadId, suggestion })
+        }
+      })
     }
     this.queue = new ChatDeliveryQueue(this.db, {
       emit: (event) => this.emit(event),
@@ -501,6 +506,7 @@ export class AgentChatEngine {
     })
 
     this.emit({ type: 'thread.updated', thread: updatedThread })
+    this.emit({ type: 'thread.prompt_suggestion', threadId, suggestion: null })
     this.emit({ type: 'thread.context_cleared', threadId, dividerTurn })
     return { cleared: true, dividerTurn }
   }
@@ -1014,6 +1020,7 @@ export class AgentChatEngine {
     }
     this.activeRuns.set(thread.id, active)
 
+    this.emit({ type: 'thread.prompt_suggestion', threadId: thread.id, suggestion: null })
     this.emit({
       type: 'turn.started',
       threadId: thread.id,

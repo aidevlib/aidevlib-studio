@@ -186,7 +186,7 @@ export class TeamCollabStore {
       return {
         projectId: existing.projectId,
         defaultExecutionMode: existing.defaultExecutionMode ?? 'confirm',
-        costProfile: existing.costProfile ?? 'balanced',
+        costProfile: existing.costProfile === 'max' ? 'max' : 'balanced',
         enableDeterministicGate: existing.enableDeterministicGate ?? true,
         tokenBudgetSoftLimit: existing.tokenBudgetSoftLimit ?? null,
         maxReviewRounds: existing.maxReviewRounds ?? DEFAULT_MAX_REVIEW_ROUNDS,
@@ -251,7 +251,7 @@ export class TeamCollabStore {
     const next: TeamProjectSettings = {
       projectId: input.projectId,
       defaultExecutionMode: input.defaultExecutionMode ?? existing.defaultExecutionMode,
-      costProfile: input.costProfile ?? existing.costProfile,
+      costProfile: input.costProfile === 'max' ? 'max' : input.costProfile === 'eco' ? 'balanced' : (input.costProfile ?? existing.costProfile),
       enableDeterministicGate:
         input.enableDeterministicGate !== undefined
           ? input.enableDeterministicGate

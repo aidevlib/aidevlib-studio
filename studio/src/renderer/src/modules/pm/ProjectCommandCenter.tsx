@@ -388,10 +388,10 @@ export default function ProjectCommandCenter(): React.JSX.Element {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--surface-canvas)] text-[var(--text-primary)]">
-      {/* Unified 44px Drag Header — Symmetric 3-column grid pins center tabs to 0px horizontal shift across all tabs & sub-views */}
+      {/* Unified Drag Header — Symmetric 3-column grid pins center tabs to 0px horizontal shift across all tabs & sub-views */}
       <header
         className={cn(
-          'app-drag grid h-11 shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 border-b border-[var(--border-whisper)] bg-[var(--surface-canvas)] select-none',
+          'app-drag grid h-[max(2.75rem,var(--wb-titlebar-overlay-height,0px))] shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 bg-[var(--surface-canvas)] select-none',
           headerPaddingLeft,
           headerPaddingRight
         )}
@@ -618,6 +618,7 @@ export default function ProjectCommandCenter(): React.JSX.Element {
           )}
         </div>
       </header>
+      <div aria-hidden="true" className="h-px shrink-0 bg-[var(--border-whisper)]" />
 
       {/* Main Tab Body */}
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">

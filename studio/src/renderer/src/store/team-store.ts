@@ -16,6 +16,7 @@ import type {
   StartGuidedPlanRunInput,
   StartTeamPlanningInput,
   StartTriadAutopilotInput,
+  StartWorkflowRunInput,
   SwitchTeamStepModelInput,
   TeamProjectSettings,
   TeamRoleConfig,
@@ -55,6 +56,7 @@ interface TeamState {
   startTeamPlanning: (input: StartTeamPlanningInput) => Promise<TeamRunRecord>
   startTriadAutopilot: (input: StartTriadAutopilotInput) => Promise<TeamRunRecord>
   startGuidedDev: (input: StartGuidedDevInput) => Promise<TeamRunRecord>
+  startWorkflowRun: (input: StartWorkflowRunInput) => Promise<TeamRunRecord>
   reviseGuidedPlan: (input: ReviseGuidedPlanInput) => Promise<TeamRunRecord | null>
   startGuidedPlanRun: (input: StartGuidedPlanRunInput) => Promise<TeamRunRecord>
   respondGuidedTestCases: (input: RespondGuidedTestCasesInput) => Promise<TeamRunRecord | null>
@@ -379,6 +381,12 @@ export const useTeamStore = create<TeamState>((set, get) => ({
 
   startGuidedDev: async (input) => {
     const run = await window.workbenchApi.startGuidedDev(input)
+    set((state) => mergeRunIntoState(state, run))
+    return run
+  },
+
+  startWorkflowRun: async (input) => {
+    const run = await window.workbenchApi.startWorkflowRun(input)
     set((state) => mergeRunIntoState(state, run))
     return run
   },

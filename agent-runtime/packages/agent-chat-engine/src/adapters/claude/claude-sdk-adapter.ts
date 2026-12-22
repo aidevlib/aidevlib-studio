@@ -1049,11 +1049,20 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
   private cachedProbe: ProviderProbeInfo | null = null
   private readonly sessionAlwaysAllowedTools = new Map<string, Set<string>>()
   private readonly persistentSessions = new Map<string, PersistentClaudeSession>()
+  private promptSuggestionHandler:
+    | ((threadId: string, suggestion: string | null) => void)
+    | null = null
 
   constructor(options: ClaudeSdkAdapterOptions = {}) {
     this.queryFn = options.queryFn
     this.probeFn = options.probeFn
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_CLAUDE_IDLE_TIMEOUT_MS
+  }
+
+  setPromptSuggestionHandler(
+    handler: (threadId: string, suggestion: string | null) => void
+  ): void {
+    this.promptSuggestionHandler = handler
   }
 
   async probe(): Promise<ProviderProbeInfo> {
@@ -1194,6 +1203,7 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
       env,
       pathToClaudeCodeExecutable: input.executablePath,
       includePartialMessages: true,
+      promptSuggestions: true,
       extraArgs: { 'replay-user-messages': null },
       abortController,
       permissionMode: input.claudePerm.sdkPermissionMode,
@@ -1421,6 +1431,23 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
 
         const msgType = typeof msg.type === 'string' ? msg.type : ''
         const parentToolUseId = readNonEmptyString(msg.parent_tool_use_id)
+
+        // Upstream Claude Code emits `prompt_suggestion` after `result` settles the turn.
+        if (msgType === 'prompt_suggestion' && !parentToolUseId) {
+          const sessionId = readNonEmptyString(msg.session_id)
+          if (sessionId && session.nativeSessionId && sessionId !== session.nativeSessionId) {
+            continue
+          }
+          if (session.activeTurn && !session.activeTurn.settled) {
+            continue
+          }
+          const suggestion = readNonEmptyString(msg.suggestion)
+          if (suggestion) {
+            this.promptSuggestionHandler?.(session.threadId, suggestion)
+          }
+          continue
+        }
+
         const turn = session.activeTurn
         if (!turn || turn.settled) continue
 

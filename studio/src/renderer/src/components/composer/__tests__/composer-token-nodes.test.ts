@@ -5,10 +5,12 @@ import {
   CommandFlagChip,
   FileMentionChip,
   SlashCommandChip,
+  findMisplacedWorkbenchCommand,
   isAllowedCommandFlag,
   isLikelyFileMentionPath,
   parsePlainTextToComposerContent,
   parseWorkbenchCommandInput,
+  promoteWorkbenchCommandToStart,
   serializeComposerDocToText,
   type SlashCommandCategory
 } from '../composer-token-nodes'
@@ -105,16 +107,12 @@ describe('composer-token-nodes', () => {
     })
   })
 
-  it('parses /do, /fix, /spec, /log commands and workflow flags into commandFlagChip and round-trips losslessly', () => {
+  it('parses /do and /team workflow flags into commandFlagChip and round-trips losslessly', () => {
     const cases = [
-      '/do --plan 新增导出 CSV 功能 @src/App.tsx',
-      '/fix --plan 修复列表白屏',
-      '/dev --by=impl --auto 重点兼容旧接口',
-      '/dev 补充约束',
-      '/spec run --auto INT-1a',
-      '/spec 开放平台架构设计',
-      '/log 完成登录弹窗优化',
-      '/team --auto --eco 重构设置页'
+      '/do --from-plan 新增导出 CSV 功能 @src/App.tsx',
+      '/do --from-req --test 新增导出 CSV 功能',
+      '/team --from-plan --no-test 修复列表闪烁',
+      '/team --test 开放平台架构设计'
     ]
     const extensions = [StarterKit, SlashCommandChip, CommandFlagChip, FileMentionChip]
 
@@ -123,129 +121,75 @@ describe('composer-token-nodes', () => {
       expect(generateText(doc, extensions, { blockSeparator: '\n' })).toBe(input)
     }
 
-    const doDoc = parsePlainTextToComposerContent('/do --plan 修复列表')
+    const doDoc = parsePlainTextToComposerContent('/do --from-plan 修复列表')
     expect(doDoc.content[0]?.content?.slice(0, 3)).toEqual([
       { type: 'slashCommandChip', attrs: { name: 'do', category: 'workbench' } },
       { type: 'text', text: ' ' },
-      { type: 'commandFlagChip', attrs: { flag: '--plan', command: 'do' } }
+      { type: 'commandFlagChip', attrs: { flag: '--from-plan', command: 'do' } }
     ])
 
-    const specRunDoc = parsePlainTextToComposerContent('/spec run --auto DEMO-1')
-    expect(specRunDoc.content[0]?.content?.filter((n) => n.type === 'commandFlagChip')).toEqual([
-      { type: 'commandFlagChip', attrs: { flag: 'run', command: 'spec' } },
-      { type: 'commandFlagChip', attrs: { flag: '--auto', command: 'spec' } }
+    const teamDoc = parsePlainTextToComposerContent('/team --no-test 修复列表')
+    expect(teamDoc.content[0]?.content?.slice(0, 3)).toEqual([
+      { type: 'slashCommandChip', attrs: { name: 'team', category: 'workbench' } },
+      { type: 'text', text: ' ' },
+      { type: 'commandFlagChip', attrs: { flag: '--no-test', command: 'team' } }
     ])
 
-    // Prose word 'run' inside normal /spec draft prompt stays text unless leading
-    expect(isAllowedCommandFlag('spec', 'run')).toBe(true)
-    expect(isAllowedCommandFlag('do', '--auto')).toBe(false)
-    const proseDoc = parsePlainTextToComposerContent('/spec 实现 please run checks')
-    expect(proseDoc.content[0]?.content?.some((n) => n.type === 'commandFlagChip')).toBe(false)
+    expect(isAllowedCommandFlag('do', '--from-plan')).toBe(true)
+    expect(isAllowedCommandFlag('team', '--no-test')).toBe(true)
+    expect(isAllowedCommandFlag('do', '--eco')).toBe(false)
+    expect(isAllowedCommandFlag('team', '--eco')).toBe(false)
+    expect(isAllowedCommandFlag('team', '--max')).toBe(false)
   })
 
-  it('parses structured P2-D workbench command payloads accurately', () => {
-    expect(parseWorkbenchCommandInput('/do --plan 新增用户筛选')).toEqual({
+  it('parses only /do and /team workbench commands and leaves removed commands untouched', () => {
+    expect(parseWorkbenchCommandInput('/do --from-plan 新增用户筛选')).toEqual({
       command: 'do',
-      preflight: true,
+      flow: 'from_plan',
       prompt: '新增用户筛选'
     })
-    expect(parseWorkbenchCommandInput('/fix 列表闪烁报错')).toEqual({
-      command: 'fix',
-      preflight: false,
+    expect(parseWorkbenchCommandInput('/do --test 列表闪烁报错')).toEqual({
+      command: 'do',
+      testPolicy: 'tester',
       prompt: '列表闪烁报错'
     })
-    // Studio MUST NEVER hijack native Agent `/plan`
-    expect(parseWorkbenchCommandInput('/plan 梳理订单导出需求')).toBeNull()
-    expect(parseWorkbenchCommandInput('/plan')).toBeNull()
-    expect(parseWorkbenchCommandInput('/dev')).toEqual({
-      command: 'dev',
-      supplement: ''
-    })
-    expect(parseWorkbenchCommandInput('/dev --by=impl --auto 重点兼容旧接口')).toEqual({
-      command: 'dev',
-      plannerRole: 'implementer',
-      executionMode: 'auto',
-      supplement: '重点兼容旧接口'
-    })
-    expect(parseWorkbenchCommandInput('/dev --by=lead 补充性能要求')).toEqual({
-      command: 'dev',
-      plannerRole: 'coordinator',
-      supplement: '补充性能要求'
-    })
-    expect(
-      parseWorkbenchCommandInput('/dev --from-plan --confirm --no-test 只改一个文案')
-    ).toEqual({
-      command: 'dev',
-      flow: 'from_plan',
-      executionMode: 'confirm',
-      testPolicy: 'smoke_only',
-      supplement: '只改一个文案'
-    })
-    expect(
-      parseWorkbenchCommandInput('/dev --from-req --no-test --test 必须测试')
-    ).toEqual({
-      command: 'dev',
-      flow: 'from_req',
-      testPolicy: 'tester',
-      supplement: '必须测试'
-    })
-    expect(parseWorkbenchCommandInput('/dev --test --no-test 后出现生效')).toEqual({
-      command: 'dev',
-      testPolicy: 'smoke_only',
-      supplement: '后出现生效'
-    })
-    expect(parseWorkbenchCommandInput('/spec run --auto INT-1a')).toEqual({
-      command: 'spec',
-      subcommand: 'run',
-      planQuery: 'INT-1a',
-      executionMode: 'auto'
-    })
-    expect(parseWorkbenchCommandInput('/spec run')).toEqual({
-      command: 'spec',
-      subcommand: 'run',
-      planQuery: '',
-      executionMode: undefined
-    })
-    expect(parseWorkbenchCommandInput('/spec 开放平台插件系统')).toEqual({
-      command: 'spec',
-      subcommand: 'draft',
-      prompt: '开放平台插件系统'
-    })
-    expect(parseWorkbenchCommandInput('/log 补录快捷键改动')).toEqual({
-      command: 'log',
-      summary: '补录快捷键改动'
-    })
-    expect(parseWorkbenchCommandInput('/team --auto --eco 优化缓存')).toEqual({
+    expect(parseWorkbenchCommandInput('/team')).toEqual({
       command: 'team',
-      executionMode: 'auto',
-      costProfile: 'eco',
-      prompt: '优化缓存'
+      prompt: ''
     })
+    expect(parseWorkbenchCommandInput('/team --from-req --no-test 只改一个文案')).toEqual({
+      command: 'team',
+      flow: 'from_req',
+      testPolicy: 'smoke_only',
+      prompt: '只改一个文案'
+    })
+    // Studio MUST NEVER hijack native Agent `/plan` or removed `/fix` `/spec` `/log` `/dev`
+    expect(parseWorkbenchCommandInput('/plan 梳理订单导出需求')).toBeNull()
+    expect(parseWorkbenchCommandInput('/fix 列表闪烁报错')).toBeNull()
+    expect(parseWorkbenchCommandInput('/spec 开放平台插件系统')).toBeNull()
+    expect(parseWorkbenchCommandInput('/log 补录快捷键改动')).toBeNull()
+    expect(parseWorkbenchCommandInput('/dev 需求描述')).toBeNull()
     expect(parseWorkbenchCommandInput('普通聊天内容')).toBeNull()
   })
 
-  it('recognizes /dev as a workbench chip and prevents chip-to-text sticking on serialization', () => {
-    const devDoc = parsePlainTextToComposerContent('/dev --by=impl --auto 重点兼容旧接口')
-    expect(devDoc.content[0]?.content?.slice(0, 5)).toEqual([
-      { type: 'slashCommandChip', attrs: { name: 'dev', category: 'workbench' } },
-      { type: 'text', text: ' ' },
-      { type: 'commandFlagChip', attrs: { flag: '--by=impl', command: 'dev' } },
-      { type: 'text', text: ' ' },
-      { type: 'commandFlagChip', attrs: { flag: '--auto', command: 'dev' } }
-    ])
+  it('does not promote removed /fix, /spec, /log, or /dev commands to chips and keeps chip-to-text spacing', () => {
+    for (const removed of ['/fix 报错', '/spec 架构', '/log 改动', '/dev 需求']) {
+      const doc = parsePlainTextToComposerContent(removed)
+      expect(doc.content[0]?.content?.some((n) => n.type === 'slashCommandChip')).toBe(false)
+    }
 
     const schema = getSchema([StarterKit, SlashCommandChip, CommandFlagChip, FileMentionChip])
-    const stickyDevDoc = schema.node('doc', null, [
+    const stickyDoDoc = schema.node('doc', null, [
       schema.node('paragraph', null, [
-        schema.nodes.slashCommandChip!.create({ name: 'dev', category: 'workbench' }),
+        schema.nodes.slashCommandChip!.create({ name: 'do', category: 'workbench' }),
         schema.text('P1～P4 全部按推荐')
       ])
     ])
-    const serialized = serializeComposerDocToText(stickyDevDoc)
-    expect(serialized).toBe('/dev P1～P4 全部按推荐')
+    const serialized = serializeComposerDocToText(stickyDoDoc)
+    expect(serialized).toBe('/do P1～P4 全部按推荐')
     expect(parseWorkbenchCommandInput(serialized)).toEqual({
-      command: 'dev',
-      supplement: 'P1～P4 全部按推荐'
+      command: 'do',
+      prompt: 'P1～P4 全部按推荐'
     })
 
     const stickyFileWithPunct = schema.node('doc', null, [
@@ -364,5 +308,54 @@ describe('composer-token-nodes', () => {
     })
     const chips = (doc.content[0]?.content ?? []).filter((n) => n.type !== 'text')
     expect(chips).toEqual([])
+  })
+
+  it('lifts leading @file mentions into workbench commands and detects/promotes misplaced commands', () => {
+    expect(parseWorkbenchCommandInput('@src/App.tsx /do --from-plan 修复闪烁')).toEqual({
+      command: 'do',
+      flow: 'from_plan',
+      prompt: '@src/App.tsx 修复闪烁'
+    })
+    expect(parseWorkbenchCommandInput('@src/a.ts @src/b.ts /team --test 列表报错')).toEqual({
+      command: 'team',
+      testPolicy: 'tester',
+      prompt: '@src/a.ts @src/b.ts 列表报错'
+    })
+    expect(parseWorkbenchCommandInput('@src/App.tsx /plan 保持原生不劫持')).toBeNull()
+
+    expect(findMisplacedWorkbenchCommand('帮我 /do 修登录')).toEqual({
+      command: 'do',
+      start: 3,
+      end: 6
+    })
+    expect(findMisplacedWorkbenchCommand('背景\n/team 报错')).toEqual({
+      command: 'team',
+      start: 3,
+      end: 8
+    })
+    // Removed commands are not detected as misplaced workflow commands
+    expect(findMisplacedWorkbenchCommand('帮我 /fix 修登录')).toBeNull()
+    expect(findMisplacedWorkbenchCommand('帮我 /spec 写架构')).toBeNull()
+    expect(findMisplacedWorkbenchCommand('帮我 /log 补录')).toBeNull()
+    expect(findMisplacedWorkbenchCommand('先看下 /dev 需求')).toBeNull()
+
+    // Valid leading commands, code spans/blocks, URLs, and file paths are ignored
+    expect(findMisplacedWorkbenchCommand('/do 修登录')).toBeNull()
+    expect(findMisplacedWorkbenchCommand('@src/App.tsx /do 修登录')).toBeNull()
+    expect(findMisplacedWorkbenchCommand('文档里写了 `/do xxx`')).toBeNull()
+    expect(findMisplacedWorkbenchCommand('```\n/do xxx\n```')).toBeNull()
+    expect(findMisplacedWorkbenchCommand('https://example.com/do')).toBeNull()
+    expect(findMisplacedWorkbenchCommand('src/api/do.ts')).toBeNull()
+    expect(findMisplacedWorkbenchCommand('@src/do/index.ts 看看')).toBeNull()
+
+    // Promoting lifts command and adjacent allowed flags cleanly to the start
+    expect(promoteWorkbenchCommandToStart('帮我 /do 修复登录')).toBe('/do 帮我 修复登录')
+    expect(promoteWorkbenchCommandToStart('帮我 /do --from-plan 修复登录')).toBe(
+      '/do --from-plan 帮我 修复登录'
+    )
+    expect(promoteWorkbenchCommandToStart('问题如下\n/do 修复登录')).toBe('/do 问题如下\n修复登录')
+    expect(promoteWorkbenchCommandToStart('请按 /team --from-req --no-test 优化缓存')).toBe(
+      '/team --from-req --no-test 请按 优化缓存'
+    )
   })
 })

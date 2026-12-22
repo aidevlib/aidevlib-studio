@@ -10,7 +10,6 @@ import {
   ChevronRight,
   Coins,
   Eye,
-  Leaf,
   Loader2,
   PanelRightClose,
   PanelRightOpen,
@@ -39,7 +38,6 @@ import type {
 import type {
   GuidedPlannerRole,
   TeamApprovalPolicy,
-  TeamCostProfile,
   TeamExecutionMode,
   TeamPlanStorageMode,
   TeamRoleConfig,
@@ -89,7 +87,6 @@ import { useZoneFeedback } from '@/lib/useZoneFeedback'
 import { cn } from '@/lib/cn'
 import {
   TEAM_APPROVAL_POLICY_META,
-  TEAM_COST_PROFILE_META,
   TEAM_EXECUTION_MODE_META,
   TEAM_ROLE_SLOT_META,
   TEAM_ROLE_SLOT_ORDER,
@@ -149,7 +146,6 @@ interface TriadProjectAdaptRowProps {
   timeoutSec: number
   leadPostEditInstruction: string | null
   finalGateCommands: string[]
-  mergeSameCapabilityInEco: boolean
   onSaved: (message: string) => void
   onError: (message: string) => void
 }
@@ -161,7 +157,6 @@ function TriadProjectAdaptRow({
   timeoutSec,
   leadPostEditInstruction,
   finalGateCommands,
-  mergeSameCapabilityInEco,
   onSaved,
   onError
 }: TriadProjectAdaptRowProps): React.JSX.Element {
@@ -171,13 +166,11 @@ function TriadProjectAdaptRow({
   const [timeoutDraft, setTimeoutDraft] = useState(String(timeoutSec))
   const [instructionDraft, setInstructionDraft] = useState(leadPostEditInstruction ?? '')
   const [finalGateDraft, setFinalGateDraft] = useState(finalGateCommands.join('\n'))
-  const [mergeEcoDraft, setMergeEcoDraft] = useState(mergeSameCapabilityInEco)
   const [saving, setSaving] = useState(false)
 
   const summary = [
     allowPrefixes.length > 0 ? `放行前缀 ${allowPrefixes.length} 项` : '未放行额外命令',
     finalGateCommands.length > 0 ? `全量门禁 ${finalGateCommands.length} 条` : '未配置全量门禁',
-    mergeSameCapabilityInEco ? 'Eco 自动合并同能力步' : 'Eco 不合并',
     `超时 ${timeoutSec}s`,
     leadPostEditInstruction ? '已配置主控附加指令' : '无主控附加指令'
   ].join(' · ')
@@ -198,8 +191,7 @@ function TriadProjectAdaptRow({
         finalGateCommands: finalGateDraft
           .split('\n')
           .map((line) => line.trim())
-          .filter((line) => line.length > 0),
-        mergeSameCapabilityInEco: mergeEcoDraft
+          .filter((line) => line.length > 0)
       })
       onSaved('已保存三件套闭环与门禁分层设置')
     } catch (err) {
@@ -276,15 +268,6 @@ function TriadProjectAdaptRow({
               }
               className="w-full resize-none rounded-lg bg-[var(--surface-hover)] px-2.5 py-2 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
             />
-          </label>
-          <label className="flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)] md:col-span-2">
-            <input
-              type="checkbox"
-              checked={mergeEcoDraft}
-              onChange={(e) => setMergeEcoDraft(e.target.checked)}
-              className="size-3.5 rounded accent-[var(--accent)]"
-            />
-            <span>省流 Eco 自动合并同能力实施步（如多段 backend 合并为一个步骤，减少冷启动与返工）</span>
           </label>
           <div className="flex items-center justify-end md:col-span-2">
             <Button variant="soft" size="sm" disabled={saving} onClick={() => void handleSave()}>
@@ -1354,8 +1337,6 @@ export function ProjectRolesTab({
   const teamProjectSettings = projectSettingsByProject[scopeProjectId]
   const executionMode: TeamExecutionMode = teamProjectSettings?.defaultExecutionMode ?? 'confirm'
   const executionModeMeta = TEAM_EXECUTION_MODE_META[executionMode]
-  const costProfile: TeamCostProfile = teamProjectSettings?.costProfile ?? 'balanced'
-  const costProfileMeta = TEAM_COST_PROFILE_META[costProfile]
   const deterministicGateEnabled = teamProjectSettings?.enableDeterministicGate ?? true
   const tokenBudgetSoftLimit = teamProjectSettings?.tokenBudgetSoftLimit ?? null
   const planStorageMode: TeamPlanStorageMode = teamProjectSettings?.planStorageMode ?? 'repo_and_db'
@@ -1378,19 +1359,6 @@ export function ProjectRolesTab({
       )
     } catch (err) {
       feedback.triggerError(err instanceof Error ? err.message : '更新执行模式失败')
-    }
-  }
-
-  const handleCostProfileChange = async (nextProfile: TeamCostProfile): Promise<void> => {
-    if (!scopeProjectId || nextProfile === costProfile) return
-    try {
-      await updateTeamProjectSettings({
-        projectId: scopeProjectId,
-        costProfile: nextProfile
-      })
-      feedback.triggerSuccess(`已切换 Token 策略为「${TEAM_COST_PROFILE_META[nextProfile].label}」`)
-    } catch (err) {
-      feedback.triggerError(err instanceof Error ? err.message : '更新省流策略失败')
     }
   }
 
@@ -1650,34 +1618,17 @@ export function ProjectRolesTab({
               </div>
             </div>
 
-            {/* Row 2: Token Cost Profile + Zero-Token Gate + Soft Budget Guard */}
+            {/* Row 2: Zero-Token Gate + Soft Budget Guard (no Eco / hidden effort downgrade) */}
             <div className="flex flex-wrap items-center justify-between gap-3 py-3">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[var(--text-primary)]">
-                  <span>Token 省流与门禁策略</span>
-                  <span className="rounded bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10.5px] font-normal text-[var(--text-tertiary)]">
-                    单次可用 /team --eco 覆盖
-                  </span>
+                  <span>本地门禁与预算保护</span>
                 </div>
                 <p className="mt-0.5 text-[11.5px] text-[var(--text-tertiary)]">
-                  {costProfileMeta.hint}
+                  各角色推理强度严格按项目配置执行，不做隐式降档；可配合 0-Token 本地门禁与软预算上限控制开销。
                 </p>
               </div>
               <div className="-m-1 flex flex-wrap items-center gap-2 p-1">
-                <Tabs
-                  value={costProfile}
-                  onValueChange={(val) => void handleCostProfileChange(val as TeamCostProfile)}
-                >
-                  <TabsList size="sm" variant="pill">
-                    <TabsTab value="eco">
-                      <Leaf className="size-3" />
-                      省流 Eco
-                    </TabsTab>
-                    <TabsTab value="balanced">均衡</TabsTab>
-                    <TabsTab value="max">顶配 Max</TabsTab>
-                  </TabsList>
-                </Tabs>
-
                 <button
                   type="button"
                   onClick={() => void handleToggleDeterministicGate()}
@@ -1853,7 +1804,6 @@ export function ProjectRolesTab({
                 timeoutSec={teamProjectSettings?.verifyCommandTimeoutSec ?? 300}
                 leadPostEditInstruction={teamProjectSettings?.leadPostEditInstruction ?? null}
                 finalGateCommands={teamProjectSettings?.finalGateCommands ?? EMPTY_PREFIXES}
-                mergeSameCapabilityInEco={teamProjectSettings?.mergeSameCapabilityInEco ?? true}
                 onSaved={(msg) => feedback.triggerSuccess(msg)}
                 onError={(msg) => feedback.triggerError(msg)}
               />

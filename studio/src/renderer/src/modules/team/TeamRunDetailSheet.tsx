@@ -17,7 +17,6 @@ import {
   GitCommitHorizontal,
   Hand,
   Kanban,
-  Leaf,
   Loader2,
   MessageSquareText,
   Play,
@@ -74,12 +73,12 @@ import {
   formatShortModel,
   formatTokenCount,
   TEAM_CAPABILITY_LABELS,
-  TEAM_COST_PROFILE_META,
   TEAM_EXECUTION_MODE_META,
   TEAM_RUN_STATUS_META,
   TEAM_STEP_STATUS_META,
   WORK_ITEM_KIND_TEAM_META
 } from './team-constants'
+import { findOpenBlockingNotice, scrollToTeamNotice } from './team-notice-logic'
 
 function StepGlyph({ status }: { status: TeamPlanStep['status'] }): React.JSX.Element {
   if (status === 'running') {
@@ -131,6 +130,7 @@ function TeamRunDetailContent({
   const approveAndRunTeamPlan = useTeamStore((s) => s.approveAndRunTeamPlan)
   const cancelTeamRun = useTeamStore((s) => s.cancelTeamRun)
   const deleteTeamRun = useTeamStore((s) => s.deleteTeamRun)
+  const closeTeamRunDetail = useTeamStore((s) => s.closeTeamRunDetail)
   const resolveTeamApproval = useTeamStore((s) => s.resolveTeamApproval)
   const completeTeamManualStep = useTeamStore((s) => s.completeTeamManualStep)
   const resolveTriadBlocker = useTeamStore((s) => s.resolveTriadBlocker)
@@ -237,6 +237,8 @@ function TeamRunDetailContent({
   }, [run.triadBundle, run.steps])
 
   const queuedCount = (run.blockerQueue?.length ?? 0) + (run.approvalQueue?.length ?? 0)
+  const openBlockingNotice = findOpenBlockingNotice(run)
+  const delegateApprovalToNotice = Boolean(openBlockingNotice && run.sourceThreadId)
   const roleSessions = useMemo(() => buildRoleSessionSummaries(run), [run])
   const leadThreadIds = useMemo(
     () =>
@@ -911,7 +913,10 @@ function TeamRunDetailContent({
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)]">
             <Users className="size-3 text-[var(--text-secondary)]" />
-            {run.flowKind === 'guided_plan' ? '/dev' : '/team'}
+            {run.workflowMode === 'do' ||
+            (run.flowKind === 'guided_plan' && run.executionMode === 'confirm')
+              ? '/do'
+              : '/team'}
           </span>
           <span className={cn('rounded-md px-1.5 py-0.5 text-[11px] font-medium', kindMeta.pillClass)}>
             {kindMeta.label}
@@ -935,15 +940,6 @@ function TeamRunDetailContent({
           >
             {run.executionMode === 'auto' && <Zap className="size-3" />}
             {TEAM_EXECUTION_MODE_META[run.executionMode ?? 'confirm'].shortLabel}
-          </span>
-          <span
-            className={cn(
-              'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium',
-              TEAM_COST_PROFILE_META[run.costProfile ?? 'balanced'].pillClass
-            )}
-          >
-            {run.costProfile === 'eco' && <Leaf className="size-3" />}
-            {TEAM_COST_PROFILE_META[run.costProfile ?? 'balanced'].shortLabel}
           </span>
           {(run.totalUsage?.totalTokens ?? 0) > 0 && (
             <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
@@ -973,16 +969,10 @@ function TeamRunDetailContent({
                 'rounded-md px-1.5 py-0.5 text-[11px] font-medium',
                 run.verifyOutcome === 'verified'
                   ? 'bg-teal-500/12 text-teal-700 dark:bg-teal-500/20 dark:text-teal-300'
-                  : run.verifyOutcome === 'skipped_eco'
-                    ? 'bg-[var(--surface-pill)] text-[var(--text-secondary)]'
-                    : 'bg-rose-500/10 text-rose-700 dark:bg-rose-500/18 dark:text-rose-300'
+                  : 'bg-rose-500/10 text-rose-700 dark:bg-rose-500/18 dark:text-rose-300'
               )}
             >
-              {run.verifyOutcome === 'verified'
-                ? '已验收'
-                : run.verifyOutcome === 'skipped_eco'
-                  ? '省流跳过验收'
-                  : '未验收'}
+              {run.verifyOutcome === 'verified' ? '已验收' : '未验收'}
             </span>
           )}
           {leadThreadIds.length > 0 && (
@@ -1145,8 +1135,28 @@ function TeamRunDetailContent({
         {/* Tab 1: Plan & Per-Step Role/CLI/Model Controls */}
         <TabsPanel value="plan" className="min-h-0 flex-1 overflow-hidden">
           <SheetBody className="h-full space-y-0">
-            {/* Active Runtime CLI Approval Gate (tool approval / Tier B plan / verify gate) */}
-            {run.pendingApproval && (
+            {/* Deduped read-only banner when TeamNoticeRow in source thread owns the live action */}
+            {delegateApprovalToNotice && openBlockingNotice && (
+              <div className="-mx-4 -mt-4 mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-whisper)] bg-amber-500/[0.08] px-4 py-3 text-xs dark:bg-amber-500/[0.14]">
+                <div className="flex min-w-0 flex-1 items-center gap-2 text-amber-800 dark:text-amber-200">
+                  <ShieldAlert className="size-4 shrink-0" />
+                  <span className="truncate font-medium">待确认：{openBlockingNotice.title}</span>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    closeTeamRunDetail()
+                    requestAnimationFrame(() => scrollToTeamNotice(openBlockingNotice.id))
+                  }}
+                >
+                  返回对话时间线处理
+                </Button>
+              </div>
+            )}
+
+            {/* Active Runtime CLI Approval Gate (fallback ONLY when no live TeamNoticeRow exists) */}
+            {!delegateApprovalToNotice && run.pendingApproval && (
               <div className="-mx-4 -mt-4 mb-4 border-b border-[var(--border-whisper)] bg-amber-500/[0.08] px-4 py-3.5 dark:bg-amber-500/[0.14]">
                 <div className="flex items-start gap-2.5">
                   <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />

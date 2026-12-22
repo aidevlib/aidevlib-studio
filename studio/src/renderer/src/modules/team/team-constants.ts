@@ -23,22 +23,22 @@ export const TEAM_COST_PROFILE_META: Readonly<
   Record<TeamCostProfile, { label: string; shortLabel: string; hint: string; pillClass: string }>
 > = {
   eco: {
-    label: '省流 Eco',
-    shortLabel: '省流 Eco',
-    hint: '强脑一次出蓝图 → 低档推理按图改码 → 零 Token 本地门禁通过后自动跳过重复 AI 复核（省 60%+ Token）',
-    pillClass: 'bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+    label: '按角色配置',
+    shortLabel: '按角色配置',
+    hint: '各角色推理强度严格按项目配置执行，不做隐式降档',
+    pillClass: 'bg-[var(--surface-pill)] text-[var(--text-secondary)]'
   },
   balanced: {
-    label: '均衡 Balanced',
-    shortLabel: '均衡',
-    hint: '按各角色配置的 CLI、模型与推理强度执行 → 本地 0-Token 门禁先验拦截报错，全绿后再做独立验收（推荐）',
+    label: '按角色配置',
+    shortLabel: '按角色配置',
+    hint: '各角色推理强度严格按项目配置执行 → 本地 0-Token 门禁先验拦截报错，全绿后再做独立验收',
     pillClass: 'bg-[var(--surface-pill)] text-[var(--text-secondary)]'
   },
   max: {
-    label: '顶配 Max',
-    shortLabel: '顶配 Max',
-    hint: '全链路高推理强度 + 本地门禁 + 完整独立审查，适合核心架构重构',
-    pillClass: 'bg-violet-500/12 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300'
+    label: '按角色配置',
+    shortLabel: '按角色配置',
+    hint: '各角色推理强度严格按项目配置执行 → 本地 0-Token 门禁 + 完整独立审查',
+    pillClass: 'bg-[var(--surface-pill)] text-[var(--text-secondary)]'
   }
 }
 

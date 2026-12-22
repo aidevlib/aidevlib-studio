@@ -61,7 +61,7 @@ let appUpdateService: AppUpdateService | null = null
 let unregisterIpc: (() => void) | null = null
 let nativeThemeListener: (() => void) | null = null
 
-const TITLE_BAR_OVERLAY_HEIGHT = 43
+const TITLE_BAR_OVERLAY_HEIGHT = 42
 
 function createEnginePlanSyncRepo(chatEngine: AgentChatEngine): PlanSyncRepository {
   return {

@@ -184,7 +184,7 @@ export async function getGitStatus(projectPath: string): Promise<GitStatusSummar
         const pathField = line.startsWith('2 ')
           ? (line.split('\t')[0]?.split(' ').slice(9).join(' ') ?? '')
           : parts.slice(8).join(' ')
-        if (!pathField) continue
+        if (!pathField || pathField.startsWith('.coding/temp/')) continue
         const rawCode = y !== '.' ? y : x
         const status: GitFileChange['status'] =
           rawCode === 'A'
@@ -204,7 +204,7 @@ export async function getGitStatus(projectPath: string): Promise<GitStatusSummar
         })
       } else if (line.startsWith('? ')) {
         const pathField = line.slice(2).trim()
-        if (pathField) {
+        if (pathField && !pathField.startsWith('.coding/temp/')) {
           changes.push({
             path: pathField,
             status: 'U',

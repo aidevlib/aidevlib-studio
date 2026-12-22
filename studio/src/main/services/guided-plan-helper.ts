@@ -265,7 +265,8 @@ export function extractGuidedPlanMetadata(
       if (
         /^(?:\.\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]+$/.test(token) &&
         !token.startsWith('http') &&
-        !token.startsWith('.coding/plans/')
+        !token.startsWith('.coding/plans/') &&
+        !token.startsWith('.coding/temp/')
       ) {
         targetFiles.add(token.replace(/^\.\//, ''))
       } else if (
@@ -283,7 +284,11 @@ export function extractGuidedPlanMetadata(
     )
     for (const m of plainFileMatches) {
       const pathToken = (m[1] ?? '').trim()
-      if (pathToken && !pathToken.startsWith('.coding/plans/')) {
+      if (
+        pathToken &&
+        !pathToken.startsWith('.coding/plans/') &&
+        !pathToken.startsWith('.coding/temp/')
+      ) {
         targetFiles.add(pathToken)
       }
     }
@@ -469,7 +474,13 @@ function extractPathsFromText(text: string): string[] {
   const found = new Set<string>()
   for (const m of text.matchAll(/`([^`\n]+)`/g)) {
     const token = (m[1] ?? '').trim()
-    if (!token || token.startsWith('http') || token.startsWith('.coding/plans/')) continue
+    if (
+      !token ||
+      token.startsWith('http') ||
+      token.startsWith('.coding/plans/') ||
+      token.startsWith('.coding/temp/')
+    )
+      continue
     if (
       /^(?:\.\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]+$/.test(token) ||
       /^[A-Za-z][A-Za-z0-9_.-]*\.(?:ts|tsx|js|jsx|mjs|cjs|java|kt|py|go|rs|vue|svelte|css|scss|html|sql|xml|yaml|yml|toml|json|sh)$/.test(
@@ -483,7 +494,12 @@ function extractPathsFromText(text: string): string[] {
     /(?:^|[\s(（:：,])((?:src|apps|packages|lib|server|client|studio|agent-runtime|docs|tests?)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)(?=$|[\s)）:：,，。;；])/g
   )) {
     const token = (m[1] ?? '').trim()
-    if (token && !token.startsWith('.coding/plans/')) found.add(token)
+    if (
+      token &&
+      !token.startsWith('.coding/plans/') &&
+      !token.startsWith('.coding/temp/')
+    )
+      found.add(token)
   }
   return Array.from(found)
 }

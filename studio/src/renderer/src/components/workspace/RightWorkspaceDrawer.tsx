@@ -316,8 +316,8 @@ export function RightWorkspaceDrawer(): React.JSX.Element | null {
         )}
       />
 
-      {/* SINGLE 44px Unified Header — View & Plugin Switcher Dropdown + Width/Close controls */}
-      <header className="app-drag flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-whisper)] bg-[var(--surface-canvas)] pl-3 pr-[calc(0.75rem+var(--wb-titlebar-inset-right,0px))] select-none">
+      {/* SINGLE Unified Header — View & Plugin Switcher Dropdown + Width/Close controls */}
+      <header className="app-drag flex h-[max(2.75rem,var(--wb-titlebar-overlay-height,0px))] shrink-0 items-center justify-between gap-2 bg-[var(--surface-canvas)] pl-3 pr-[calc(0.75rem+var(--wb-titlebar-inset-right,0px))] select-none">
         <div className="app-no-drag flex min-w-0 items-center">
           <DropdownMenu>
             <DropdownMenuTrigger
@@ -468,6 +468,7 @@ export function RightWorkspaceDrawer(): React.JSX.Element | null {
           </Tooltip>
         </div>
       </header>
+      <div aria-hidden="true" className="h-px shrink-0 bg-[var(--border-whisper)]" />
 
       {/* Pane bodies — Terminal stays mounted once opened so running shells persist across view switches */}
       {effectiveTab === 'preview' && previewTarget && (

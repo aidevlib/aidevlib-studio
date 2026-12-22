@@ -30,6 +30,7 @@ export function deriveLiveNoticeControl(
       const supportsNote =
         approval.kind === 'freeze_decision' ||
         approval.kind === 'requirements_gate' ||
+        approval.kind === 'do_plan_gate' ||
         approval.kind === 'verify_gate' ||
         approval.kind === 'tier_b_patch'
       return { kind: 'approval', approval, supportsNote }
@@ -108,4 +109,33 @@ export function isAdviceRetryable(notice: TeamRunNotice): boolean {
     return r !== 'no_source' && r !== 'thread_missing' && r !== 'not_chat_thread'
   }
   return false
+}
+
+/** Returns the latest open blocking notice that currently owns live interactive controls. */
+export function findOpenBlockingNotice(run: TeamRunRecord): TeamRunNotice | null {
+  const notices = run.notices ?? []
+  for (let i = notices.length - 1; i >= 0; i -= 1) {
+    const notice = notices[i]
+    if (!notice || notice.kind !== 'blocking' || notice.status !== 'open') continue
+    if (deriveLiveNoticeControl(run, notice).kind !== 'none') {
+      return notice
+    }
+  }
+  return null
+}
+
+export function hasLiveBlockingNotice(run: TeamRunRecord): boolean {
+  return findOpenBlockingNotice(run) !== null
+}
+
+export function hasTerminalNotice(run: TeamRunRecord): boolean {
+  return (run.notices ?? []).some((n) => n.kind === 'completion' || n.kind === 'failure')
+}
+
+export function scrollToTeamNotice(noticeId: string): boolean {
+  if (typeof document === 'undefined') return false
+  const el = document.querySelector(`[data-team-notice-id="${noticeId}"]`)
+  if (!el || typeof el.scrollIntoView !== 'function') return false
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  return true
 }

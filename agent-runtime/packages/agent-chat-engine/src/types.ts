@@ -1237,6 +1237,11 @@ export type EngineStreamEvent =
       dividerTurn: TurnRecord
     }
   | {
+      type: 'thread.prompt_suggestion'
+      threadId: string
+      suggestion: string | null
+    }
+  | {
       type: 'thread.updated'
       thread: ThreadRecord
     }

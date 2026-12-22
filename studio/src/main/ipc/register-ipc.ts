@@ -73,6 +73,7 @@ import type {
   ReviseGuidedPlanInput,
   SimulateBotInboundInput,
   StartGuidedDevInput,
+  StartWorkflowRunInput,
   StartGuidedPlanRunInput,
   StartTeamPlanningInput,
   StartTriadAutopilotInput,
@@ -1006,6 +1007,9 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
   )
   ipcMain.handle('team:startGuidedDev', (_e, input: StartGuidedDevInput) =>
     teamOrchestratorService.startGuidedDev(input)
+  )
+  ipcMain.handle('team:startWorkflowRun', (_e, input: StartWorkflowRunInput) =>
+    teamOrchestratorService.startWorkflowRun(input)
   )
   ipcMain.handle('team:reviseGuidedPlan', (_e, input: ReviseGuidedPlanInput) =>
     teamOrchestratorService.reviseGuidedPlan(input)

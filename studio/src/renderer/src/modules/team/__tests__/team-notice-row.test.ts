@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest'
 import {
   collectAdviceUserTurnIds,
   deriveLiveNoticeControl,
+  findOpenBlockingNotice,
   getAdviceSkipReasonLabel,
+  hasLiveBlockingNotice,
+  hasTerminalNotice,
   isAdviceRetryable,
   shouldSubmitNoticeInput
 } from '../team-notice-logic'
@@ -210,5 +213,70 @@ describe('TeamNoticeRow logic (AC-12, AC-13, AC-14)', () => {
         advice: { status: 'skipped', reason: 'no_source', updatedAt: 2000 }
       })
     ).toBe(false)
+  })
+
+  it('identifies single live blocking notice, terminal notice, and enables notes on do_plan_gate', () => {
+    const doGateRun = makeRun({
+      pendingApproval: {
+        requestId: 'req_do_gate',
+        threadId: 'thr_src',
+        turnId: '',
+        stepId: 'do_plan_gate',
+        roleName: '主控',
+        provider: 'claude',
+        modelId: 'claude-sonnet-4-6',
+        title: '确认临时实施计划与测试用例',
+        detail: '共 3 项任务',
+        kind: 'do_plan_gate',
+        options: [
+          { id: 'confirm_with_tests', label: '确认计划并新增测试用例', recommended: true },
+          { id: 'confirm_no_tests', label: '确认计划（无需新增测试）' },
+          { id: 'revise_plan', label: '按意见修改计划' }
+        ],
+        createdAt: 1000
+      },
+      notices: [
+        {
+          id: 'ntc_do_1',
+          key: 'approval:req_do_gate',
+          kind: 'blocking',
+          status: 'open',
+          title: '主控 · 确认计划与测试',
+          bodyMd: '请确认',
+          stepId: 'do_plan_gate',
+          roleLabel: '主控',
+          action: { type: 'approval', requestId: 'req_do_gate' },
+          createdAt: 1000
+        }
+      ]
+    })
+    expect(hasLiveBlockingNotice(doGateRun)).toBe(true)
+    expect(findOpenBlockingNotice(doGateRun)?.id).toBe('ntc_do_1')
+    expect(hasTerminalNotice(doGateRun)).toBe(false)
+
+    const ctrl = deriveLiveNoticeControl(doGateRun, doGateRun.notices![0]!)
+    expect(ctrl.kind).toBe('approval')
+    if (ctrl.kind === 'approval') {
+      expect(ctrl.supportsNote).toBe(true)
+    }
+
+    const doneRun = makeRun({
+      status: 'completed',
+      notices: [
+        {
+          id: 'ntc_done',
+          key: 'end:completed',
+          kind: 'completion',
+          status: 'final',
+          title: '协同执行已完成并归档',
+          bodyMd: 'ok',
+          stepId: null,
+          roleLabel: null,
+          createdAt: 2000
+        }
+      ]
+    })
+    expect(hasLiveBlockingNotice(doneRun)).toBe(false)
+    expect(hasTerminalNotice(doneRun)).toBe(true)
   })
 })

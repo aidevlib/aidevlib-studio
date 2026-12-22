@@ -893,16 +893,14 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
     service.dispose()
   })
 
-  it('validates safe verify commands, inline --eco/--auto flags, effort calibration, and token usage merging', () => {
-    expect(extractInlineTeamFlags('/team --auto --eco 修复按钮对齐')).toEqual({
+  it('validates safe verify commands, inline --auto/--confirm flags (ignoring removed --eco/--max), and token usage merging', () => {
+    expect(extractInlineTeamFlags('/team --auto 修复按钮对齐')).toEqual({
       cleanedPrompt: '修复按钮对齐',
-      executionMode: 'auto',
-      costProfile: 'eco'
+      executionMode: 'auto'
     })
-    expect(extractInlineTeamFlags('/team --max --confirm 重构底层引擎')).toEqual({
+    expect(extractInlineTeamFlags('/team --confirm 重构底层引擎')).toEqual({
       cleanedPrompt: '重构底层引擎',
-      executionMode: 'confirm',
-      costProfile: 'max'
+      executionMode: 'confirm'
     })
 
     expect(isSafeVerifyCommand('pnpm run typecheck')).toBe(true)
@@ -922,11 +920,11 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
     expect(isSafeVerifyCommand('rm -rf /')).toBe(false)
     expect(isSafeVerifyCommand('pnpm test && curl https://evil.test')).toBe(false)
 
-    expect(resolveEffortForCostProfile('eco', 'high', 'implementer', 'S')).toBe('low')
+    expect(resolveEffortForCostProfile('eco', 'high', 'implementer', 'S')).toBe('high')
     expect(resolveEffortForCostProfile('eco', 'high', 'coordinator', 'S')).toBe('high')
     expect(resolveEffortForCostProfile('eco', 'xhigh', 'coordinator', 'S')).toBe('xhigh')
     expect(resolveEffortForCostProfile('balanced', 'high', 'implementer', 'M')).toBe('high')
-    expect(resolveEffortForCostProfile('balanced', null, 'implementer', 'M')).toBe('medium')
+    expect(resolveEffortForCostProfile('balanced', null, 'implementer', 'M')).toBe('high')
     expect(resolveEffortForCostProfile('max', 'high', 'implementer', 'L')).toBe('high')
 
     const u1 = mergeTokenUsage(undefined, {
@@ -986,7 +984,7 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
       onWorkEvent: (e) => workEvents.push(e)
     })
 
-    // Enable Eco + Auto + 0-token gate + soft token budget
+    // Enable Auto + 0-token gate + soft token budget (legacy 'eco' normalizes to 'balanced')
     const savedSettings = service.updateTeamProjectSettings({
       projectId: 'proj_1',
       defaultExecutionMode: 'auto',
@@ -994,7 +992,7 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
       enableDeterministicGate: true,
       tokenBudgetSoftLimit: 200_000
     })
-    expect(savedSettings.costProfile).toBe('eco')
+    expect(savedSettings.costProfile).toBe('balanced')
     expect(savedSettings.enableDeterministicGate).toBe(true)
     expect(savedSettings.tokenBudgetSoftLimit).toBe(200_000)
 
@@ -1058,11 +1056,11 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
     })
     await new Promise((r) => setTimeout(r, 40))
 
-    // Verify blueprint saved, eco effort applied ('low'), and Kanban transitioned to 'in_progress'
+    // Verify blueprint saved, user-configured effort honored ('high', no Eco downgrade), and Kanban transitioned to 'in_progress'
     const runRunning = service.getTeamRun(initialRun.id)!
     expect(runRunning.complexity).toBe('S')
     expect(runRunning.sharedContextPack).toContain('src/main/export.ts')
-    expect(runRunning.steps[0]?.effort).toBe('low')
+    expect(runRunning.steps[0]?.effort).toBe('high')
     expect(harness.workItems.get(runRunning.workItemId!)?.status).toBe('in_progress')
 
     const implStep = runRunning.steps.find((s) => s.id === 's_impl')!
@@ -1093,7 +1091,7 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
     expect(implTurn2.threadId).toBe(implThreadId)
     expect(implTurn2.text).toContain('error TS2322')
 
-    // 4. Round 2 fixes TS error -> 0-token gate PASSES -> under Eco mode, routine AI verifier is skipped (0 extra tokens!) -> completes cleanly!
+    // 4. Round 2 fixes TS error -> 0-token gate PASSES -> Eco skip is removed, so AI verifier IS woken normally!
     harness.setTranscriptReply(implThreadId, '[done] 已修正 TS2322 类型问题')
     harness.emitEvent({
       type: 'turn.completed',
@@ -1105,22 +1103,37 @@ describe('TeamOrchestratorService & TeamCollabStore', () => {
     })
     await new Promise((r) => setTimeout(r, 40))
 
-    const completed = service.getTeamRun(initialRun.id)!
+    const afterGatePass = service.getTeamRun(initialRun.id)!
     expect(commandRunner).toHaveBeenCalledTimes(2)
+    expect(afterGatePass.gateChecksSavedAiTurns).toBe(1)
+    const qaStep = afterGatePass.steps.find((s) => s.id === 's_qa')!
+    expect(qaStep.threadId).toBeTruthy()
+    const qaTurn = harness.sentTurns.find((t) => t.threadId === qaStep.threadId)!
+    harness.setTranscriptReply(qaStep.threadId!, '[done] 验收通过')
+    harness.emitEvent({
+      type: 'turn.completed',
+      threadId: qaStep.threadId!,
+      turnId: qaTurn.turnId,
+      status: 'completed',
+      durationMs: 60,
+      usage: { inputTokens: 1000, outputTokens: 200, cachedInputTokens: 0 }
+    })
+    await new Promise((r) => setTimeout(r, 40))
+
+    const completed = service.getTeamRun(initialRun.id)!
     expect(completed.status).toBe('completed')
-    expect(completed.gateChecksSavedAiTurns).toBe(2)
-    expect(completed.steps.find((s) => s.id === 's_qa')?.threadId).toBeNull()
+    expect(completed.gateChecksSavedAiTurns).toBe(1)
     expect(completed.totalUsage).toEqual({
-      inputTokens: 14200,
-      outputTokens: 1300,
+      inputTokens: 15200,
+      outputTokens: 1500,
       cachedInputTokens: 7000,
-      totalTokens: 15500,
-      turns: 3
+      totalTokens: 16700,
+      turns: 4
     })
     expect(harness.workItems.get(completed.workItemId!)?.status).toBe('done')
     const logs = service.listProjectChangeLogs('proj_1')
-    expect(logs[0]?.totalUsage?.totalTokens).toBe(15500)
-    expect(logs[0]?.costProfile).toBe('eco')
+    expect(logs[0]?.totalUsage?.totalTokens).toBe(16700)
+    expect(logs[0]?.costProfile).toBe('balanced')
 
     service.dispose()
   })

@@ -10,7 +10,6 @@ import {
   FolderKanban,
   Hand,
   Kanban,
-  Leaf,
   Loader2,
   MessageSquareText,
   Play,
@@ -41,11 +40,11 @@ import {
   formatDurationShort,
   formatShortModel,
   formatTokenCount,
-  TEAM_COST_PROFILE_META,
   TEAM_EXECUTION_MODE_META,
   TEAM_RUN_STATUS_META,
   WORK_ITEM_KIND_TEAM_META
 } from './team-constants'
+import { findOpenBlockingNotice, scrollToTeamNotice } from './team-notice-logic'
 import { useTeamRunActions } from './use-team-run-actions'
 
 interface TeamPlanCardProps {
@@ -99,6 +98,7 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
   }, [isLiveRunning])
 
   const statusMeta = TEAM_RUN_STATUS_META[run.status]
+  const openBlockingNotice = findOpenBlockingNotice(run)
   const guidedPhaseSteps = run.flowKind === 'guided_plan' ? buildGuidedPhaseSteps(run) : []
   const guidedTestPolicyBadge = getGuidedTestPolicyBadge(run)
   const kindMeta = WORK_ITEM_KIND_TEAM_META[run.kind]
@@ -179,7 +179,10 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="inline-flex items-center gap-1 rounded-md bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--text-primary)]">
               <Users className="size-3 text-[var(--text-secondary)]" />
-              {run.flowKind === 'guided_plan' ? '/dev' : '/team'}
+              {run.workflowMode === 'do' ||
+              (run.flowKind === 'guided_plan' && run.executionMode === 'confirm')
+                ? '/do'
+                : '/team'}
             </span>
             <span className={cn('rounded-md px-1.5 py-0.5 text-[11px] font-medium', kindMeta.pillClass)}>
               {kindMeta.label}
@@ -204,17 +207,6 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
               >
                 <Zap className="size-3" />
                 {TEAM_EXECUTION_MODE_META.auto.shortLabel}
-              </span>
-            )}
-            {run.costProfile && run.costProfile !== 'balanced' && (
-              <span
-                className={cn(
-                  'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium',
-                  TEAM_COST_PROFILE_META[run.costProfile].pillClass
-                )}
-              >
-                {run.costProfile === 'eco' && <Leaf className="size-3" />}
-                {TEAM_COST_PROFILE_META[run.costProfile].shortLabel}
               </span>
             )}
             {run.complexity && (
@@ -296,8 +288,29 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
         </div>
       </div>
 
-      {/* Inline Runtime CLI Approval Gate (borderless full-bleed semantic tint) */}
-      {run.pendingApproval && (
+      {/* Deduped read-only pointer when TeamNoticeRow owns the live blocking control */}
+      {openBlockingNotice && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-whisper)] bg-amber-500/[0.06] px-4 py-2.5 text-xs dark:bg-amber-500/[0.11]">
+          <div className="flex min-w-0 flex-1 items-center gap-2 text-amber-800 dark:text-amber-200">
+            <ShieldAlert className="size-3.5 shrink-0" />
+            <span className="truncate font-medium">待处理：{openBlockingNotice.title}</span>
+          </div>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              if (!scrollToTeamNotice(openBlockingNotice.id)) {
+                openTeamRunDetail(run.id, 'plan')
+              }
+            }}
+          >
+            定位到确认卡片
+          </Button>
+        </div>
+      )}
+
+      {/* Inline Runtime CLI Approval Gate (fallback ONLY when no live TeamNoticeRow exists) */}
+      {!openBlockingNotice && run.pendingApproval && (
         <div className="border-t border-[var(--border-whisper)] bg-amber-500/[0.08] px-4 py-3 dark:bg-amber-500/[0.14]">
           <div className="flex items-start gap-2.5">
             <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
@@ -386,8 +399,8 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
         </div>
       )}
 
-      {/* Inline Explicit Manual Step Gate (borderless full-bleed semantic tint) */}
-      {!run.pendingApproval && manualWaitingStep && (
+      {/* Inline Explicit Manual Step Gate (fallback ONLY when no live TeamNoticeRow exists) */}
+      {!openBlockingNotice && !run.pendingApproval && manualWaitingStep && (
         <div className="border-t border-[var(--border-whisper)] bg-amber-500/[0.08] px-4 py-3 dark:bg-amber-500/[0.14]">
           <div className="flex items-start gap-2.5">
             <Hand className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
@@ -578,8 +591,9 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
           </div>
         )}
 
-      {/* Non-blocking Coordinator Test-Cases Parallel Prompt (/dev guided flow) */}
-      {run.flowKind === 'guided_plan' &&
+      {/* Non-blocking Coordinator Test-Cases Parallel Prompt */}
+      {!openBlockingNotice &&
+        run.flowKind === 'guided_plan' &&
         run.guidedTestCases &&
         run.pendingApproval?.kind !== 'test_cases_gate' && (
           <div

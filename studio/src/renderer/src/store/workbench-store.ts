@@ -147,6 +147,8 @@ interface WorkbenchState {
   unreadThreads: Record<string, UnreadThreadBadge>
   /** Live background tasks (e.g. subagents) of each thread's running turn; replaced on every update. */
   backgroundTasksByThread: Record<string, BackgroundTaskInfo[]>
+  /** Transient predicted next-user prompt suggestions keyed by threadId (never persisted). */
+  promptSuggestionByThread: Record<string, string>
 
   sidebarOpen: boolean
   projectsSectionOpen: boolean
@@ -302,6 +304,7 @@ interface WorkbenchState {
   clearComposerDraft: (draftKey: string) => void
   seedComposerDraft: (text: string) => void
   appendComposerAnnotatedImage: (attachment: ChatAttachment | null, noteText?: string) => void
+  clearPromptSuggestion: (threadId: string) => void
   handleEngineEvent: (event: EngineStreamEvent) => void
 }
 
@@ -767,6 +770,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   pendingQuestionThreads: {},
   unreadThreads: {},
   backgroundTasksByThread: {},
+  promptSuggestionByThread: {},
 
   sidebarOpen: true,
   projectsSectionOpen: true,
@@ -1302,12 +1306,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         delete nextApprovals[threadId]
         const nextQuestions = { ...s.pendingQuestionThreads }
         delete nextQuestions[threadId]
+        const nextSuggestions = { ...s.promptSuggestionByThread }
+        delete nextSuggestions[threadId]
         return {
           threads: nextThreads,
           turnCountByThread: nextTurnCountByThread,
           unreadThreads: nextUnread,
           pendingApprovalThreads: nextApprovals,
           pendingQuestionThreads: nextQuestions,
+          promptSuggestionByThread: nextSuggestions,
           composerDraftsByKey: nextDrafts
         }
       })
@@ -1323,12 +1330,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       delete nextApprovals[threadId]
       const nextQuestions = { ...s.pendingQuestionThreads }
       delete nextQuestions[threadId]
+      const nextSuggestions = { ...s.promptSuggestionByThread }
+      delete nextSuggestions[threadId]
       return {
         threads: nextThreads,
         turnCountByThread: nextTurnCountByThread,
         unreadThreads: nextUnread,
         pendingApprovalThreads: nextApprovals,
         pendingQuestionThreads: nextQuestions,
+        promptSuggestionByThread: nextSuggestions,
         composerDraftsByKey: nextDrafts,
         activeThreadId: sibling?.id ?? null,
         activeTurns: []
@@ -2238,6 +2248,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     })
   },
 
+  clearPromptSuggestion: (threadId) => {
+    set((s) => {
+      if (!(threadId in s.promptSuggestionByThread)) return s
+      const next = { ...s.promptSuggestionByThread }
+      delete next[threadId]
+      return { promptSuggestionByThread: next }
+    })
+  },
+
   handleEngineEvent: (event) => {
     const state = get()
 
@@ -2300,10 +2319,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                 Object.entries(s.unreadThreads).filter(([id]) => id !== event.threadId)
               )
             : s.unreadThreads
+          const nextSuggestions = s.promptSuggestionByThread[event.threadId]
+            ? Object.fromEntries(
+                Object.entries(s.promptSuggestionByThread).filter(([id]) => id !== event.threadId)
+              )
+            : s.promptSuggestionByThread
           return {
             runningThreads: { ...s.runningThreads, [event.threadId]: true },
             turnPhaseByThread: { ...s.turnPhaseByThread, [event.threadId]: 'connecting' },
             unreadThreads: nextUnread,
+            promptSuggestionByThread: nextSuggestions,
             ...(nextActivity
               ? {
                   threadLiveActivity: {
@@ -2538,6 +2563,25 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         return
       }
 
+      case 'thread.prompt_suggestion': {
+        const trimmed = event.suggestion?.trim() || null
+        set((s) => {
+          if (!trimmed) {
+            if (!(event.threadId in s.promptSuggestionByThread)) return s
+            const next = { ...s.promptSuggestionByThread }
+            delete next[event.threadId]
+            return { promptSuggestionByThread: next }
+          }
+          return {
+            promptSuggestionByThread: {
+              ...s.promptSuggestionByThread,
+              [event.threadId]: trimmed
+            }
+          }
+        })
+        return
+      }
+
       case 'thread.context_cleared': {
         set((s) => {
           const isCurrent = s.activeThreadId === event.threadId
@@ -2550,7 +2594,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           const nextCount = isCurrent
             ? nextActiveTurns.length
             : (s.turnCountByThread[event.threadId] ?? 0) + 1
+          const nextSuggestions = s.promptSuggestionByThread[event.threadId]
+            ? Object.fromEntries(
+                Object.entries(s.promptSuggestionByThread).filter(([id]) => id !== event.threadId)
+              )
+            : s.promptSuggestionByThread
           return {
+            promptSuggestionByThread: nextSuggestions,
             turnCountByThread: {
               ...s.turnCountByThread,
               [event.threadId]: nextCount
