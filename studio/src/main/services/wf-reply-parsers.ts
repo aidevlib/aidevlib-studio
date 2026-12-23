@@ -155,6 +155,25 @@ export function stripWfColdReadVerdictLine(markdown: string): string {
   return lines.join('\n').trim()
 }
 
+const COLD_READ_TRUNCATION_SUFFIX = '\n\n（报告过长，已截断）'
+
+/**
+ * Keeps the cold-read report within `max` chars for the coordinator prompt.
+ * Returns as-is when within budget; otherwise drops `## 理解` first before truncating.
+ */
+export function trimWfColdReadReport(text: string, max = 20_000): string {
+  if (text.length <= max) return text
+  const withoutUnderstanding = text
+    .replace(/(?:^|\n)##\s*理解[^\n]*\n[\s\S]*?(?=\n##\s|$)/, '\n')
+    .replace(/^\n+/, '')
+  if (withoutUnderstanding.length <= max) return withoutUnderstanding
+  if (max <= COLD_READ_TRUNCATION_SUFFIX.length) {
+    return withoutUnderstanding.slice(0, max)
+  }
+  const keep = max - COLD_READ_TRUNCATION_SUFFIX.length
+  return `${withoutUnderstanding.slice(0, keep)}${COLD_READ_TRUNCATION_SUFFIX}`
+}
+
 const NON_TASK_SECTION_RE = /不做|风险|out of scope|non-goal|冒烟|smoke|验收|验证|verification/i
 const TOP_LEVEL_UNCHECKED_RE = /^[-*+]\s+\[\s*\/?\s*\]\s+(.+)$/
 

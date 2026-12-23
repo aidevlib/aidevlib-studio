@@ -9,7 +9,7 @@ import {
   pickConclusionDirective,
   TeamOrchestratorService
 } from '../services/team-orchestrator-service'
-import { classifyWfPlanReply } from '../services/wf-reply-parsers'
+import { classifyWfPlanReply, trimWfColdReadReport } from '../services/wf-reply-parsers'
 import {
   cleanupTempDirs,
   createMockEngine,
@@ -77,6 +77,25 @@ describe('classifyWfPlanReply (T3.5)', () => {
     })
 
     expect(classifyWfPlanReply(fullPrev)).toEqual({ kind: 'plan' })
+  })
+})
+
+describe('trimWfColdReadReport (T3.1)', () => {
+  it('keeps reports within budget unchanged and drops ## 理解 before truncating oversized reports', () => {
+    const short = '## 理解\n内容\n## 疑问与风险\n1. 问题A\n## 结论\n需修正计划'
+    expect(trimWfColdReadReport(short, 20_000)).toBe(short)
+
+    const longUnderstanding = '理解'.repeat(6000)
+    const report = `## 理解\n${longUnderstanding}\n## 疑问与风险\n${'疑问'.repeat(200)}最后一个关键问题\n## 结论\n需修正计划`
+    const trimmed = trimWfColdReadReport(report, 1000)
+    expect(trimmed).not.toContain('## 理解')
+    expect(trimmed).toContain('最后一个关键问题')
+    expect(trimmed.length).toBeLessThanOrEqual(1000)
+
+    const huge = `## 理解\n简短\n## 疑问与风险\n${'X'.repeat(25_000)}`
+    const hardTruncated = trimWfColdReadReport(huge, 20_000)
+    expect(hardTruncated.length).toBeLessThanOrEqual(20_000)
+    expect(hardTruncated.endsWith('（报告过长，已截断）')).toBe(true)
   })
 })
 

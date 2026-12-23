@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -77,6 +77,7 @@ import type {
   StartTriadAutopilotInput,
   StartWorkflowRunInput,
   SwitchTeamStepModelInput,
+  TeamAdoptedPlan,
   TeamBoardMessage,
   TeamCapabilityTag,
   TeamCostProfile,
@@ -161,6 +162,7 @@ import {
   wrapGuidedRequirementsSpecMarkdown,
   writeGuidedPlanFile
 } from './guided-plan-helper'
+import { locateExistingPlan } from './plan-file-locator'
 import {
   allocateTempPlanPaths,
   buildPlanSummaryCardContent,
@@ -193,7 +195,8 @@ import {
   listUncheckedPlanTasks,
   parseWfColdReadVerdict,
   parseWfFailedTestItems,
-  stripWfColdReadVerdictLine
+  stripWfColdReadVerdictLine,
+  trimWfColdReadReport
 } from './wf-reply-parsers'
 
 const TEAM_BOARD_MENTION_RE =
@@ -2572,6 +2575,7 @@ export class TeamOrchestratorService {
   private readonly now: () => number
   private readonly bootAt: number
   private disposed = false
+  private suppressWorkspaceRelease = false
 
   private readonly activeThreads = new Map<string, ActiveThreadTrack>()
   /** Turn IDs already finalized via `turn.replySettled`, preventing duplicate processing on subsequent `turn.completed`. */
@@ -2981,7 +2985,75 @@ export class TeamOrchestratorService {
     return { workItem, changeLog }
   }
 
+  private isRunActive(run: TeamRunRecord): boolean {
+    return (
+      run.status === 'planning' ||
+      run.status === 'running' ||
+      run.status === 'awaiting_approval' ||
+      run.status === 'awaiting_manual'
+    )
+  }
+
+  /** 已经开始写代码且尚未结束（包括暂停中）。规划、冷读和排队等待的任务不算。 */
+  private isWorkspaceWriter(run: TeamRunRecord): boolean {
+    if (!this.isRunActive(run) || run.status === 'planning') return false
+    if (run.workflowMode) {
+      const cp = run.wfCheckpoint
+      if (!cp || cp.pauseReason === 'workspace_busy') return false
+      return (
+        cp.phase === 'wf_impl' ||
+        cp.phase === 'wf_test_plan' ||
+        cp.phase === 'wf_test_verify' ||
+        cp.phase === 'wf_review'
+      )
+    }
+    if (run.flowKind === 'guided_plan') {
+      return run.guidedPhase === 'implementing' || run.guidedPhase === 'testing'
+    }
+    return run.steps.some((s) => s.startedAt !== null)
+  }
+
+  /** 按工程根目录比较，同一目录登记成两个工程也能识别。 */
+  private findWorkspaceWriter(projectId: string, excludeRunId?: string): TeamRunRecord | null {
+    const root = this.engine.getProject(projectId)?.rootPath
+    if (!root) return null
+    return (
+      this.store
+        .listRuns()
+        .find(
+          (r) =>
+            r.id !== excludeRunId &&
+            this.engine.getProject(r.projectId)?.rootPath === root &&
+            this.isWorkspaceWriter(r)
+        ) ?? null
+    )
+  }
+
+  private assertCanStartRun(
+    projectId: string,
+    sourceThreadId: string | null | undefined,
+    writes: boolean
+  ): void {
+    if (sourceThreadId) {
+      const activeInThread = this.store
+        .listRuns()
+        .find((r) => r.sourceThreadId === sourceThreadId && this.isRunActive(r))
+      if (activeInThread) {
+        throw new Error(
+          `当前对话已有任务「${activeInThread.title}」未结束，请先在它的卡片上处理或停止`
+        )
+      }
+    }
+    if (writes) {
+      const writer = this.findWorkspaceWriter(projectId)
+      if (writer) {
+        throw new Error(`「${writer.title}」正在本工程写代码，请等它结束或先停止它`)
+      }
+    }
+  }
+
   async startTeamPlanning(input: StartTeamPlanningInput): Promise<TeamRunRecord> {
+    this.assertCanStartRun(input.projectId, input.sourceThreadId, false)
     const project = this.engine.getProject(input.projectId)
     if (!project) {
       throw new Error(`未找到目标工程（${input.projectId}）`)
@@ -3210,6 +3282,7 @@ export class TeamOrchestratorService {
    * without spending a planning LLM round.
    */
   async startTriadAutopilot(input: StartTriadAutopilotInput): Promise<TeamRunRecord> {
+    this.assertCanStartRun(input.projectId, null, true)
     const project = this.engine.getProject(input.projectId)
     if (!project) {
       throw new Error(`未找到目标工程（${input.projectId}）`)
@@ -3661,6 +3734,11 @@ export class TeamOrchestratorService {
           : existing
       await this.resumeWfFromCheckpoint(targetRun, undefined, { relaunchFailedTestPlan: true })
       return this.store.getRun(existing.id) ?? targetRun
+    }
+
+    const writer = this.findWorkspaceWriter(existing.projectId, existing.id)
+    if (writer) {
+      throw new Error(`「${writer.title}」正在本工程写代码，请等它结束或先停止它`)
     }
 
     const project = this.engine.getProject(existing.projectId)
@@ -4967,10 +5045,11 @@ export class TeamOrchestratorService {
     const raw = this.store.getProjectSettings(run.projectId).leadPostEditInstruction
     if (!raw) return ''
     const b = run.triadBundle
+    const adopted = run.adoptedPlan
     const text = raw
-      .replaceAll('{specPath}', b?.specPath ?? '')
-      .replaceAll('{implPath}', b?.implPath ?? '')
-      .replaceAll('{acceptPath}', b?.acceptPath ?? '')
+      .replaceAll('{specPath}', b?.specPath ?? adopted?.designPath ?? '')
+      .replaceAll('{implPath}', b?.implPath ?? adopted?.implPath ?? '')
+      .replaceAll('{acceptPath}', b?.acceptPath ?? adopted?.acceptPath ?? '')
     return `[项目附加要求] ${text}`
   }
 
@@ -6170,6 +6249,17 @@ export class TeamOrchestratorService {
     this.emitRun(updated)
 
     if (isAuto) {
+      const writer = this.findWorkspaceWriter(updated.projectId, updated.id)
+      if (writer) {
+        const parked = this.store.saveRun({
+          ...updated,
+          status: 'awaiting_run',
+          pendingApproval: null,
+          error: `「${writer.title}」正在写代码，结束后请点「启动执行」`
+        })
+        this.emitRun(parked)
+        return
+      }
       await this.approveAndRunTeamPlan(updated.id)
     }
   }
@@ -9838,6 +9928,13 @@ export class TeamOrchestratorService {
   private emitRun(run: TeamRunRecord): void {
     this.onTeamEvent({ type: 'team.run_updated', run })
     this.notifyAttention(run)
+    if (run.status === 'completed' || run.status === 'cancelled' || run.status === 'failed') {
+      const projectId = run.projectId
+      queueMicrotask(() => {
+        if (this.disposed || this.suppressWorkspaceRelease) return
+        void this.resumeWorkspaceWaiters(projectId)
+      })
+    }
   }
 
   /** D17 + Source-Thread Reporting: reconcile persistent notices, fire callbacks, and schedule advice. */
@@ -9888,7 +9985,8 @@ export class TeamOrchestratorService {
   }
 
   private resolveAcceptCases(run: TeamRunRecord): ParsedAcceptanceCase[] | undefined {
-    const acceptPath = run.triadBundle?.acceptPath ?? run.guidedBundle?.acceptPath
+    const acceptPath =
+      run.triadBundle?.acceptPath ?? run.guidedBundle?.acceptPath ?? run.adoptedPlan?.acceptPath
     if (!acceptPath) return undefined
     const project = this.engine.getProject(run.projectId)
     if (!project) return undefined
@@ -10120,6 +10218,7 @@ export class TeamOrchestratorService {
    * pauses in `awaiting_run` for user verification before implementation begins.
    */
   async startGuidedDev(input: StartGuidedDevInput): Promise<TeamRunRecord> {
+    this.assertCanStartRun(input.projectId, input.sourceThreadId, false)
     const project = this.engine.getProject(input.projectId)
     if (!project) {
       throw new Error(`未找到目标工程（${input.projectId}）`)
@@ -11220,6 +11319,7 @@ export class TeamOrchestratorService {
    * to author test cases in parallel.
    */
   async startGuidedPlanRun(input: StartGuidedPlanRunInput): Promise<TeamRunRecord> {
+    this.assertCanStartRun(input.projectId, input.sourceThreadId, true)
     const project = this.engine.getProject(input.projectId)
     if (!project) {
       throw new Error(`未找到目标工程（${input.projectId}）`)
@@ -12848,6 +12948,18 @@ export class TeamOrchestratorService {
     run: TeamRunRecord,
     testCommands: readonly string[] = []
   ): Promise<TeamRunRecord> {
+    const writer = this.findWorkspaceWriter(run.projectId, run.id)
+    if (writer) {
+      const latest = this.store.getRun(run.id) ?? run
+      const parked = this.store.saveRun({
+        ...latest,
+        status: 'awaiting_run',
+        pendingApproval: null,
+        error: `「${writer.title}」正在写代码，结束后请点「启动执行」`
+      })
+      this.emitRun(parked)
+      return parked
+    }
     const running = this.store.saveRun({
       ...run,
       status: 'running',
@@ -14022,40 +14134,6 @@ export class TeamOrchestratorService {
   // Unified `/do` (collaborative) & `/team` (autonomous) Pipeline (Batch 2026-12-22)
   // ---------------------------------------------------------------------------
 
-  private async tryReadReferencedPlanFile(
-    projectRoot: string,
-    transcriptTurns: ThreadTranscript['turns'],
-    promptText: string
-  ): Promise<{ path: string; content: string } | null> {
-    const candidates: string[] = []
-    const textPool = [
-      promptText,
-      ...transcriptTurns
-        .slice(-6)
-        .map((t) => `${t.userText ?? ''}\n${selectRawPlanMarkdownFromTurn(t)}`)
-    ].join('\n')
-    const re = /(?:^|[\s`"'(\[（【])((?:\.\/)?(?:\.coding\/(?:plans|temp\/impl-plan)|docs\/plans|plans)\/[A-Za-z0-9._\u4e00-\u9fa5/-]+\.md)(?=$|[\s`"')\]）】.,，。;；:：])/gi
-    for (const m of textPool.matchAll(re)) {
-      const rel = (m[1] ?? '').trim().replace(/^\.\//, '')
-      if (rel && !rel.endsWith('.context.md') && !rel.endsWith('.test.md')) {
-        candidates.push(rel)
-      }
-    }
-    for (let i = candidates.length - 1; i >= 0; i -= 1) {
-      const rel = candidates[i]!
-      try {
-        const abs = resolveInRepo(projectRoot, rel)
-        const content = await readFile(abs, 'utf8')
-        if (content.trim().length > 20) {
-          return { path: rel, content }
-        }
-      } catch {
-        // Ignore missing/outside-repo paths
-      }
-    }
-    return null
-  }
-
   private resolveWfRolePair(
     projectId: string,
     input: {
@@ -14312,6 +14390,7 @@ export class TeamOrchestratorService {
   }
 
   async startWorkflowRun(input: StartWorkflowRunInput): Promise<TeamRunRecord> {
+    this.assertCanStartRun(input.projectId, input.sourceThreadId, false)
     const project = this.engine.getProject(input.projectId)
     if (!project) {
       throw new Error(`未找到目标工程（${input.projectId}）`)
@@ -14330,13 +14409,47 @@ export class TeamOrchestratorService {
     const projectSettings = this.store.getProjectSettings(project.id)
     const testPolicyRequest = input.testPolicy ?? 'auto'
 
-    // Check existing plan: either explicit markdown file referenced or native plan in transcript
-    const referencedPlanFile =
+    // Check existing plan: three-file bundle, single plan file, or native/inline plan in transcript
+    const located =
       input.flow === 'from_req'
-        ? null
-        : await this.tryReadReferencedPlanFile(project.rootPath, turns, promptText)
-    const flowResolution = resolveGuidedFlow(turns, { forced: input.flow })
-    const hasNativePlan = !referencedPlanFile && flowResolution.flow === 'from_plan'
+        ? ({ kind: 'none' } as const)
+        : await locateExistingPlan({
+            projectRoot: project.rootPath,
+            turns,
+            promptText,
+            sourceTurnId: input.sourceTurnId
+          })
+
+    if (located.kind === 'missing') {
+      throw new Error(
+        `找不到计划文件：${located.paths.join('、')}。请检查路径；如果要重新规划，请加 --from-req`
+      )
+    }
+    if (located.kind === 'ambiguous') {
+      throw new Error(
+        `找到多份计划：${located.paths.join('、')}。请用 /${mode} <计划路径> 指定一份，或加 --from-req 重新规划`
+      )
+    }
+    if (located.kind === 'completed') {
+      throw new Error(`计划 ${located.path} 的任务已全部完成，无需再次执行`)
+    }
+
+    const adoptedPlan: TeamAdoptedPlan | null =
+      located.kind === 'bundle'
+        ? {
+            designPath: located.bundle.designPath,
+            implPath: located.bundle.implPath,
+            acceptPath: located.bundle.acceptPath,
+            needsLeadCheck: located.discussedAfter
+          }
+        : null
+    const referencedPlanFile =
+      located.kind === 'single' ? { path: located.path, content: located.content } : null
+    const flowResolution =
+      located.kind === 'inline' || located.kind === 'none'
+        ? resolveGuidedFlow(turns, { forced: input.flow, sourceTurnId: input.sourceTurnId })
+        : { flow: 'from_plan' as const, reason: '采用已有计划文件' }
+    const hasNativePlan = !adoptedPlan && !referencedPlanFile && flowResolution.flow === 'from_plan'
     const conversationDigest = transcript
       ? extractConversationRequirementsDigest(
           turns,
@@ -14346,13 +14459,16 @@ export class TeamOrchestratorService {
         )
       : ''
 
-    if (!referencedPlanFile && !hasNativePlan && !conversationDigest && !promptText) {
+    if (!adoptedPlan && !referencedPlanFile && !hasNativePlan && !conversationDigest && !promptText) {
       throw new Error(
         `当前对话尚无需求内容；请先讨论需求后再发 /${mode}，或直接输入 /${mode} <任务描述>`
       )
     }
 
-    let existingPlanMd: string | null = referencedPlanFile?.content ?? null
+    let existingPlanMd: string | null =
+      located.kind === 'bundle'
+        ? located.implMarkdown
+        : referencedPlanFile?.content ?? null
     if (!existingPlanMd && hasNativePlan) {
       const planTurn = flowResolution.planTurnId
         ? turns.find((t) => t.id === flowResolution.planTurnId)
@@ -14372,8 +14488,18 @@ export class TeamOrchestratorService {
       existingPlanMd ?? promptText,
       combinedRequirements || promptText
     )
-    const title = meta.title || summarizePromptAsTitle(promptText || transcript?.thread.title || '协同任务')
+    const title =
+      (located.kind === 'bundle' ? located.title : '') ||
+      meta.title ||
+      summarizePromptAsTitle(promptText || transcript?.thread.title || '协同任务')
     const tempPaths = await allocateTempPlanPaths(project.rootPath, meta.slug || title)
+    const tempPlanPaths: TeamTempPlanPaths = {
+      slug: tempPaths.slug,
+      implPath: adoptedPlan ? adoptedPlan.implPath : tempPaths.implPath,
+      testPath: adoptedPlan?.acceptPath ?? tempPaths.testPath,
+      contextPath: tempPaths.contextPath,
+      diffPath: tempPaths.diffPath ?? null
+    }
     const baseCommit = await this.gitService.getHeadCommit(project.rootPath).catch(() => null)
     const now = this.now()
     const runId = `team_${randomUUID().slice(0, 10)}`
@@ -14390,18 +14516,10 @@ export class TeamOrchestratorService {
         teamRunId: runId,
         source: mode === 'do' ? 'slash_do' : 'slash_team',
         workflowMode: mode,
-        tempImplPlanPath: tempPaths.implPath
+        tempImplPlanPath: tempPlanPaths.implPath
       })
     })
     this.onWorkEvent({ type: 'workItem.updated', projectId: project.id, workItem: createdWi })
-
-    const tempPlanPaths: TeamTempPlanPaths = {
-      slug: tempPaths.slug,
-      implPath: tempPaths.implPath,
-      testPath: tempPaths.testPath,
-      contextPath: tempPaths.contextPath,
-      diffPath: tempPaths.diffPath ?? null
-    }
 
     let run: TeamRunRecord = {
       id: runId,
@@ -14416,6 +14534,7 @@ export class TeamOrchestratorService {
       costProfile: 'balanced',
       workflowMode: mode,
       tempPlanPaths,
+      adoptedPlan,
       flowKind: 'guided_plan',
       guidedFlow: existingPlanMd ? 'from_plan' : 'from_req',
       guidedPhase: 'planning',
@@ -14439,9 +14558,11 @@ export class TeamOrchestratorService {
       reviewRoundCount: 0,
       userPrompt: combinedRequirements || title,
       title,
-      summary: existingPlanMd
-        ? `已采用已有计划并写入临时文件 \`${tempPaths.implPath}\``
-        : '正在当前对话以 Plan 模式生成临时实施计划…',
+      summary: adoptedPlan
+        ? `已采用现有计划 \`${adoptedPlan.implPath}\`，不再重新生成`
+        : existingPlanMd
+          ? `已采用已有计划并写入临时文件 \`${tempPaths.implPath}\``
+          : '正在当前对话以 Plan 模式生成临时实施计划…',
       kind: meta.kind,
       priority: meta.priority,
       status: 'planning',
@@ -14458,6 +14579,38 @@ export class TeamOrchestratorService {
       startedAt: mode === 'team' ? now : null,
       completedAt: null,
       updatedAt: now
+    }
+
+    if (adoptedPlan && located.kind === 'bundle') {
+      const built = this.buildWfPlan(located.implMarkdown, { title, slug: tempPaths.slug }, 1)
+      const progress = located.progress
+      const summaryMsg = this.makeBoardMessage(run, {
+        fromRole: '主控规划',
+        toRole: mode === 'do' ? '用户' : '协同编排器',
+        provider: coordinator.provider,
+        modelId: coordinator.modelId,
+        kind: 'plan',
+        content: buildPlanSummaryCardContent({
+          prefixTag: `[/${mode} · 采用已有计划]`,
+          planLabel: '实施计划',
+          title,
+          implPath: adoptedPlan.implPath,
+          doneTasks: progress.done,
+          totalTasks: Math.max(progress.total, built.tasks.length),
+          summaryLines: built.tasks.slice(0, 4).map((t) => t.title)
+        }),
+        artifactFiles: [adoptedPlan.implPath]
+      })
+      run = this.store.saveRun({
+        ...run,
+        title,
+        guidedPlanMarkdown: located.implMarkdown,
+        complexity: built.tasks.length >= 6 ? 'L' : built.tasks.length >= 3 ? 'M' : 'S',
+        boardMessages: [summaryMsg]
+      })
+      this.syncLinkedWorkItem(run)
+      this.emitRun(run)
+      return this.enterWfGateOrFreeze(run)
     }
 
     if (existingPlanMd) {
@@ -14543,6 +14696,13 @@ export class TeamOrchestratorService {
         { id: 'wf_resume', label: '重新编写测试计划', kind: 'allow_once', recommended: true },
         { id: 'wf_accept', label: '跳过测试直接评审', kind: 'allow_once' },
         { id: 'wf_stop', label: '停止任务', kind: 'reject_once' }
+      ]
+    }
+    if (reason === 'workspace_busy') {
+      return [
+        { id: 'wf_resume', label: '重新检查并开始', kind: 'allow_once', recommended: true },
+        { id: 'wf_takeover', label: '停掉对方并开始', kind: 'manual' },
+        { id: 'wf_stop', label: '停止本任务', kind: 'reject_once' }
       ]
     }
     return [
@@ -14863,6 +15023,49 @@ export class TeamOrchestratorService {
       return true
     }
 
+    if (input.optionId === 'wf_takeover') {
+      const writer = this.findWorkspaceWriter(latest.projectId, latest.id)
+      const cleared = this.store.saveRun({
+        ...latest,
+        status: 'running',
+        pendingApproval: null,
+        error: null,
+        wfCheckpoint: latest.wfCheckpoint
+          ? { ...latest.wfCheckpoint, pauseReason: null, busyRunId: null }
+          : null,
+        notices: stampNotices(latest.notices),
+        boardMessages: [
+          ...latest.boardMessages,
+          this.makeBoardMessage(latest, {
+            fromRole: '用户',
+            toRole: '协同编排器',
+            kind: 'update',
+            content: `[接管执行] ${resolutionText}`
+          })
+        ]
+      })
+      this.syncLinkedWorkItem(cleared)
+      this.emitRun(cleared)
+      if (writer) {
+        this.suppressWorkspaceRelease = true
+        try {
+          await this.cancelTeamRun(writer.id)
+        } finally {
+          this.suppressWorkspaceRelease = false
+        }
+      }
+      const takeoverNote = [
+        writer
+          ? `「${writer.title}」已停止，工作区里可能有它没做完的改动。先看 git diff，能用的保留，有冲突的说明清楚。`
+          : '',
+        note
+      ]
+        .filter(Boolean)
+        .join('\n')
+      await this.resumeWfFromCheckpoint(cleared, takeoverNote || undefined)
+      return true
+    }
+
     // Default / `wf_resume`
     const resetRounds = checkpoint?.pauseReason === 'round_limit'
     const updated = this.store.saveRun({
@@ -14902,7 +15105,10 @@ export class TeamOrchestratorService {
         checkpoint.pauseReason === 'cold_read_exhausted')
 
     const project = this.engine.getProject(latest.projectId)
-    if (project && latest.tempPlanPaths?.implPath && latest.guidedPlanMarkdown) {
+    let adoptedSnap: { implMarkdown: string; digest: string } | null = null
+    if (latest.adoptedPlan) {
+      adoptedSnap = await this.readAdoptedPlan(latest)
+    } else if (project && latest.tempPlanPaths?.implPath && latest.guidedPlanMarkdown) {
       const absImplPath = resolveInRepo(project.rootPath, latest.tempPlanPaths.implPath)
       if (!existsSync(absImplPath)) {
         await writeTempPlanFile(
@@ -14915,6 +15121,7 @@ export class TeamOrchestratorService {
 
     const resumed = this.store.saveRun({
       ...latest,
+      ...(adoptedSnap ? { guidedPlanMarkdown: adoptedSnap.implMarkdown } : {}),
       status: goingToPlan ? 'planning' : 'running',
       pendingApproval: null,
       wfQuestion: null,
@@ -14922,6 +15129,16 @@ export class TeamOrchestratorService {
     })
     this.syncLinkedWorkItem(resumed)
     this.emitRun(resumed)
+
+    if (latest.adoptedPlan && !adoptedSnap) {
+      await this.pauseWfRun(resumed.id, {
+        phase: checkpoint.phase,
+        reason: 'turn_failed',
+        title: '计划文件不存在',
+        detail: `计划文件 \`${latest.adoptedPlan.implPath}\` 不存在或缺少可执行任务清单，无法继续执行。`
+      })
+      return
+    }
 
     // Keep an undelivered earlier note (failed / stopped turn) alongside the new one
     const noteParts = [checkpoint.note?.trim() ?? '', note?.trim() ?? ''].filter(Boolean)
@@ -15186,6 +15403,45 @@ export class TeamOrchestratorService {
     const note = options.note?.trim() || previous?.note || null
     const promptText = options.promptText?.trim() || previous?.promptText || null
 
+    if (latest.adoptedPlan) {
+      const planSnap = await this.readAdoptedPlan(latest)
+      const planDigest = options.formatRetry
+        ? (previous?.planDigest ?? planSnap?.digest ?? null)
+        : (planSnap?.digest ?? null)
+      const postEditSection = this.buildLeadPostEditSection(latest)
+      const adoptedPrompt = [
+        `[/${mode} 主控修订计划 · 只可修改计划文件]`,
+        this.buildWfPlanFilesSection(latest),
+        options.formatRetry
+          ? '上一条回复没有修改计划文件。请直接按意见修改上面的计划文件，不要只在回复里描述改动。'
+          : '',
+        note ? `修改意见：\n${note}` : '请检查遗漏与风险并完善任务拆解。',
+        options.fromResume ? '同时请参考本对话里的最新消息。' : '',
+        [
+          '请按以下规则处理：',
+          '1. 直接修改上面的计划文件，不要另建副本，也不要在回复里重贴整份计划。',
+          '2. 改完后按本仓库的计划规范重新检查并冻结（仓库有对应脚本就运行它）。',
+          '3. 只允许修改计划文件和计划要求回写的文档，严禁修改业务代码。'
+        ].join('\n'),
+        postEditSection,
+        '完成后在最后单独一行输出 `[done] <改动概要>`；如有必须由用户决定的问题，请列出问题并在最后单独一行输出 `[need_input] <问题>`。'
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+      await this.sendWfTurn(latest, {
+        phase: 'wf_plan',
+        threadId: coordThreadId,
+        formatRetry: Boolean(options.formatRetry),
+        text: adoptedPrompt,
+        provider: latest.coordinatorProvider,
+        modelId: latest.coordinatorModelId,
+        effort: latest.coordinatorEffort ?? 'high',
+        executionMode: 'default',
+        checkpoint: { note, promptText, planDigest }
+      })
+      return
+    }
+
     let prompt: string
     if (options.formatRetry) {
       const reasonDesc =
@@ -15337,6 +15593,79 @@ export class TeamOrchestratorService {
       return
     }
 
+    if (usageUpdated.adoptedPlan) {
+      const planSnap = await this.readAdoptedPlan(usageUpdated)
+      if (!planSnap) {
+        this.emitRun(usageUpdated)
+        await this.pauseWfRun(usageUpdated.id, {
+          phase: 'wf_plan',
+          reason: 'invalid_plan',
+          title: '计划文件缺失或没有任务清单',
+          detail: `计划文件 \`${usageUpdated.adoptedPlan.implPath}\` 不存在或缺少可执行任务清单。`
+        })
+        return
+      }
+      const prevDigest = usageUpdated.wfCheckpoint?.planDigest ?? null
+      const digestChanged = prevDigest !== null && planSnap.digest !== prevDigest
+      if (!digestChanged) {
+        this.emitRun(usageUpdated)
+        if (!formatRetry) {
+          await this.launchWfPlanTurn(usageUpdated, { revise: true, formatRetry: true })
+          return
+        }
+        await this.pauseWfRun(usageUpdated.id, {
+          phase: 'wf_plan',
+          reason: 'invalid_plan',
+          title: '主控没有修改计划文件',
+          detail: '主控连续两次回复均未修改计划文件，已暂停等待处理。'
+        })
+        return
+      }
+      const latest = this.store.getRun(run.id) ?? usageUpdated
+      const nextRevision = (latest.guidedPlanRevisionCount ?? 0) + 1
+      const built = this.buildWfPlan(
+        planSnap.implMarkdown,
+        { title: latest.title, slug: latest.tempPlanPaths?.slug ?? 'wf-plan' },
+        nextRevision
+      )
+      const boardMsg = this.makeBoardMessage(latest, {
+        fromRole: '主控规划',
+        toRole: latest.workflowMode === 'do' ? '用户' : '协同编排器',
+        provider: latest.coordinatorProvider,
+        modelId: latest.coordinatorModelId,
+        kind: 'plan',
+        content: `计划已修订第 ${nextRevision} 版，直接更新了原文件`,
+        artifactFiles: [latest.adoptedPlan!.implPath]
+      })
+      const saved = this.store.saveRun({
+        ...latest,
+        guidedPlanMarkdown: planSnap.implMarkdown,
+        guidedPlanRevisionCount: nextRevision,
+        complexity: built.tasks.length >= 6 ? 'L' : built.tasks.length >= 3 ? 'M' : 'S',
+        boardMessages: [...latest.boardMessages, boardMsg]
+      })
+      this.syncLinkedWorkItem(saved)
+      this.emitRun(saved)
+      if (saved.frozenAt) {
+        const { implementer } = this.resolveWfRolePair(saved.projectId, {})
+        const implThreadId =
+          saved.roleThreads?.['implementer'] ??
+          saved.steps.find((s) => s.id === 'step_impl')?.threadId
+        if (implThreadId) {
+          const running = this.store.saveRun({
+            ...saved,
+            status: 'running'
+          })
+          this.syncLinkedWorkItem(running)
+          this.emitRun(running)
+          await this.launchWfColdRead(running, implThreadId, implementer, 0)
+          return
+        }
+      }
+      await this.enterWfGateOrFreeze(saved)
+      return
+    }
+
     if (classification.kind === 'invalid') {
       if (!formatRetry) {
         this.emitRun(usageUpdated)
@@ -15440,6 +15769,8 @@ export class TeamOrchestratorService {
         underspecified.titles.length > 0
           ? `\n以下任务缺少文件或做法：${underspecified.titles.slice(0, 5).join('、')}${underspecified.titles.length > 5 ? ` 等 ${underspecified.titles.length} 项` : ''}`
           : ''
+      const isAdopted = Boolean(run.adoptedPlan)
+      const hasAdoptedAccept = Boolean(run.adoptedPlan?.acceptPath)
       const approval: TeamPendingApproval = {
         requestId: `req_do_gate_${run.id}_${run.guidedPlanRevisionCount ?? 0}`,
         threadId: run.coordinatorThreadId ?? '',
@@ -15448,19 +15779,21 @@ export class TeamOrchestratorService {
         roleName: '主控规划',
         provider: run.coordinatorProvider,
         modelId: run.coordinatorModelId,
-        title: `确认临时实施计划并决定是否新增测试用例`,
-        detail: `临时计划文件：\`${implPath}\`（共 ${progress.total} 项任务）。\n确认后才会按角色配置创建实施/测试对话并交接任务上下文包。${underspecifiedLine}`,
+        title: isAdopted ? '确认实施计划' : `确认临时实施计划并决定是否新增测试用例`,
+        detail: isAdopted
+          ? `计划文件：\`${implPath}\`（共 ${progress.total} 项任务）。\n确认后才会按角色配置创建实施/测试对话并交接任务上下文包。${underspecifiedLine}`
+          : `临时计划文件：\`${implPath}\`（共 ${progress.total} 项任务）。\n确认后才会按角色配置创建实施/测试对话并交接任务上下文包。${underspecifiedLine}`,
         kind: 'do_plan_gate',
         options: [
           {
             id: 'confirm_with_tests',
-            label: '确认计划并新增测试用例',
+            label: hasAdoptedAccept ? '确认计划，按已有用例测试' : '确认计划并新增测试用例',
             kind: 'allow_once',
             recommended: recommendTests
           },
           {
             id: 'confirm_no_tests',
-            label: '确认计划（无需新增测试）',
+            label: hasAdoptedAccept ? '确认计划，不安排独立测试' : '确认计划（无需新增测试）',
             kind: 'allow_once',
             recommended: !recommendTests
           },
@@ -15634,7 +15967,8 @@ export class TeamOrchestratorService {
     }
 
     const now = this.now()
-    const startTestPlanNow = needsTest && mode === 'do'
+    const hasAdoptedAccept = Boolean(run.adoptedPlan?.acceptPath)
+    const startTestPlanNow = needsTest && mode === 'do' && !hasAdoptedAccept
     const frozenRun = this.store.saveRun({
       ...run,
       status: 'running',
@@ -15642,16 +15976,27 @@ export class TeamOrchestratorService {
       frozenAt: now,
       guidedTestPolicy: testPolicy,
       guidedTestCases: needsTest
-        ? {
-            status: startTestPlanNow ? 'writing' : 'pending',
-            threadId: testerThreadId,
-            acceptPath: run.tempPlanPaths.testPath ?? null,
-            testCasesMd: null,
-            summary: '',
-            error: null,
-            decidedAt: now,
-            completedAt: null
-          }
+        ? hasAdoptedAccept
+          ? {
+              status: 'ready',
+              threadId: testerThreadId,
+              acceptPath: run.adoptedPlan!.acceptPath,
+              testCasesMd: null,
+              summary: '使用计划自带的验收用例',
+              error: null,
+              decidedAt: now,
+              completedAt: now
+            }
+          : {
+              status: startTestPlanNow ? 'writing' : 'pending',
+              threadId: testerThreadId,
+              acceptPath: run.tempPlanPaths.testPath ?? null,
+              testCasesMd: null,
+              summary: '',
+              error: null,
+              decidedAt: now,
+              completedAt: null
+            }
         : {
             status: 'skipped',
             threadId: null,
@@ -15675,7 +16020,7 @@ export class TeamOrchestratorService {
           fromRole: '协同编排器',
           toRole: '全体协同角色',
           kind: 'plan',
-          content: `[/${mode} · 已冻结并创建角色] 任务上下文包已就绪：\`${run.tempPlanPaths.contextPath}\`（${needsTest ? (startTestPlanNow ? '将并行编写测试计划' : '待冷读通过后并行编写测试计划') : '跳过新增测试，实施后直接主控评审'}）。`,
+          content: `[/${mode} · 已冻结并创建角色] 任务上下文包已就绪：\`${run.tempPlanPaths.contextPath}\`（${needsTest ? (hasAdoptedAccept ? '使用计划自带的验收用例' : startTestPlanNow ? '将并行编写测试计划' : '待冷读通过后并行编写测试计划') : '跳过新增测试，实施后直接主控评审'}）。`,
           artifactFiles: [run.tempPlanPaths.implPath, run.tempPlanPaths.contextPath!]
         })
       ]
@@ -15726,6 +16071,47 @@ export class TeamOrchestratorService {
     await this.launchWfImplementation(latest, implThreadId, implementer, { clearFirst: true })
   }
 
+  private buildWfPlanFilesSection(run: TeamRunRecord): string {
+    const adopted = run.adoptedPlan
+    if (!adopted) return ''
+    const lines: string[] = []
+    if (adopted.designPath) lines.push(`- 设计与契约：\`${adopted.designPath}\``)
+    lines.push(`- 任务包：\`${adopted.implPath}\``)
+    if (adopted.acceptPath) lines.push(`- 验收用例：\`${adopted.acceptPath}\``)
+    lines.push('这些文件是唯一来源，不要另建副本。')
+    return lines.join('\n')
+  }
+
+  private async readAdoptedPlan(
+    run: TeamRunRecord
+  ): Promise<{ implMarkdown: string; digest: string } | null> {
+    const adopted = run.adoptedPlan
+    if (!adopted) return null
+    const project = this.engine.getProject(run.projectId)
+    if (!project) return null
+    let implMarkdown: string
+    try {
+      implMarkdown = await readFile(resolveInRepo(project.rootPath, adopted.implPath), 'utf8')
+    } catch {
+      return null
+    }
+    if (!hasExecutablePlanChecklist(implMarkdown)) return null
+    const readOptional = async (rel: string | null): Promise<string> => {
+      if (!rel) return ''
+      try {
+        return await readFile(resolveInRepo(project.rootPath, rel), 'utf8')
+      } catch {
+        return ''
+      }
+    }
+    const designContent = await readOptional(adopted.designPath)
+    const acceptContent = await readOptional(adopted.acceptPath)
+    const digest = createHash('sha1')
+      .update([designContent, implMarkdown, acceptContent].join('\0'))
+      .digest('hex')
+    return { implMarkdown, digest }
+  }
+
   private async launchWfColdRead(
     run: TeamRunRecord,
     implThreadId: string,
@@ -15737,7 +16123,9 @@ export class TeamOrchestratorService {
     const prompt = [
       `[/${run.workflowMode ?? 'team'} 冷读校验 · 只读]`,
       buildContextPackHandoffInstruction(run.tempPlanPaths.contextPath!),
-      `请先阅读临时实施计划 \`${run.tempPlanPaths.implPath}\` 及相关代码，严禁改写文件，直接用简洁 Markdown 回复（无需 JSON）：`,
+      run.adoptedPlan
+        ? `${this.buildWfPlanFilesSection(run)}\n\n请先阅读以上计划文件及相关代码，严禁改写文件，直接用简洁 Markdown 回复（无需 JSON）：`
+        : `请先阅读临时实施计划 \`${run.tempPlanPaths.implPath}\` 及相关代码，严禁改写文件，直接用简洁 Markdown 回复（无需 JSON）：`,
       userNote ? `用户答复 / 补充说明：\n${userNote}` : '',
       '不要使用交互提问工具，把疑问写在回复里。',
       '## 理解\n（简述你对改动目标与范围的理解）',
@@ -15778,7 +16166,7 @@ export class TeamOrchestratorService {
 
     const { implementer } = this.resolveWfRolePair(saved.projectId, {})
     // Fast-path: clean cold-read skips an extra coordinator round-trip!
-    if (isWfColdReadCleanPass(fullText)) {
+    if (isWfColdReadCleanPass(fullText) && !saved.adoptedPlan?.needsLeadCheck) {
       await this.startWfImplementationAfterColdRead(saved, implThreadId, implementer)
       return
     }
@@ -15789,8 +16177,51 @@ export class TeamOrchestratorService {
       return
     }
 
-    const implPath = saved.tempPlanPaths?.implPath ?? run.tempPlanPaths.implPath
     const userNote = saved.wfCheckpoint?.note?.trim() || null
+    const trimmedReport = trimWfColdReadReport(fullText)
+
+    if (saved.adoptedPlan) {
+      const planSnap = await this.readAdoptedPlan(saved)
+      const postEditSection = this.buildLeadPostEditSection(saved)
+      await this.sendWfTurn(saved, {
+        phase: 'wf_cold_read_verdict',
+        threadId: coordThreadId,
+        stepId: 'step_impl',
+        retryCount,
+        text: [
+          '[主控裁决实施端冷读回报 · 只可修改计划文件]',
+          buildContextPackHandoffInstruction(run.tempPlanPaths.contextPath!),
+          this.buildWfPlanFilesSection(saved),
+          userNote ? `用户已答复：\n${userNote}` : '',
+          `实施端冷读后回报如下：\n${trimmedReport}`,
+          [
+            '请逐条处理：',
+            '1. 对照代码判断每条疑问是否成立。',
+            '2. 成立的，直接修改上面的计划文件。不要另建副本，也不要在回复里重贴整份计划。',
+            '3. 本对话在计划写好之后又定下的内容，如果计划里没有，一并写进去。',
+            '4. 改完后按本仓库的计划规范重新检查并冻结（仓库有对应脚本就运行它）。',
+            '5. 只允许修改计划文件和计划要求回写的文档，严禁修改业务代码。'
+          ].join('\n'),
+          postEditSection,
+          [
+            '简要列出每条疑问的处理结果，最后一行只输出一个结论：',
+            '- `结论：批准实施`：计划已经清楚（包括刚改好的内容），实施端可以直接开工。',
+            '- `结论：修正计划`：本次改动了契约、任务拆分或验收用例，需要实施端再冷读一次。',
+            '如有必须由用户决定的问题，请列出问题并在最后单独一行输出 `[need_input] <问题>`。'
+          ].join('\n')
+        ]
+          .filter(Boolean)
+          .join('\n\n'),
+        provider: saved.coordinatorProvider,
+        modelId: saved.coordinatorModelId,
+        effort: saved.coordinatorEffort ?? 'high',
+        executionMode: 'default',
+        checkpoint: { note: userNote, planDigest: planSnap?.digest ?? null }
+      })
+      return
+    }
+
+    const implPath = saved.tempPlanPaths?.implPath ?? run.tempPlanPaths.implPath
     await this.sendWfTurn(saved, {
       phase: 'wf_cold_read_verdict',
       threadId: coordThreadId,
@@ -15804,7 +16235,7 @@ export class TeamOrchestratorService {
           ? [`用户已答复（请据此裁决；计划未体现时应写入修订版）：\n${userNote}`, '']
           : []),
         `实施端冷读计划 \`${implPath}\` 后回报如下：`,
-        fullText.slice(0, 3000),
+        trimmedReport,
         '',
         '请裁决并在最后一行严格只输出 `结论：批准实施` 或 `结论：修正计划`。',
         '若选择 `结论：修正计划`，必须在结论行之前附上修订后的完整 Markdown 实施计划（包含 `# 标题` 与 `- [ ] T1..Tn` 完整任务清单，不要只输出改动片段）。',
@@ -15852,6 +16283,148 @@ export class TeamOrchestratorService {
         detail: conclusion.message || fullText.slice(0, 600),
         checkpoint: { retryCount, note: null }
       })
+      return
+    }
+
+    if (usageUpdated.adoptedPlan) {
+      const verdict = parseWfColdReadVerdict(fullText)
+      const prevDigest = usageUpdated.wfCheckpoint?.planDigest ?? null
+      if (verdict === null) {
+        this.emitRun(usageUpdated)
+        if (!formatRetry) {
+          await this.sendWfTurn(usageUpdated, {
+            phase: 'wf_cold_read_verdict',
+            threadId: coordThreadId,
+            stepId: 'step_impl',
+            retryCount,
+            formatRetry: true,
+            text: [
+              '[主控冷读裁决补充结论 · 只可修改计划文件]',
+              '上一条回复缺少明确的裁决结论行。',
+              '请在最后一行严格只输出 `结论：批准实施` 或 `结论：修正计划`。'
+            ].join('\n\n'),
+            provider: usageUpdated.coordinatorProvider,
+            modelId: usageUpdated.coordinatorModelId,
+            effort: usageUpdated.coordinatorEffort ?? 'high',
+            executionMode: 'default',
+            checkpoint: { note: usageUpdated.wfCheckpoint?.note ?? null, planDigest: prevDigest }
+          })
+          return
+        }
+        await this.pauseWfRun(usageUpdated.id, {
+          phase: 'wf_cold_read_verdict',
+          reason: 'missing_conclusion',
+          title: '主控冷读裁决缺少明确结论',
+          detail: '主控连续两次裁决均未给出「结论：批准实施」或「结论：修正计划」，已暂停等待处理。',
+          checkpoint: { retryCount }
+        })
+        return
+      }
+
+      const planSnap = await this.readAdoptedPlan(usageUpdated)
+      if (!planSnap) {
+        this.emitRun(usageUpdated)
+        await this.pauseWfRun(usageUpdated.id, {
+          phase: 'wf_cold_read_verdict',
+          reason: 'invalid_plan',
+          title: '计划文件缺失或没有任务清单',
+          detail: `计划文件 \`${usageUpdated.adoptedPlan.implPath}\` 不存在或缺少可执行任务清单。`,
+          checkpoint: { retryCount }
+        })
+        return
+      }
+
+      const digestChanged = prevDigest !== null && planSnap.digest !== prevDigest
+      const latest = this.store.getRun(run.id) ?? usageUpdated
+      const clearedAdoptedPlan: TeamAdoptedPlan | null = latest.adoptedPlan
+        ? { ...latest.adoptedPlan, needsLeadCheck: false }
+        : null
+      let current: TeamRunRecord
+      if (digestChanged) {
+        const nextRevision = (latest.guidedPlanRevisionCount ?? 0) + 1
+        const built = this.buildWfPlan(
+          planSnap.implMarkdown,
+          { title: latest.title, slug: latest.tempPlanPaths?.slug ?? 'wf-plan' },
+          nextRevision
+        )
+        const boardMsg = this.makeBoardMessage(latest, {
+          fromRole: '主控规划',
+          toRole: '协同编排器',
+          provider: latest.coordinatorProvider,
+          modelId: latest.coordinatorModelId,
+          kind: 'plan',
+          content: `计划已修订第 ${nextRevision} 版，直接更新了原文件`,
+          artifactFiles: [latest.adoptedPlan!.implPath]
+        })
+        current = this.store.saveRun({
+          ...latest,
+          adoptedPlan: clearedAdoptedPlan,
+          guidedPlanMarkdown: planSnap.implMarkdown,
+          guidedPlanRevisionCount: nextRevision,
+          complexity: built.tasks.length >= 6 ? 'L' : built.tasks.length >= 3 ? 'M' : 'S',
+          boardMessages: [...latest.boardMessages, boardMsg]
+        })
+        this.syncLinkedWorkItem(current)
+      } else {
+        current = this.store.saveRun({
+          ...latest,
+          adoptedPlan: clearedAdoptedPlan
+        })
+      }
+
+      if (verdict === 'approve') {
+        this.emitRun(current)
+        await this.startWfImplementationAfterColdRead(current, implThreadId, implementer)
+        return
+      }
+
+      if (retryCount >= 2) {
+        this.emitRun(current)
+        await this.pauseWfRun(current.id, {
+          phase: 'wf_cold_read_verdict',
+          reason: 'cold_read_exhausted',
+          title: '冷读修正已达上限（2 轮）',
+          detail:
+            '连续 2 轮冷读修正后主控仍认为需要修正计划，未自动开始实施。请选择按意见修正计划、忽略疑问直接实施或停止任务。',
+          checkpoint: { retryCount }
+        })
+        return
+      }
+
+      if (!digestChanged) {
+        this.emitRun(current)
+        if (!formatRetry) {
+          await this.sendWfTurn(current, {
+            phase: 'wf_cold_read_verdict',
+            threadId: coordThreadId,
+            stepId: 'step_impl',
+            retryCount,
+            formatRetry: true,
+            text: [
+              '[主控冷读裁决补充 · 只可修改计划文件]',
+              '你选择了修正计划，但计划文件没有变化。请直接修改文件，或改为批准实施。',
+              '最后一行严格只输出 `结论：批准实施` 或 `结论：修正计划`。'
+            ].join('\n\n'),
+            provider: current.coordinatorProvider,
+            modelId: current.coordinatorModelId,
+            effort: current.coordinatorEffort ?? 'high',
+            executionMode: 'default',
+            checkpoint: { note: current.wfCheckpoint?.note ?? null, planDigest: prevDigest }
+          })
+          return
+        }
+        await this.pauseWfRun(current.id, {
+          phase: 'wf_cold_read_verdict',
+          reason: 'invalid_plan',
+          title: '冷读修正未更新计划文件',
+          detail: '主控连续两次选择修正计划，但计划文件没有变化，已暂停等待处理。',
+          checkpoint: { retryCount }
+        })
+        return
+      }
+
+      this.emitRun(current)
+      await this.launchWfColdRead(current, implThreadId, implementer, retryCount + 1)
       return
     }
 
@@ -16044,6 +16617,80 @@ export class TeamOrchestratorService {
     }
   }
 
+  private async pauseWfForWorkspace(
+    run: TeamRunRecord,
+    writer: TeamRunRecord,
+    options: { fixFeedback?: string; userNote?: string; reason?: string }
+  ): Promise<void> {
+    const detail = [
+      `它正在本工程写代码。结束后本任务会自动开始，不需要操作。`,
+      options.reason?.trim() ?? ''
+    ]
+      .filter(Boolean)
+      .join('\n\n')
+    await this.pauseWfRun(run.id, {
+      phase: 'wf_impl',
+      reason: 'workspace_busy',
+      title: `等待「${writer.title}」完成`,
+      detail,
+      checkpoint: {
+        fixFeedback: options.fixFeedback ?? null,
+        note: options.userNote ?? null,
+        busyRunId: writer.id
+      }
+    })
+  }
+
+  private async resumeWorkspaceWaiters(projectId: string): Promise<void> {
+    const root = this.engine.getProject(projectId)?.rootPath
+    if (!root || this.findWorkspaceWriter(projectId)) return
+    const waiters = this.store
+      .listRuns()
+      .filter(
+        (r) =>
+          this.engine.getProject(r.projectId)?.rootPath === root &&
+          r.pendingApproval?.kind === 'wf_pause' &&
+          r.wfCheckpoint?.pauseReason === 'workspace_busy'
+      )
+      .sort((a, b) => (a.pendingApproval?.createdAt ?? 0) - (b.pendingApproval?.createdAt ?? 0))
+    const waiter = waiters[0]
+    if (!waiter || !waiter.pendingApproval) return
+
+    const approvalId = waiter.pendingApproval.requestId
+    const writerTitle = waiter.wfCheckpoint?.busyRunId
+      ? (this.store.getRun(waiter.wfCheckpoint.busyRunId)?.title ?? '前一任务')
+      : '前一任务'
+    const resumed = this.store.saveRun({
+      ...waiter,
+      status: 'running',
+      pendingApproval: null,
+      error: null,
+      wfCheckpoint: waiter.wfCheckpoint
+        ? { ...waiter.wfCheckpoint, pauseReason: null, busyRunId: null }
+        : null,
+      notices: stampNoticeResolution(
+        waiter.notices,
+        (n) => n.action?.type === 'approval' && n.action.requestId === approvalId,
+        '前序任务已结束，自动开始实施'
+      ),
+      boardMessages: [
+        ...waiter.boardMessages,
+        this.makeBoardMessage(waiter, {
+          fromRole: '协同编排器',
+          toRole: '全体协同角色',
+          kind: 'update',
+          content: `[自动开始] 「${writerTitle}」已结束，本任务自动进入实施阶段。`
+        })
+      ]
+    })
+    this.syncLinkedWorkItem(resumed)
+    this.emitRun(resumed)
+    await this.resumeWfFromCheckpoint(
+      resumed,
+      `等待期间「${writerTitle}」改过本工程代码。先核对计划引用的文件是否有变化，有冲突就用 [blocked] 说明。`
+    )
+  }
+
   private async launchWfImplementation(
     run: TeamRunRecord,
     implThreadId: string,
@@ -16060,16 +16707,32 @@ export class TeamOrchestratorService {
     if (options.clearFirst && this.engine.clearThreadContext) {
       await this.engine.clearThreadContext(implThreadId).catch(() => null)
     }
+    const writer = this.findWorkspaceWriter(run.projectId, run.id)
+    if (writer) {
+      await this.pauseWfForWorkspace(run, writer, {
+        fixFeedback: options.fixFeedback,
+        userNote: options.userNote
+      })
+      return
+    }
+    const hasPartialProgress =
+      Boolean(run.adoptedPlan) &&
+      !options.fixFeedback &&
+      countPlanTaskProgress(run.guidedPlanMarkdown ?? '').done > 0
     const prompt = [
       options.fixFeedback
         ? `[/${run.workflowMode ?? 'do'} 修复轮次]`
         : `[/${run.workflowMode ?? 'do'} 实施启动词]`,
       buildContextPackHandoffInstruction(run.tempPlanPaths.contextPath!),
-      `临时实施计划文件：\`${run.tempPlanPaths.implPath}\``,
-      options.resuming ? '先查看计划勾选状态和 `git diff`，只继续未完成的部分。' : '',
+      run.adoptedPlan
+        ? this.buildWfPlanFilesSection(run)
+        : `临时实施计划文件：\`${run.tempPlanPaths.implPath}\``,
+      options.resuming || hasPartialProgress ? '先查看计划勾选状态和 `git diff`，只继续未完成的部分。' : '',
       options.fixFeedback
         ? `请仅针对以下失败项/评审意见做精准修复并验证：\n${options.fixFeedback}`
-        : '请严格按临时实施计划实施，每完成一项将 `- [ ]` 勾选为 `- [x]`；结束后简要总结改动与本地自检结果。',
+        : run.adoptedPlan
+          ? `按任务包逐项实施，每完成一项就在 \`${run.adoptedPlan.implPath}\` 把 "- [ ]" 改为 "- [x]"。除勾选和仓库规范允许填写的回执外，不要改动计划文字。`
+          : '请严格按临时实施计划实施，每完成一项将 `- [ ]` 勾选为 `- [x]`；结束后简要总结改动与本地自检结果。',
       options.userNote
         ? `用户答复 / 补充说明（请据此继续；这不会缩小上述任务范围）：\n${options.userNote}`
         : '',
@@ -16117,6 +16780,17 @@ export class TeamOrchestratorService {
         ...this.withThreadContextStat(latest, implThreadId, usage),
         totalUsage: mergeTokenUsage(latest.totalUsage, usage)
       })
+      if (conclusion.kind === 'blocked') {
+        const writer = this.findWorkspaceWriter(usageUpdated.projectId, usageUpdated.id)
+        if (writer) {
+          this.emitRun(usageUpdated)
+          await this.pauseWfForWorkspace(usageUpdated, writer, {
+            fixFeedback: usageUpdated.wfCheckpoint?.fixFeedback ?? undefined,
+            reason: conclusion.message || fullText.slice(0, 600)
+          })
+          return
+        }
+      }
       this.emitRun(usageUpdated)
       await this.pauseWfRun(usageUpdated.id, {
         phase: 'wf_impl',
@@ -16218,8 +16892,14 @@ export class TeamOrchestratorService {
           : `[/${run.workflowMode ?? 'do'} 定向复测 · 仅复测失败项]`
         : `[/${run.workflowMode ?? 'do'} 测试启动词]`,
       buildContextPackHandoffInstruction(run.tempPlanPaths.contextPath!),
-      run.tempPlanPaths.testPath ? `测试计划文件：\`${run.tempPlanPaths.testPath}\`` : '',
-      `临时实施计划文件：\`${run.tempPlanPaths.implPath}\``,
+      run.adoptedPlan?.acceptPath
+        ? `验收用例文件：\`${run.adoptedPlan.acceptPath}\`，按用例逐条执行。可以按仓库规范在该文件追加执行记录，不要改用例的操作和期望。`
+        : run.tempPlanPaths.testPath
+          ? `测试计划文件：\`${run.tempPlanPaths.testPath}\``
+          : '',
+      run.adoptedPlan
+        ? `实施计划文件：\`${run.adoptedPlan.implPath}\``
+        : `临时实施计划文件：\`${run.tempPlanPaths.implPath}\``,
       uncheckedHint,
       userNote ? `用户答复 / 补充说明：\n${userNote}` : '',
       isTargetedRetest

@@ -15,11 +15,13 @@ import { FloatingPillComposer } from '@/components/composer/FloatingPillComposer
 import { BackgroundTasksBar } from './SubagentItems'
 import { TeamPlanCard } from '@/modules/team/TeamPlanCard'
 import { TeamNoticeRow } from '@/modules/team/TeamNoticeRow'
+import { TEAM_RUN_STATUS_META } from '@/modules/team/team-constants'
 import { collectAdviceUserTurnIds } from '@/modules/team/team-notice-logic'
 import type { TeamRunNotice, TeamRunRecord } from '../../../../shared/ipc-contract'
 import { Tooltip } from '@/components/ui/tooltip'
 import { showToast } from '@/components/ui/toast'
 import { cn } from '@/lib/cn'
+import { formatIpcError } from '@/lib/ipc-error'
 import { ConversationRuler } from './ConversationRuler'
 import { ProgressiveBlurEdges } from './ProgressiveBlurEdges'
 
@@ -97,6 +99,11 @@ export function ChatStage({
       .filter((run) => run.sourceThreadId === activeThreadId)
       .sort((a, b) => a.createdAt - b.createdAt)
   }, [activeThreadId, teamRunsById])
+
+  const hasActiveThreadTeamRun = useMemo(
+    () => threadTeamRuns.some((r) => TEAM_RUN_STATUS_META[r.status].isActive),
+    [threadTeamRuns]
+  )
 
   const timelineEntries = useMemo(() => {
     type TimelineItem =
@@ -272,7 +279,7 @@ export function ChatStage({
         )
         requestAnimationFrame(() => scrollToBottom('smooth'))
       } catch (err) {
-        showToast(err instanceof Error ? err.message : '入库并启动实施失败', 'error')
+        showToast(formatIpcError(err, '入库并启动实施失败'), 'error')
       } finally {
         setStartingGuidedPlanTurnId(null)
       }
@@ -295,10 +302,11 @@ export function ChatStage({
       setStartingGuidedPlanTurnId(turnId)
       try {
         const pref = ws.preferencesByProject[targetProjectId]
-        await useTeamStore.getState().startGuidedDev({
+        await useTeamStore.getState().startWorkflowRun({
           projectId: targetProjectId,
           sourceThreadId: ws.activeThreadId,
           sourceTurnId: turnId,
+          workflowMode: 'team',
           flow: 'from_plan',
           preferredProvider: currentThread?.provider ?? pref?.provider ?? ws.settings.defaultProvider,
           preferredModelId:
@@ -307,10 +315,10 @@ export function ChatStage({
         })
         void useWorkStore.getState().loadProjectWork(targetProjectId)
         void usePmStore.getState().loadProjectPmData(targetProjectId)
-        showToast('已启动多角色交付（流程 A：实施端冷读 → 主控冻结 → 实施 → 验收）', 'success')
+        showToast('已按此计划启动 /team：实施端先冷读，再由主控修改计划', 'success')
         requestAnimationFrame(() => scrollToBottom('smooth'))
       } catch (err) {
-        showToast(err instanceof Error ? err.message : '启动多角色交付失败', 'error')
+        showToast(formatIpcError(err, '启动 /team 失败'), 'error')
       } finally {
         setStartingGuidedPlanTurnId(null)
       }
@@ -631,8 +639,16 @@ export function ChatStage({
                   onRegenerate={handleRegenerate}
                   onResolveApproval={handleResolveApproval}
                   onResolveQuestion={handleResolveQuestion}
-                  onStartGuidedPlan={(turnId, planText) => void handleStartGuidedPlan(turnId, planText)}
-                  onStartGuidedDev={(turnId) => void handleStartGuidedDev(turnId)}
+                  onStartGuidedPlan={
+                    hasActiveThreadTeamRun
+                      ? undefined
+                      : (turnId, planText) => void handleStartGuidedPlan(turnId, planText)
+                  }
+                  onStartGuidedDev={
+                    hasActiveThreadTeamRun
+                      ? undefined
+                      : (turnId) => void handleStartGuidedDev(turnId)
+                  }
                   startingGuidedPlanTurnId={startingGuidedPlanTurnId}
                   onStreamingResize={handleStreamingResize}
                 />

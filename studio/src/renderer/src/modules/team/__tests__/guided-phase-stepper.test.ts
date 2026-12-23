@@ -122,4 +122,58 @@ describe('T11 guided-phase-stepper & test policy badge (AC-23)', () => {
     expect(getGuidedPlanningPhaseLabel(makeGuidedRun({ guidedPhase: 'cold_read' }))).toContain('冷读')
     expect(getGuidedPlanningPhaseLabel(makeGuidedRun({ guidedPhase: 'requirements' }))).toContain('需求文件')
   })
+
+  it('derives /team and /do phase steps solely from wfCheckpoint.phase (ignoring guidedPhase)', () => {
+    const teamCases: Array<{ phase: 'wf_plan' | 'wf_cold_read' | 'wf_cold_read_verdict' | 'wf_impl' | 'wf_test_plan' | 'wf_test_verify' | 'wf_review' | undefined; active: string }> = [
+      { phase: undefined, active: 'planning' },
+      { phase: 'wf_plan', active: 'planning' },
+      { phase: 'wf_cold_read', active: 'cold_read' },
+      { phase: 'wf_cold_read_verdict', active: 'cold_read' },
+      { phase: 'wf_impl', active: 'implementing' },
+      { phase: 'wf_test_plan', active: 'testing' },
+      { phase: 'wf_test_verify', active: 'testing' },
+      { phase: 'wf_review', active: 'review' }
+    ]
+    for (const tc of teamCases) {
+      const steps = buildGuidedPhaseSteps(
+        makeGuidedRun({
+          workflowMode: 'team',
+          guidedPhase: 'planning',
+          guidedTestPolicy: 'tester',
+          status: 'running',
+          wfCheckpoint: tc.phase ? { phase: tc.phase } : null
+        })
+      )
+      expect(steps.map((s) => s.label)).toEqual(['计划', '冷读', '实施', '测试', '评审', '完成'])
+      expect(steps.find((s) => s.state === 'active')?.key).toBe(tc.active)
+    }
+
+    const doGate = buildGuidedPhaseSteps(
+      makeGuidedRun({
+        workflowMode: 'do',
+        guidedPhase: 'planning',
+        guidedTestPolicy: 'smoke_only',
+        status: 'awaiting_approval',
+        wfCheckpoint: { phase: 'wf_gate' }
+      })
+    )
+    expect(doGate.map((s) => `${s.key}:${s.label}:${s.state}`)).toEqual([
+      'planning:计划:done',
+      'confirm:确认:active',
+      'implementing:实施:pending',
+      'review:评审:pending',
+      'done:完成:pending'
+    ])
+
+    const stopped = buildGuidedPhaseSteps(
+      makeGuidedRun({
+        workflowMode: 'team',
+        guidedPhase: 'planning',
+        guidedTestPolicy: 'smoke_only',
+        status: 'cancelled',
+        wfCheckpoint: { phase: 'wf_impl' }
+      })
+    )
+    expect(stopped.find((s) => s.state === 'active')?.key).toBe('implementing')
+  })
 })

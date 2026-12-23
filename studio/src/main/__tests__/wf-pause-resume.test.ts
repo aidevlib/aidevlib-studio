@@ -74,7 +74,8 @@ describe('Workflow unified pause & resume (T4)', () => {
       invalid_plan: ['wf_resume', 'wf_stop'],
       cold_read_exhausted: ['wf_resume', 'wf_proceed', 'wf_stop'],
       round_limit: ['wf_resume', 'wf_accept', 'wf_stop'],
-      test_plan_failed: ['wf_resume', 'wf_accept', 'wf_stop']
+      test_plan_failed: ['wf_resume', 'wf_accept', 'wf_stop'],
+      workspace_busy: ['wf_resume', 'wf_takeover', 'wf_stop']
     }
 
     const svc = service as unknown as {
@@ -85,7 +86,9 @@ describe('Workflow unified pause & resume (T4)', () => {
       expect(opts.map((o) => o.id)).toEqual(ids)
       expect(opts[0]?.recommended).toBe(true)
       for (const opt of opts) {
-        expect(opt.kind).toBe(opt.id === 'wf_stop' ? 'reject_once' : 'allow_once')
+        expect(opt.kind).toBe(
+          opt.id === 'wf_stop' ? 'reject_once' : opt.id === 'wf_takeover' ? 'manual' : 'allow_once'
+        )
       }
     }
 

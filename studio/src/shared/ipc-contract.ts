@@ -817,6 +817,7 @@ export type TeamWfPauseReason =
   | 'cold_read_exhausted'
   | 'round_limit'
   | 'test_plan_failed'
+  | 'workspace_busy'
 
 export interface TeamWfCheckpoint {
   phase: TeamWfPhase
@@ -829,6 +830,8 @@ export interface TeamWfCheckpoint {
   /** 首次规划时用户输入的指令，规划重试时重新带上 */
   promptText?: string | null
   pauseReason?: TeamWfPauseReason | null
+  planDigest?: string | null
+  busyRunId?: string | null
 }
 
 export interface TeamPendingApproval {
@@ -1113,9 +1116,19 @@ export interface TeamTempPlanPaths {
   diffPath?: string | null
 }
 
+/** 采用的三文件计划。Studio 只读取，不复制、不改写、不清理。 */
+export interface TeamAdoptedPlan {
+  designPath: string | null
+  implPath: string
+  acceptPath: string | null
+  /** 计划公布后用户又讨论过：冷读即使没有疑问，也要交给主控核对一次 */
+  needsLeadCheck?: boolean
+}
+
 export interface StartWorkflowRunInput {
   projectId: string
   sourceThreadId?: string | null
+  sourceTurnId?: string | null
   workflowMode: 'do' | 'team'
   prompt?: string
   flow?: 'auto' | 'from_plan' | 'from_req'
@@ -1138,6 +1151,7 @@ export interface TeamRunRecord {
   costProfile?: TeamCostProfile
   workflowMode?: 'do' | 'team'
   tempPlanPaths?: TeamTempPlanPaths | null
+  adoptedPlan?: TeamAdoptedPlan | null
   wfCheckpoint?: TeamWfCheckpoint | null
   wfQuestion?: { threadId: string; requestId: string; prompt: string } | null
   /** 用户已选择跳过测试或接受测试现状，后续修复不再触发测试验收 */

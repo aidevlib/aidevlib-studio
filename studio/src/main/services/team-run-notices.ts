@@ -158,10 +158,15 @@ function formatApprovalOptions(approval: TeamPendingApproval): string {
   return `可选操作：\n${lines.join('\n')}`
 }
 
-function formatApprovalKindLabel(kind: TeamPendingApproval['kind']): string {
+function formatApprovalKindLabel(
+  kind: TeamPendingApproval['kind'],
+  pauseReason?: TeamRunRecord['wfCheckpoint'] extends { pauseReason?: infer R } | null | undefined
+    ? R
+    : string | null | undefined
+): string {
   switch (kind) {
     case 'wf_pause':
-      return '任务已暂停'
+      return pauseReason === 'workspace_busy' ? '等待其他任务' : '任务已暂停'
     case 'do_plan_gate':
       return '确认计划与测试'
     case 'requirements_gate':
@@ -204,7 +209,7 @@ export function buildBlockingNotice(
         step?.workerHandle,
         approval.provider
       )
-      const kindLabel = formatApprovalKindLabel(approval.kind)
+      const kindLabel = formatApprovalKindLabel(approval.kind, run.wfCheckpoint?.pauseReason)
       const actor = step?.workerHandle ? `@${step.workerHandle}` : approval.roleName
       title = `${actor} · ${kindLabel}`
       if (stepTag) bodyLines.push(`步骤：${stepTag}`)

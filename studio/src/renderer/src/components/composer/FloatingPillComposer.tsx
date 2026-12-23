@@ -33,6 +33,7 @@ import type { ProjectFileEntry } from '@shared/ipc-contract'
 import { getComposerDraftKey, useWorkbenchStore } from '@/store/workbench-store'
 import { useSlashCommandCatalog } from '@/store/slash-command-store'
 import { useTeamStore } from '@/store/team-store'
+import { formatIpcError } from '@/lib/ipc-error'
 import { hasPrototypeExtension } from '@/extensions/studio-extension-registry'
 import { FollowUpQueue, FollowUpSend } from './FollowUpControls'
 import {
@@ -1162,10 +1163,7 @@ export function FloatingPillComposer({
           )
           onAfterSend?.()
         } catch (err) {
-          showToast(
-            err instanceof Error ? err.message : `启动 /${workflowMode} 失败`,
-            'error'
-          )
+          showToast(formatIpcError(err, `启动 /${workflowMode} 失败`), 'error')
         }
         return
       }

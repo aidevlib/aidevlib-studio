@@ -327,10 +327,17 @@ export function extractGuidedPlanMetadata(
   }
 
   const combinedText = `${title}\n${requirementsMd ?? ''}\n${summary}`
+  // A long conversation nearly always contains words such as 问题 / 失败, so only the plan title and
+  // the opening requirement decide the kind.
+  const openingRequirement =
+    (requirementsMd ?? '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length > 0 && !l.startsWith('#')) ?? ''
   return {
     title,
     summary,
-    kind: inferWorkItemKindFromPrompt(combinedText),
+    kind: inferWorkItemKindFromPrompt(`${title}\n${openingRequirement.slice(0, 200)}`),
     priority: inferPriorityFromPrompt(combinedText),
     slug: buildSafePlanSlug(title),
     checklistItems,
@@ -1115,7 +1122,7 @@ export function extractConversationRequirementsDigest(
     if (!turn) continue
     if (turn.role === 'user') {
       const text = (turn.userText ?? '').trim()
-      if (!text || /^\/dev\b/i.test(text)) continue
+      if (!text || /^\/dev\b/i.test(text) || isPipelinePromptText(text)) continue
       chunks.push(`### 用户\n${text}`)
     } else if (turn.role === 'assistant') {
       const assistantText = turn.items
@@ -1160,7 +1167,15 @@ export interface GuidedFlowResolution {
 const PURE_CONFIRMATION_CLAUSE_RE =
   /^(?:好|好的|好呀|好吧|可以|可以的|行|行的|没问题|确认|同意|同意了|赞成|通过|开始|开始吧|开工|开工吧|实施吧|按这个做|按计划来|按计划实施|就这样|就这么做|就按这个|go|go ahead|ok|okay|yes|yep|lgtm|looks good|sounds good|proceed|start|ship it|approved?)[！!。.~～]*$/i
 
-function isPureConfirmationReply(text: string): boolean {
+/**
+ * Prompts Studio itself sends into the coordinator chat (`/do` & `/team` stages, advice requests).
+ * They are never new user requirements, so they must not invalidate an existing plan.
+ */
+export function isPipelinePromptText(text: string): boolean {
+  return /^\s*(?:\[(?:\/(?:do|team|dev)\b|主控|WORKBENCH\b)|Studio 请求下一步建议)/.test(text)
+}
+
+export function isPureConfirmationReply(text: string): boolean {
   const trimmed = text.trim()
   if (!trimmed || trimmed.length > 32) return false
   const clauses = trimmed
@@ -1288,7 +1303,7 @@ export function resolveGuidedFlow(
     const t = effectiveTurns[i]
     if (!t || t.role !== 'user') continue
     const text = (t.userText ?? '').trim()
-    if (!text || /^\/dev\b/i.test(text)) continue
+    if (!text || /^\/dev\b/i.test(text) || isPipelinePromptText(text)) continue
     if (isPureConfirmationReply(text)) {
       sawConfirmation = true
       continue

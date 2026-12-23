@@ -275,9 +275,11 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
               ))}
             </div>
           )}
-          {run.triadBundle?.implPath && (
+          {(run.triadBundle?.implPath ?? run.adoptedPlan?.implPath) && (
             <div className="mt-1 inline-flex max-w-full items-center rounded bg-[var(--surface-pill)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
-              <span className="truncate">计划文件：{run.triadBundle.implPath}</span>
+              <span className="truncate">
+                计划文件：{run.triadBundle?.implPath ?? run.adoptedPlan?.implPath}
+              </span>
             </div>
           )}
           {run.summary && (
@@ -318,7 +320,9 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
               <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-amber-800 dark:text-amber-200">
                 <span>
                   {run.pendingApproval.kind === 'wf_pause'
-                    ? '任务已暂停'
+                    ? run.wfCheckpoint?.pauseReason === 'workspace_busy'
+                      ? '等待其他任务'
+                      : '任务已暂停'
                     : run.pendingApproval.kind === 'do_plan_gate'
                       ? '确认计划与测试'
                       : run.pendingApproval.kind === 'requirements_gate'

@@ -1164,7 +1164,9 @@ function TeamRunDetailContent({
                     <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
                       <span>
                         {run.pendingApproval.kind === 'wf_pause'
-                          ? '任务已暂停'
+                          ? run.wfCheckpoint?.pauseReason === 'workspace_busy'
+                            ? '等待其他任务'
+                            : '任务已暂停'
                           : run.pendingApproval.kind === 'do_plan_gate'
                             ? '确认计划与测试'
                             : run.pendingApproval.kind === 'requirements_gate'
@@ -1441,6 +1443,7 @@ function TeamRunDetailContent({
               (guidedPhaseSteps.length > 0 ||
                 guidedPlanTaskProgress ||
                 run.guidedBundle ||
+                run.adoptedPlan ||
                 run.coldReadReport ||
                 run.leadFreeze) && (
                 <div className="mb-4 divide-y divide-[var(--border-whisper)] border-b border-[var(--border-whisper)] pb-3">
@@ -1505,11 +1508,11 @@ function TeamRunDetailContent({
                       </div>
                     )}
 
-                    {run.guidedBundle &&
+                    {(run.guidedBundle &&
                       (run.guidedBundle.specPath ||
                         run.guidedBundle.nativePath ||
                         run.guidedBundle.implPath ||
-                        run.guidedBundle.acceptPath) && (
+                        run.guidedBundle.acceptPath)) && (
                         <div className="flex flex-wrap items-center gap-1.5">
                           {(
                             [
@@ -1540,6 +1543,37 @@ function TeamRunDetailContent({
                             ))}
                         </div>
                       )}
+
+                    {!run.guidedBundle && run.adoptedPlan && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {(
+                          [
+                            ['设计与契约', run.adoptedPlan.designPath],
+                            ['任务包', run.adoptedPlan.implPath],
+                            ['验收用例', run.adoptedPlan.acceptPath]
+                          ] as Array<[string, string | null]>
+                        )
+                          .filter((entry): entry is [string, string] => Boolean(entry[1]))
+                          .map(([label, relPath]) => (
+                            <button
+                              key={relPath}
+                              type="button"
+                              onClick={() => {
+                                openRightDrawerTab('files', relPath)
+                                onClose()
+                              }}
+                              title={relPath}
+                              className="inline-flex h-7 max-w-[240px] cursor-pointer items-center gap-1.5 rounded-lg bg-[var(--surface-pill)] px-2 text-[11.5px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--focus-ring)]"
+                            >
+                              <FileText className="size-3 shrink-0" />
+                              <span className="shrink-0 font-medium">{label}</span>
+                              <span className="truncate font-mono text-[10.5px] opacity-75">
+                                {relPath.split('/').pop()}
+                              </span>
+                            </button>
+                          ))}
+                      </div>
+                    )}
                   </div>
 
                   {/* Cold-Read Report (Flow A) */}

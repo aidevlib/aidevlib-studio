@@ -205,11 +205,13 @@ export function buildPlanSummaryCardContent(args: {
   contextPath?: string | null
   testPath?: string | null
   prefixTag?: string
+  planLabel?: string
 }): string {
   const doneTasks = args.doneTasks ?? 0
+  const planLabel = args.planLabel ?? '临时计划'
   const lines: string[] = [
     `${args.prefixTag ? `${args.prefixTag} ` : ''}**${args.title}**`,
-    `临时计划：\`${args.implPath}\`（进度 ${doneTasks}/${args.totalTasks}）`
+    `${planLabel}：\`${args.implPath}\`（进度 ${doneTasks}/${args.totalTasks}）`
   ]
   if (args.contextPath) {
     lines.push(`任务上下文包：\`${args.contextPath}\``)

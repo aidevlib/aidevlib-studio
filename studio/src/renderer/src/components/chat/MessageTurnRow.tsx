@@ -876,7 +876,7 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
                   </Tooltip>
                 )}
                 {onStartGuidedDev && (
-                  <Tooltip content="走 /dev --from-plan 多角色交付闭环（实施端冷读 → 主控冻结 → 实施 → 验收）">
+                  <Tooltip content="按此计划启动 /team：冷读 → 主控修改 → 实施 → 测试 → 评审">
                     <button
                       type="button"
                       disabled={Boolean(startingGuidedPlanTurnId)}
@@ -935,6 +935,7 @@ const AssistantTurnRow = memo(function AssistantTurnRow({
                       <button
                         type="button"
                         role="menuitem"
+                        title="按此计划启动 /team：冷读 → 主控修改 → 实施 → 测试 → 评审"
                         onClick={() => {
                           setPlanMenuOpen(false)
                           onStartGuidedDev(turn.id)

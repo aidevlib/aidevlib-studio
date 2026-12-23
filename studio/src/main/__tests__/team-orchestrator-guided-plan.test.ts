@@ -534,6 +534,7 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
     expect(harness.clearedThreads).not.toContain(implPlanTurn.threadId)
 
     // Part B: Flow B `--by=lead` -> lead writes requirements, lead writes plan, lead freezes directly (no implementer planning/cold-read)
+    await service.cancelTeamRun(autoRun.id)
     const leadRun = await service.startGuidedDev({
       projectId: 'proj_1',
       plannerRole: 'coordinator',
@@ -733,6 +734,7 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
     expect(testerTurn.text).toContain('切页不闪烁')
 
     // Also verify skip_test_cases path ends WorkItem in 'in_review'
+    await service.cancelTeamRun(runWithCases.id)
     const runSkip = await service.startGuidedPlanRun({
       projectId: 'proj_1',
       planMarkdown: '# 微调文案间距\n\n- [ ] 调整 padding'
@@ -814,6 +816,7 @@ describe('TeamOrchestratorService /dev Guided Plan Multi-Role Flow', () => {
       threadKind: 'chat'
     })
     const uniqueMarker = 'UNIQUE_PLAN_MARKER_98765'
+    await service.cancelTeamRun(hotRun.id)
     const coldRun = await service.startGuidedPlanRun({
       projectId: 'proj_1',
       sourceThreadId: otherChat.id,

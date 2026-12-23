@@ -1,9 +1,18 @@
-import type { GuidedPhase, TeamRunRecord } from '@shared/ipc-contract'
+import type { GuidedPhase, TeamRunRecord, TeamWfPhase } from '@shared/ipc-contract'
 
 export type GuidedPhaseStepState = 'done' | 'active' | 'pending'
 
 export interface GuidedPhaseStep {
-  key: 'requirements' | 'planning' | 'cold_read' | 'freezing' | 'implementing' | 'testing' | 'done'
+  key:
+    | 'requirements'
+    | 'planning'
+    | 'confirm'
+    | 'cold_read'
+    | 'freezing'
+    | 'implementing'
+    | 'testing'
+    | 'review'
+    | 'done'
   label: string
   state: GuidedPhaseStepState
 }
@@ -17,11 +26,33 @@ export interface GuidedTestPolicyBadge {
 const PHASE_LABELS: Record<GuidedPhaseStep['key'], string> = {
   requirements: '需求',
   planning: '计划',
+  confirm: '确认',
   cold_read: '冷读',
   freezing: '冻结',
   implementing: '实施',
   testing: '测试',
+  review: '评审',
   done: '完成'
+}
+
+function mapWfPhase(phase: TeamWfPhase | null | undefined): GuidedPhaseStep['key'] {
+  switch (phase) {
+    case 'wf_gate':
+      return 'confirm'
+    case 'wf_cold_read':
+    case 'wf_cold_read_verdict':
+      return 'cold_read'
+    case 'wf_impl':
+      return 'implementing'
+    case 'wf_test_plan':
+    case 'wf_test_verify':
+      return 'testing'
+    case 'wf_review':
+      return 'review'
+    case 'wf_plan':
+    default:
+      return 'planning'
+  }
 }
 
 function normalizeActivePhase(run: TeamRunRecord): GuidedPhaseStep['key'] {
@@ -45,11 +76,36 @@ function normalizeActivePhase(run: TeamRunRecord): GuidedPhaseStep['key'] {
 }
 
 /**
- * Computes the applicable phase steps for a guided `/dev` run according to flow (A vs B)
- * and resolved test policy (`tester` vs `smoke_only`) per T11 & AC-23.
+ * Computes the applicable phase steps for a guided `/dev` or unified `/do` / `/team` run
+ * according to workflow mode / flow and resolved test policy (`tester` vs `smoke_only`).
  */
 export function buildGuidedPhaseSteps(run: TeamRunRecord): GuidedPhaseStep[] {
   const skipTesting = run.guidedTestPolicy === 'smoke_only'
+  if (run.workflowMode) {
+    const secondStep: GuidedPhaseStep['key'] = run.workflowMode === 'do' ? 'confirm' : 'cold_read'
+    const sequence: Array<GuidedPhaseStep['key']> = skipTesting
+      ? ['planning', secondStep, 'implementing', 'review', 'done']
+      : ['planning', secondStep, 'implementing', 'testing', 'review', 'done']
+    const activeKey: GuidedPhaseStep['key'] =
+      run.status === 'completed' ? 'done' : mapWfPhase(run.wfCheckpoint?.phase)
+    let activeIdx = sequence.indexOf(activeKey)
+    if (activeIdx < 0) {
+      activeIdx = activeKey === 'testing' && skipTesting ? sequence.indexOf('review') : 0
+    }
+    return sequence.map((key, idx) => ({
+      key,
+      label: PHASE_LABELS[key],
+      state:
+        run.status === 'completed'
+          ? 'done'
+          : idx < activeIdx
+            ? 'done'
+            : idx === activeIdx
+              ? 'active'
+              : 'pending'
+    }))
+  }
+
   let sequence: Array<GuidedPhaseStep['key']>
 
   if (run.guidedFlow === 'from_plan') {

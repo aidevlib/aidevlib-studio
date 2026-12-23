@@ -3,6 +3,7 @@ import type { TeamRunRecord } from '../../../../shared/ipc-contract'
 import { useTeamStore } from '@/store/team-store'
 import { useWorkbenchStore } from '@/store/workbench-store'
 import { showToast } from '@/components/ui/toast'
+import { formatIpcError } from '@/lib/ipc-error'
 
 export interface TeamRunActionsState {
   busyAction: string | null
@@ -58,7 +59,7 @@ export function useTeamRunActions(run: TeamRunRecord): TeamRunActionsState {
         'success'
       )
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '启动失败', 'error')
+      showToast(formatIpcError(err, '启动失败'), 'error')
     } finally {
       setBusyAction(null)
     }
