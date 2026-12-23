@@ -96,7 +96,7 @@ jobs:
 
   build-macos:
     name: Build macOS Disk Image (.dmg)
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       HAS_PROTOTYPE_AGENT_DEPLOY_KEY: ${{ secrets.PROTOTYPE_AGENT_DEPLOY_KEY != '' }}
       HAS_PROTOTYPE_AGENT_TOKEN: ${{ secrets.PROTOTYPE_AGENT_TOKEN != '' }}
