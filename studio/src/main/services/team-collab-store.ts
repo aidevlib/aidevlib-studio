@@ -417,6 +417,50 @@ export class TeamCollabStore {
     let changed = false
     const now = Date.now()
     this.state.runs = this.state.runs.map((run) => {
+      if (run.workflowMode && run.wfCheckpoint) {
+        if (
+          run.status === 'planning' ||
+          run.status === 'running' ||
+          run.status === 'awaiting_approval' ||
+          run.status === 'awaiting_manual'
+        ) {
+          changed = true
+          // These gates only wait for the user (no live CLI turn behind them), so they survive restarts
+          const durableGate =
+            [run.pendingApproval, ...(run.approvalQueue ?? [])].find(
+              (a) => a?.kind === 'wf_pause' || a?.kind === 'do_plan_gate'
+            ) ?? null
+          return {
+            ...run,
+            status: durableGate ? 'awaiting_approval' : 'awaiting_run',
+            pendingApproval: durableGate,
+            approvalQueue: [],
+            wfQuestion: null,
+            ...(run.guidedTestCases?.status === 'writing'
+              ? {
+                  guidedTestCases: {
+                    ...run.guidedTestCases,
+                    status: 'failed' as const,
+                    error: '应用重启导致测试计划编写中断'
+                  }
+                }
+              : {}),
+            error: durableGate ? run.error : '应用已重启，可点击「启动执行」从中断处继续',
+            steps: run.steps.map((step) =>
+              step.status !== 'completed' && step.status !== 'skipped'
+                ? {
+                    ...step,
+                    status: 'pending' as const,
+                    manualKind: undefined,
+                    manualInstruction: undefined
+                  }
+                : step
+            ),
+            updatedAt: now
+          }
+        }
+        return run
+      }
       if (
         run.status === 'planning' ||
         run.status === 'running' ||

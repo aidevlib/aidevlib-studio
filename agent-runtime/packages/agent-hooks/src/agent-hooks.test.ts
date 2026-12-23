@@ -1,10 +1,15 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { createRuntimeContext } from "@aidevlib/runtime-context";
 import {
   AgentHookServer,
   createProgramStatusOscScanner,
+  installAgentHook,
   parseProgramStatusBody,
   PROGRAM_STATUS_QUERY_REPLY,
+  removeAgentHook,
 } from "./index.js";
 
 describe("OSC 7501 protocol & dual-channel precedence", () => {
@@ -58,5 +63,30 @@ describe("OSC 7501 protocol & dual-channel precedence", () => {
     }
     expect(server.getStatus("s1")?.state).toBe("waiting_approval");
     expect(server.getStatus("s1")?.origin).toBe("osc7501");
+  });
+
+  it("installs and removes JSON hooks cleanly when config starts with a UTF-8 BOM", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hooks-bom-"));
+    try {
+      const settingsPath = path.join(tmpDir, "settings.json");
+      fs.writeFileSync(settingsPath, `\uFEFF${JSON.stringify({ model: "opus", hooks: {} })}`, "utf8");
+      const ctx = createRuntimeContext({ appNamespace: "test-hooks-bom", homeDir: tmpDir });
+      installAgentHook(ctx, "claude", tmpDir);
+      const installed = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as {
+        model: string;
+        hooks: Record<string, unknown[]>;
+      };
+      expect(installed.model).toBe("opus");
+      expect(Object.keys(installed.hooks).length).toBeGreaterThan(0);
+
+      fs.writeFileSync(settingsPath, `\uFEFF${fs.readFileSync(settingsPath, "utf8")}`, "utf8");
+      removeAgentHook(ctx, "claude", tmpDir);
+      const removed = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as {
+        model: string;
+      };
+      expect(removed.model).toBe("opus");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

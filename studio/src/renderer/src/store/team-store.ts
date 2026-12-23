@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import type { ProjectRoleRecord } from '@aidevlib/agent-chat-engine'
 import { useWorkbenchStore } from './workbench-store'
+import { useWorkStore } from './work-store'
 import { showToast } from '@/components/ui/toast'
 import type {
   CompleteTeamManualStepInput,
@@ -145,12 +146,23 @@ export const useTeamStore = create<TeamState>((set, get) => ({
 
   handleTeamEvent: (event) => {
     if (event.type === 'team.focus_run') {
+      const ws = useWorkbenchStore.getState()
       if (event.threadId) {
+        ws.dismissCoveringOverlays()
+        useWorkStore.getState().openWorkItemDetail(null)
+        get().closeTeamRunDetail()
         set({ pendingFocusNoticeId: event.noticeId ?? null })
-        void useWorkbenchStore.getState().selectThread(event.threadId)
+        void ws.selectThread(event.threadId)
         return
       }
-      // Clicked a system notification for a run without source thread: open run detail
+      // Clicked a system notification for a run without source thread: clear covering dialogs then open run detail
+      useWorkbenchStore.setState({
+        settingsOpen: false,
+        searchDialogOpen: false,
+        createPrototypeDialogOpen: false,
+        createPrototypeTargetProjectId: null
+      })
+      useWorkStore.getState().openWorkItemDetail(null)
       get().openTeamRunDetail(event.runId, 'plan')
       return
     }
@@ -178,10 +190,21 @@ export const useTeamStore = create<TeamState>((set, get) => ({
           action: {
             label: '查看',
             onClick: () => {
+              const store = useWorkbenchStore.getState()
               if (event.sourceThreadId) {
+                store.dismissCoveringOverlays()
+                useWorkStore.getState().openWorkItemDetail(null)
+                get().closeTeamRunDetail()
                 set({ pendingFocusNoticeId: event.noticeId })
-                void useWorkbenchStore.getState().selectThread(event.sourceThreadId)
+                void store.selectThread(event.sourceThreadId)
               } else {
+                useWorkbenchStore.setState({
+                  settingsOpen: false,
+                  searchDialogOpen: false,
+                  createPrototypeDialogOpen: false,
+                  createPrototypeTargetProjectId: null
+                })
+                useWorkStore.getState().openWorkItemDetail(null)
                 get().openTeamRunDetail(event.runId, 'plan')
               }
             }

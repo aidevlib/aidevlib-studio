@@ -166,4 +166,16 @@ describe('stop affordances', () => {
     const pending = new Set(['t1', 't2'])
     expect([...prunePendingStops(pending, [{ taskId: 't2', taskType: 'local_agent', description: '' }])]).toEqual(['t2'])
   })
+
+  it('skips whitespace-only text items so consecutive tool calls stay in one process group and strips ANSI in subagent detail', () => {
+    const items = new Map<string, { id: string; turnId: string; seq: number; kind: 'tool_call' | 'text'; status: 'completed'; text: string; meta: Record<string, unknown> | null; updatedAt: number }>([
+      ['c1', { id: 'c1', turnId: 't1', seq: 1, kind: 'tool_call', status: 'completed', text: 'Read', meta: { toolCallId: 'tc1', toolName: 'Read', title: 'Read' }, updatedAt: 1 }],
+      ['ws', { id: 'ws', turnId: 't1', seq: 2, kind: 'text', status: 'completed', text: '  \n\t\n', meta: null, updatedAt: 2 }],
+      ['c2', { id: 'c2', turnId: 't1', seq: 3, kind: 'tool_call', status: 'completed', text: 'Edit', meta: { toolCallId: 'tc2', toolName: 'Edit', title: 'Edit' }, updatedAt: 3 }]
+    ])
+    const layout = layoutTurnItems(['c1', 'ws', 'c2'], (id) => items.get(id))
+    expect(layout.segments).toEqual([{ type: 'process_group', ids: ['c1', 'c2'] }])
+
+    expect(subagentDetailLine({ status: 'completed' }, '\u001b[32mPASS\u001b[0m all checks')).toBe('PASS all checks')
+  })
 })

@@ -101,4 +101,13 @@ describe('clipboard-files shared helpers', () => {
     expect(merged).toHaveLength(5)
     expect(merged.map((m) => m.id)).toEqual(['file-1', 'img-1', 'img-2', 'file-new', 'img-anon'])
   })
+
+  it('matches macOS Finder hidden-extension image labels with NFC normalization', () => {
+    const nfdFile = `/Users/afeng/Desktop/${'e\u0301cran.png'}`
+    const nfcStem = 'e\u0301cran'.normalize('NFC')
+    expect(textOnlyLabelsCopiedFiles('Screenshot 2026', ['/Users/afeng/Desktop/Screenshot 2026.png'], { isMac: true })).toBe(true)
+    expect(textOnlyLabelsCopiedFiles('Screenshot 2026', ['/Users/afeng/Desktop/Screenshot 2026.png'], { isMac: false })).toBe(false)
+    expect(textOnlyLabelsCopiedFiles(nfcStem, [nfdFile], { isMac: true })).toBe(true)
+    expect(shouldTreatPasteAsCopiedFiles('notes', ['/Users/afeng/Desktop/notes.ts'], { isMac: true })).toBe(false)
+  })
 })

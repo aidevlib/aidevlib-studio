@@ -6,11 +6,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 vi.mock('electron', () => ({
   clipboard: {
     read: vi.fn(async () => [])
+  },
+  nativeImage: {
+    createEmpty: () => ({ isEmpty: () => true, toPNG: () => Buffer.alloc(0) }),
+    createFromBuffer: (buf: Buffer) => ({
+      isEmpty: () => buf.byteLength < 8,
+      toPNG: () => buf
+    })
   }
 }))
 
 import {
   readClipboardCopiedFilePathsFromReader,
+  readClipboardNativeImageFromReader,
   resolveLocalFileAttachments,
   type ClipboardBufferReader
 } from '../services/clipboard-files-service'
@@ -162,5 +170,27 @@ describe('clipboard-files-service', () => {
       mimeType: 'text/markdown',
       path: outsideFile
     })
+  })
+
+  it('falls back to legacy Apple PNG pasteboard formats on macOS when image/png is absent', async () => {
+    const fakePng = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0])
+    const macImg = await readClipboardNativeImageFromReader(
+      createBufferReader({
+        'Apple PNG pasteboard type': fakePng
+      }),
+      ['public.file-url'],
+      'darwin'
+    )
+    expect(macImg.isEmpty()).toBe(false)
+    expect(macImg.toPNG()).toEqual(fakePng)
+
+    const linuxImg = await readClipboardNativeImageFromReader(
+      createBufferReader({
+        'Apple PNG pasteboard type': fakePng
+      }),
+      ['public.file-url'],
+      'linux'
+    )
+    expect(linuxImg.isEmpty()).toBe(true)
   })
 })

@@ -103,6 +103,7 @@ import {
 import { searchProjectFiles } from '../services/project-files-service'
 import {
   readClipboardCopiedFilePaths,
+  readClipboardImageAttachment,
   resolveLocalFileAttachments
 } from '../services/clipboard-files-service'
 import {
@@ -449,6 +450,7 @@ export function registerWorkbenchIpc(options: RegisterWorkbenchIpcOptions): () =
       readLocalFilePreview(absolutePath, projectRoot)
   )
   ipcMain.handle('clipboard:readCopiedFiles', () => readClipboardCopiedFilePaths())
+  ipcMain.handle('clipboard:readImage', () => readClipboardImageAttachment())
   ipcMain.handle(
     'files:resolveLocalAttachments',
     (_e, paths: string[], projectRoot?: string | null) =>

@@ -280,4 +280,20 @@ describe('openChatLink', () => {
     expect(toasts[0]?.kind).toBe('info')
     expect(toasts[0]?.message).toContain('missing-file.svg')
   })
+
+  it('classifies dotfiles with line suffixes and $-parameter route paths as files while rejecting bare extensions and calls', () => {
+    expect(classifyChatHref('.gitignore:3')).toBe('file')
+    expect(classifyChatHref('.env.local#L12')).toBe('file')
+    expect(classifyChatHref('.prettierrc')).toBe('file')
+    expect(classifyChatHref('routes/$slug.tsx')).toBe('file')
+    expect(classifyChatHref('.ts')).toBe('unknown')
+    expect(classifyChatHref('.md')).toBe('unknown')
+
+    expect(isLikelyInlineFilePath('users.$userId.tsx')).toBe(true)
+    expect(isLikelyInlineFilePath('routes/($locale).$handle.tsx')).toBe(true)
+    expect(isLikelyInlineFilePath('.gitignore:3')).toBe(true)
+    expect(isLikelyInlineFilePath('.prettierrc')).toBe(true)
+    expect(isLikelyInlineFilePath('foo(bar)')).toBe(false)
+    expect(isLikelyInlineFilePath('.ts')).toBe(false)
+  })
 })

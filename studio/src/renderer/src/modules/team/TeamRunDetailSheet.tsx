@@ -1163,19 +1163,23 @@ function TeamRunDetailContent({
                   <div className="min-w-0 flex-1 space-y-2">
                     <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
                       <span>
-                        {run.pendingApproval.kind === 'requirements_gate'
-                          ? '需求文件确认'
-                          : run.pendingApproval.kind === 'freeze_decision'
-                            ? '主控待拍板决策'
-                            : run.pendingApproval.kind === 'freeze_confirm'
-                              ? '冻结计划确认'
-                              : run.pendingApproval.kind === 'test_cases_gate'
-                                ? '测试用例确认'
-                                : run.pendingApproval.kind === 'verify_gate'
-                                  ? '开测确认'
-                                  : run.pendingApproval.kind === 'tier_b_patch'
-                                    ? 'Tier B 方案审批'
-                                    : '待授权操作'}{' '}
+                        {run.pendingApproval.kind === 'wf_pause'
+                          ? '任务已暂停'
+                          : run.pendingApproval.kind === 'do_plan_gate'
+                            ? '确认计划与测试'
+                            : run.pendingApproval.kind === 'requirements_gate'
+                              ? '需求文件确认'
+                              : run.pendingApproval.kind === 'freeze_decision'
+                                ? '主控待拍板决策'
+                                : run.pendingApproval.kind === 'freeze_confirm'
+                                  ? '冻结计划确认'
+                                  : run.pendingApproval.kind === 'test_cases_gate'
+                                    ? '测试用例确认'
+                                    : run.pendingApproval.kind === 'verify_gate'
+                                      ? '开测确认'
+                                      : run.pendingApproval.kind === 'tier_b_patch'
+                                        ? 'Tier B 方案审批'
+                                        : '待授权操作'}{' '}
                         · {run.pendingApproval.roleName}（
                         {PROVIDER_DISPLAY_NAMES[run.pendingApproval.provider]}）
                       </span>
@@ -1288,7 +1292,9 @@ function TeamRunDetailContent({
 
                     {(approvalHasStructuredOptions ||
                       run.pendingApproval.kind === 'verify_gate' ||
-                      run.pendingApproval.kind === 'requirements_gate') && (
+                      run.pendingApproval.kind === 'requirements_gate' ||
+                      run.pendingApproval.kind === 'do_plan_gate' ||
+                      run.pendingApproval.kind === 'wf_pause') && (
                       <div className="-m-1 p-1">
                         <input
                           type="text"
@@ -1685,6 +1691,7 @@ function TeamRunDetailContent({
             {/* Non-blocking Guided Plan Coordinator Test Cases Banner */}
             {run.flowKind === 'guided_plan' &&
               run.guidedTestCases &&
+              !(run.workflowMode && run.guidedTestCases.status === 'pending') &&
               run.pendingApproval?.kind !== 'test_cases_gate' && (
                 <div
                   className={cn(
@@ -1780,24 +1787,26 @@ function TeamRunDetailContent({
                   {run.guidedTestCases.status === 'failed' && (
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-rose-700 dark:text-rose-300">
                       <span>编写测试用例失败：{run.guidedTestCases.error || '未知错误'}</span>
-                      <div className="flex items-center gap-2">
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          disabled={busyAction !== null}
-                          onClick={() => void handleRespondGuidedTestCases('write')}
-                        >
-                          重试编写
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          disabled={busyAction !== null}
-                          onClick={() => void handleRespondGuidedTestCases('skip')}
-                        >
-                          跳过测试
-                        </Button>
-                      </div>
+                      {!run.workflowMode && (
+                        <div className="flex items-center gap-2">
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            disabled={busyAction !== null}
+                            onClick={() => void handleRespondGuidedTestCases('write')}
+                          >
+                            重试编写
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={busyAction !== null}
+                            onClick={() => void handleRespondGuidedTestCases('skip')}
+                          >
+                            跳过测试
+                          </Button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

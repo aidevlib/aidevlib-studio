@@ -529,7 +529,8 @@ export async function getWorkingDiffPatch(
   projectRoot: string,
   baseCommit: string | null,
   files: readonly string[],
-  maxLines: number
+  maxLines: number,
+  options?: { fullUntracked?: boolean }
 ): Promise<string> {
   if (files.length === 0 || maxLines <= 0) return ''
   if (!(await isInsideGitRepo(projectRoot))) return ''
@@ -566,15 +567,25 @@ export async function getWorkingDiffPatch(
       if (!relPath || relPath.endsWith('/')) continue
       try {
         const info = await stat(join(topLevel, relPath))
-        if (!info.isFile() || info.size > MAX_UNTRACKED_FILE_BYTES) continue
+        if (!info.isFile()) continue
+        if (info.size > MAX_UNTRACKED_FILE_BYTES) {
+          if (options?.fullUntracked) {
+            untrackedSections.push(`+++ new file: ${relPath}（文件过大，未包含内容）`)
+          }
+          continue
+        }
         const handle = await open(join(topLevel, relPath), 'r')
         try {
-          const buf = Buffer.alloc(Math.min(info.size, 16 * 1024))
-          await handle.read(buf, 0, buf.length, 0)
+          const readBytes = options?.fullUntracked ? info.size : Math.min(info.size, 16 * 1024)
+          const buf = Buffer.alloc(readBytes)
+          if (readBytes > 0) {
+            await handle.read(buf, 0, buf.length, 0)
+          }
           if (buf.includes(0)) continue
-          const head = buf.toString('utf8').split('\n').slice(0, 40)
+          const allLines = buf.toString('utf8').split('\n')
+          const lines = options?.fullUntracked ? allLines : allLines.slice(0, 40)
           untrackedSections.push(
-            [`+++ new file: ${relPath}`, ...head.map((l) => `+${l}`)].join('\n')
+            [`+++ new file: ${relPath}`, ...lines.map((l) => `+${l}`)].join('\n')
           )
         } finally {
           await handle.close()

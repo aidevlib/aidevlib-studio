@@ -797,6 +797,40 @@ export type TeamStepStatus =
   | 'skipped'
   | 'failed'
 
+export type TeamWfPhase =
+  | 'wf_plan'
+  | 'wf_gate'
+  | 'wf_cold_read'
+  | 'wf_cold_read_verdict'
+  | 'wf_test_plan'
+  | 'wf_impl'
+  | 'wf_test_verify'
+  | 'wf_review'
+
+export type TeamWfPauseReason =
+  | 'question'
+  | 'blocked'
+  | 'turn_failed'
+  | 'turn_stopped'
+  | 'missing_conclusion'
+  | 'invalid_plan'
+  | 'cold_read_exhausted'
+  | 'round_limit'
+  | 'test_plan_failed'
+
+export interface TeamWfCheckpoint {
+  phase: TeamWfPhase
+  /** 计划修订或冷读的轮次，不是格式重试次数 */
+  retryCount?: number
+  fixFeedback?: string | null
+  retestItems?: string[]
+  /** 用户答复或修改意见；回合失败、停止或重启后重试时不能丢失 */
+  note?: string | null
+  /** 首次规划时用户输入的指令，规划重试时重新带上 */
+  promptText?: string | null
+  pauseReason?: TeamWfPauseReason | null
+}
+
 export interface TeamPendingApproval {
   requestId: string
   threadId: string
@@ -817,6 +851,7 @@ export interface TeamPendingApproval {
     | 'freeze_decision'
     | 'freeze_confirm'
     | 'do_plan_gate'
+    | 'wf_pause'
   blockerId?: string
   affectedFiles?: string[]
   options: Array<{
@@ -980,6 +1015,8 @@ export interface TeamPlanStep {
   scopeAllowExtra?: string[]
   /** Verify step only: ACs to re-run on the next round (failed + lead-marked affected). */
   retestAcs?: string[]
+  /** Verify step only: whether retest items came from test failures or coordinator review rejection. */
+  retestSource?: 'test' | 'review'
   summary: string
   error: string | null
   startedAt: number | null
@@ -1073,6 +1110,7 @@ export interface TeamTempPlanPaths {
   implPath: string
   testPath?: string | null
   contextPath?: string | null
+  diffPath?: string | null
 }
 
 export interface StartWorkflowRunInput {
@@ -1100,6 +1138,10 @@ export interface TeamRunRecord {
   costProfile?: TeamCostProfile
   workflowMode?: 'do' | 'team'
   tempPlanPaths?: TeamTempPlanPaths | null
+  wfCheckpoint?: TeamWfCheckpoint | null
+  wfQuestion?: { threadId: string; requestId: string; prompt: string } | null
+  /** 用户已选择跳过测试或接受测试现状，后续修复不再触发测试验收 */
+  wfTestsWaived?: boolean
   flowKind?: 'standard' | 'triad' | 'guided_plan'
   specPackageId?: string | null
   planStorageMode?: TeamPlanStorageMode
@@ -1448,6 +1490,7 @@ export interface WorkbenchApi {
   ): Promise<FilePreviewData>
   getPathForFile(file: Blob): string
   readClipboardCopiedFiles(): Promise<string[]>
+  readClipboardImage?(): Promise<ChatAttachment | null>
   resolveLocalFileAttachments(
     paths: string[],
     projectRoot?: string | null

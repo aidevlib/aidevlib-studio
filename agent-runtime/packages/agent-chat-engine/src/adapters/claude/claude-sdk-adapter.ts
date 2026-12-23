@@ -114,6 +114,84 @@ const STANDARD_CLAUDE_EFFORTS = [
 ]
 
 const CLAUDE_DEFAULT_CONTEXT_WINDOW = 200_000
+const CLAUDE_EXTENDED_CONTEXT_WINDOW = 1_000_000
+const CLAUDE_CONTEXT_USAGE_PROBE_TIMEOUT_MS = 5_000
+
+/**
+ * Extracts the context window size from a Claude SDK `getContextUsage()` control response.
+ */
+export function parseClaudeContextUsageWindow(value: unknown): number | null {
+  const rec = asRecord(value)
+  if (!rec) return null
+  if (
+    typeof rec.rawMaxTokens === 'number' &&
+    Number.isFinite(rec.rawMaxTokens) &&
+    rec.rawMaxTokens > 0
+  ) {
+    return Math.round(rec.rawMaxTokens)
+  }
+  if (
+    typeof rec.maxTokens === 'number' &&
+    Number.isFinite(rec.maxTokens) &&
+    rec.maxTokens > 0
+  ) {
+    return Math.round(rec.maxTokens)
+  }
+  return null
+}
+
+/**
+ * Ensures a reported Claude context window never stays unknown or smaller than observed `contextTokens`
+ * once a request succeeds past the default 200K boundary (e.g. bare API model names without `[1m]`).
+ */
+export function inferClaudeContextWindowFloor(
+  contextTokens?: number | null,
+  currentWindow?: number | null
+): number | undefined {
+  const normalized =
+    typeof currentWindow === 'number' && Number.isFinite(currentWindow) && currentWindow > 0
+      ? Math.round(currentWindow)
+      : undefined
+  if (
+    typeof contextTokens === 'number' &&
+    Number.isFinite(contextTokens) &&
+    contextTokens > CLAUDE_DEFAULT_CONTEXT_WINDOW &&
+    (normalized === undefined || normalized < contextTokens)
+  ) {
+    return contextTokens <= CLAUDE_EXTENDED_CONTEXT_WINDOW
+      ? CLAUDE_EXTENDED_CONTEXT_WINDOW
+      : Math.ceil(contextTokens / CLAUDE_EXTENDED_CONTEXT_WINDOW) *
+          CLAUDE_EXTENDED_CONTEXT_WINDOW
+  }
+  return normalized
+}
+
+function resolveEffectiveClaudeContextWindow(args: {
+  liveWindow?: number | null
+  configuredWindow?: number | null
+  contextTokens?: number | null
+}): number | undefined {
+  let window =
+    typeof args.liveWindow === 'number' &&
+    Number.isFinite(args.liveWindow) &&
+    args.liveWindow > 0
+      ? Math.round(args.liveWindow)
+      : undefined
+  const configured =
+    typeof args.configuredWindow === 'number' &&
+    Number.isFinite(args.configuredWindow) &&
+    args.configuredWindow > 0
+      ? Math.round(args.configuredWindow)
+      : undefined
+  if (
+    configured !== undefined &&
+    (window === undefined ||
+      (window === CLAUDE_DEFAULT_CONTEXT_WINDOW && configured > CLAUDE_DEFAULT_CONTEXT_WINDOW))
+  ) {
+    window = configured
+  }
+  return inferClaudeContextWindowFloor(args.contextTokens, window)
+}
 
 function stripModelWindowSuffix(raw: string): string {
   return raw.replace(/\[[^\]]+\]$/, '').trim()
@@ -162,7 +240,7 @@ function readClaudeLocalConfig(): {
     const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude')
     const settingsPath = join(configDir, 'settings.json')
     if (existsSync(settingsPath)) {
-      const parsed = JSON.parse(readFileSync(settingsPath, 'utf8')) as {
+      const parsed = JSON.parse(readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, '')) as {
         model?: string
         env?: Record<string, string>
       }
@@ -405,7 +483,7 @@ export function parseClaudeResultUsage(
   const usageRec = asRecord(msg.usage)
   const modelUsageRec = asRecord(msg.modelUsage)
 
-  let contextWindow = prev?.contextWindow
+  let candidateWindow = prev?.contextWindow
   if (modelUsageRec) {
     const primaryLower = options?.primaryModel?.trim().toLowerCase() || ''
     const primaryStripped = primaryLower ? stripModelWindowSuffix(primaryLower) : ''
@@ -432,11 +510,18 @@ export function parseClaudeResultUsage(
         (typeof entry?.cacheCreationInputTokens === 'number' ? entry.cacheCreationInputTokens : 0)
       const keyLower = modelKey.toLowerCase()
       const keyStripped = stripModelWindowSuffix(keyLower)
+      const canonicalLower =
+        typeof entry?.canonicalModel === 'string' ? entry.canonicalModel.trim().toLowerCase() : ''
+      const canonicalStripped = canonicalLower ? stripModelWindowSuffix(canonicalLower) : ''
       const matchesPrimary =
         Boolean(primaryLower) &&
         (keyLower === primaryLower ||
           keyStripped === primaryStripped ||
-          keyLower.includes(primaryStripped))
+          keyLower.includes(primaryStripped) ||
+          (Boolean(canonicalLower) &&
+            (canonicalLower === primaryLower ||
+              canonicalStripped === primaryStripped ||
+              canonicalLower.includes(primaryStripped))))
       const isHaiku = keyLower.includes('haiku')
 
       const score =
@@ -452,23 +537,8 @@ export function parseClaudeResultUsage(
     }
 
     if (bestWindow !== undefined) {
-      contextWindow = bestWindow
+      candidateWindow = bestWindow
     }
-  }
-
-  const configuredWindow = options?.configuredContextWindow
-  if (
-    configuredWindow &&
-    configuredWindow > 0 &&
-    (contextWindow === undefined ||
-      (contextWindow === CLAUDE_DEFAULT_CONTEXT_WINDOW &&
-        configuredWindow > CLAUDE_DEFAULT_CONTEXT_WINDOW))
-  ) {
-    contextWindow = configuredWindow
-  }
-
-  if (!usageRec && contextWindow === undefined) {
-    return prev
   }
 
   const inputTokens =
@@ -488,6 +558,16 @@ export function parseClaudeResultUsage(
   const fallbackContext =
     (inputTokens ?? 0) + (cachedInputTokens ?? 0) + (cacheCreationInputTokens ?? 0)
   const contextTokens = prev?.contextTokens ?? (fallbackContext > 0 ? fallbackContext : undefined)
+
+  const contextWindow = resolveEffectiveClaudeContextWindow({
+    liveWindow: candidateWindow,
+    configuredWindow: options?.configuredContextWindow,
+    contextTokens
+  })
+
+  if (!usageRec && contextWindow === undefined) {
+    return prev
+  }
 
   const durationApiMs =
     typeof msg.duration_api_ms === 'number' &&
@@ -659,7 +739,12 @@ export function stripClaudeSubagentHandBack(output: string): string {
 }
 
 interface TrackedClaudeTask {
-  toolUseId?: string
+  /** Spawning Agent/Task tool_use_id; never overwritten by later SendMessage tool_use_ids. */
+  canonicalToolUseId?: string
+  /** Current active run alias (rotates when SendMessage resumes the same task_id). */
+  activeRunToolUseId?: string
+  supersededToolUseIds: Set<string>
+  seenNotificationUuids: Set<string>
   backgrounded: boolean
   ignored: boolean
   terminal: boolean
@@ -683,13 +768,19 @@ export class ClaudeTaskFrameTracker {
   private readonly tasks = new Map<string, TrackedClaudeTask>()
 
   toolUseIdFor(taskId: string): string | undefined {
-    return this.tasks.get(taskId)?.toolUseId
+    return this.tasks.get(taskId)?.canonicalToolUseId
   }
 
   private track(taskId: string): TrackedClaudeTask {
     let task = this.tasks.get(taskId)
     if (!task) {
-      task = { backgrounded: false, ignored: false, terminal: false }
+      task = {
+        supersededToolUseIds: new Set(),
+        seenNotificationUuids: new Set(),
+        backgrounded: false,
+        ignored: false,
+        terminal: false
+      }
       this.tasks.set(taskId, task)
     }
     return task
@@ -707,8 +798,6 @@ export class ClaudeTaskFrameTracker {
     const frameToolUseId =
       readNonEmptyString(msg.tool_use_id) ?? readNonEmptyString(updatePatch?.tool_use_id)
     const task = taskId ? this.track(taskId) : null
-    if (task && frameToolUseId) task.toolUseId = frameToolUseId
-    const toolUseId = frameToolUseId ?? task?.toolUseId
     if (task?.ignored) return []
 
     let patch: Partial<SubagentMeta> | null = null
@@ -719,19 +808,42 @@ export class ClaudeTaskFrameTracker {
         task.ignored = true
         return []
       }
-      // A start after the task already ended is a late frame.
-      if (task?.terminal) return []
+      let resumedAt: number | undefined
+      if (task?.terminal) {
+        if (frameToolUseId && frameToolUseId !== task.activeRunToolUseId) {
+          if (task.activeRunToolUseId) task.supersededToolUseIds.add(task.activeRunToolUseId)
+          task.activeRunToolUseId = frameToolUseId
+          task.canonicalToolUseId ??= frameToolUseId
+          task.terminal = false
+          resumedAt = Date.now()
+        } else {
+          // A start after the task already ended with the same/no alias is a late frame.
+          return []
+        }
+      } else if (task && frameToolUseId) {
+        task.canonicalToolUseId ??= frameToolUseId
+        if (task.activeRunToolUseId && task.activeRunToolUseId !== frameToolUseId) {
+          task.supersededToolUseIds.add(task.activeRunToolUseId)
+        }
+        task.activeRunToolUseId = frameToolUseId
+      }
       if (task && typeof msg.is_backgrounded === 'boolean') task.backgrounded = msg.is_backgrounded
       const description = readNonEmptyString(msg.description)
       const subagentType = readTaskAgentName(msg)
       patch = {
         ...idPatch,
         status: 'running',
+        ...(resumedAt !== undefined ? { resumedAt } : {}),
         ...(description ? { description } : {}),
         ...(subagentType ? { subagentType } : {}),
         ...(typeof msg.is_backgrounded === 'boolean' ? { isBackgrounded: msg.is_backgrounded } : {})
       }
     } else if (subtype === 'task_progress') {
+      if (frameToolUseId && task?.supersededToolUseIds.has(frameToolUseId)) return []
+      if (task && frameToolUseId && !task.canonicalToolUseId) {
+        task.canonicalToolUseId = frameToolUseId
+        task.activeRunToolUseId ??= frameToolUseId
+      }
       const lastToolName = readNonEmptyString(msg.last_tool_name)
       const summary = readNonEmptyString(msg.summary)
       const activity = readNonEmptyString(msg.description)
@@ -743,6 +855,11 @@ export class ClaudeTaskFrameTracker {
         ...(activity && !task?.terminal ? { activity } : {})
       }
     } else if (subtype === 'task_updated') {
+      if (frameToolUseId && task?.supersededToolUseIds.has(frameToolUseId)) return []
+      if (task && frameToolUseId && !task.canonicalToolUseId) {
+        task.canonicalToolUseId = frameToolUseId
+        task.activeRunToolUseId ??= frameToolUseId
+      }
       if (task && typeof updatePatch?.is_backgrounded === 'boolean') {
         task.backgrounded = updatePatch.is_backgrounded
       }
@@ -764,6 +881,14 @@ export class ClaudeTaskFrameTracker {
           : {})
       }
     } else if (subtype === 'task_notification') {
+      if (frameToolUseId && task?.supersededToolUseIds.has(frameToolUseId)) return []
+      const notifUuid = readNonEmptyString(msg.uuid)
+      if (notifUuid && task?.seenNotificationUuids.has(notifUuid)) return []
+      if (notifUuid && task) task.seenNotificationUuids.add(notifUuid)
+      if (task && frameToolUseId && !task.canonicalToolUseId) {
+        task.canonicalToolUseId = frameToolUseId
+        task.activeRunToolUseId ??= frameToolUseId
+      }
       const rawStatus = typeof msg.status === 'string' ? msg.status : ''
       const status: SubagentMeta['status'] =
         rawStatus === 'failed' || rawStatus === 'stopped' ? rawStatus : 'completed'
@@ -777,6 +902,7 @@ export class ClaudeTaskFrameTracker {
       }
     }
 
+    const toolUseId = task?.canonicalToolUseId ?? frameToolUseId
     if (!toolUseId || !patch || Object.keys(patch).length === 0) return []
     return [{ kind: 'subagent', toolUseId, patch }]
   }
@@ -789,7 +915,7 @@ export class ClaudeTaskFrameTracker {
       // Ambient tasks (watchers, skip-transcript work) are not activity.
       if (!entry || !taskId || entry.ambient === true) continue
       const subagentType = readTaskAgentName(entry)
-      const toolUseId = this.tasks.get(taskId)?.toolUseId
+      const toolUseId = this.tasks.get(taskId)?.canonicalToolUseId
       tasks.push({
         taskId,
         taskType: readNonEmptyString(entry.task_type) ?? 'unknown',
@@ -872,18 +998,35 @@ function claudeUserMessage(
   }
 }
 
-// As of Claude Code 2.1.339, 'next' joins the first request after automatic compaction.
-function nextAfterCompaction(version: unknown): boolean {
+function claudeVersionAtLeast(
+  version: unknown,
+  minMajor: number,
+  minMinor: number,
+  minPatch: number
+): boolean {
   const parts = typeof version === 'string' && version.match(/^(\d+)\.(\d+)\.(\d+)/)
   if (!parts) return false
   const [, major, minor, patch] = parts.map(Number)
-  return major > 2 || (major === 2 && (minor > 1 || (minor === 1 && patch >= 339)))
+  if (major !== minMajor) return major > minMajor
+  if (minor !== minMinor) return minor > minMinor
+  return patch >= minPatch
+}
+
+// As of Claude Code 2.1.339, 'next' joins the first request after automatic compaction.
+function nextAfterCompaction(version: unknown): boolean {
+  return claudeVersionAtLeast(version, 2, 1, 339)
+}
+
+// Earlier CLIs hold interrupts, messages and model switches behind a context usage check.
+function checksContextWithoutQueueing(version: unknown): boolean {
+  return claudeVersionAtLeast(version, 2, 1, 304)
 }
 
 export interface ClaudeQueryHandle extends AsyncIterable<unknown> {
   interrupt?: () => Promise<unknown>
   setModel?: (model?: string) => Promise<void>
   setPermissionMode?: (mode: string) => Promise<unknown>
+  getContextUsage?: (opts?: { detail?: 'summary' | 'full' }) => Promise<unknown>
   stopTask?: (taskId: string) => Promise<void>
   close?: () => void
 }
@@ -1032,6 +1175,14 @@ interface PersistentClaudeSession {
   initialized: boolean
   interrupting: boolean
   nextAfterCompaction: boolean
+  checksContextWithoutQueueing: boolean
+  modelEpoch: number
+  observedContextWindow: number | null
+  observedContextWindowSource: 'report' | 'result' | 'floor' | null
+  observedWindowModel: string | null
+  contextWindowProbedOnInit: boolean
+  contextWindowProbedOnAssistant: boolean
+  contextWindowProbeInFlight: boolean
   localCfg: ReturnType<typeof readClaudeLocalConfig>
   queue: ClaudeUserMessageQueue
   query: ClaudeQueryHandle
@@ -1127,6 +1278,118 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
       turn.reject(outcome.error)
     }
     this.armIdleTimer(session)
+  }
+
+  private resetSessionObservedWindow(session: PersistentClaudeSession): void {
+    session.modelEpoch += 1
+    session.observedContextWindow = null
+    session.observedContextWindowSource = null
+    session.observedWindowModel = null
+    session.contextWindowProbedOnInit = false
+    session.contextWindowProbedOnAssistant = false
+    session.contextWindowProbeInFlight = false
+  }
+
+  private recordSessionObservedWindow(
+    session: PersistentClaudeSession,
+    windowTokens: number,
+    source: 'report' | 'result' | 'floor'
+  ): void {
+    const effective = resolveEffectiveClaudeContextWindow({
+      liveWindow: windowTokens,
+      configuredWindow: session.activeTurn?.effectiveConfiguredWindow,
+      contextTokens: session.activeTurn?.usage?.contextTokens
+    })
+    if (!effective) return
+    if (
+      effective === CLAUDE_DEFAULT_CONTEXT_WINDOW &&
+      session.observedContextWindow !== null &&
+      session.observedContextWindow > CLAUDE_DEFAULT_CONTEXT_WINDOW
+    ) {
+      return
+    }
+    if (
+      source !== 'report' &&
+      session.observedContextWindowSource === 'report' &&
+      session.observedContextWindow !== null &&
+      effective <= session.observedContextWindow
+    ) {
+      if (!session.observedWindowModel && session.activeTurn?.observedPrimaryModel) {
+        session.observedWindowModel = stripModelWindowSuffix(
+          session.activeTurn.observedPrimaryModel
+        ).toLowerCase()
+      }
+      return
+    }
+    session.observedContextWindow = effective
+    session.observedContextWindowSource = source
+    if (session.activeTurn?.observedPrimaryModel) {
+      session.observedWindowModel = stripModelWindowSuffix(
+        session.activeTurn.observedPrimaryModel
+      ).toLowerCase()
+    }
+    const turn = session.activeTurn
+    if (turn && !turn.settled && turn.usage) {
+      const nextWindow = resolveEffectiveClaudeContextWindow({
+        liveWindow: session.observedContextWindow,
+        configuredWindow: turn.effectiveConfiguredWindow,
+        contextTokens: turn.usage.contextTokens
+      })
+      if (nextWindow !== undefined && nextWindow !== turn.usage.contextWindow) {
+        turn.usage = { ...turn.usage, contextWindow: nextWindow }
+        turn.request.callbacks.onUsage?.(turn.usage)
+      }
+    }
+  }
+
+  private async probeSessionContextWindow(
+    session: PersistentClaudeSession,
+    phase: 'init' | 'assistant'
+  ): Promise<void> {
+    if (
+      session.closed ||
+      !session.checksContextWithoutQueueing ||
+      typeof session.query.getContextUsage !== 'function' ||
+      session.contextWindowProbeInFlight ||
+      session.observedContextWindow !== null
+    ) {
+      return
+    }
+    if (phase === 'init' && session.contextWindowProbedOnInit) return
+    if (phase === 'assistant' && session.contextWindowProbedOnAssistant) return
+
+    session.contextWindowProbeInFlight = true
+    if (phase === 'init') {
+      session.contextWindowProbedOnInit = true
+    } else {
+      session.contextWindowProbedOnAssistant = true
+    }
+    const epoch = session.modelEpoch
+    let timer: ReturnType<typeof setTimeout> | null = null
+    try {
+      const answer = await Promise.race([
+        session.query.getContextUsage({ detail: 'summary' }),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error('getContextUsage probe timed out'))
+          }, CLAUDE_CONTEXT_USAGE_PROBE_TIMEOUT_MS)
+          timer.unref?.()
+        })
+      ])
+      if (!session.closed && session.modelEpoch === epoch) {
+        const windowTokens = parseClaudeContextUsageWindow(answer)
+        if (windowTokens !== null && windowTokens > 0) {
+          this.recordSessionObservedWindow(session, windowTokens, 'report')
+        }
+      }
+    } catch {
+      // Best-effort probe must never disrupt or fail a turn.
+    } finally {
+      if (timer) clearTimeout(timer)
+      if (session.modelEpoch === epoch) {
+        session.contextWindowProbeInFlight = false
+      }
+    }
   }
 
   private disposeSession(session: PersistentClaudeSession, error?: Error): void {
@@ -1364,6 +1627,14 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
       initialized: false,
       interrupting: false,
       nextAfterCompaction: false,
+      checksContextWithoutQueueing: false,
+      modelEpoch: 0,
+      observedContextWindow: null,
+      observedContextWindowSource: null,
+      observedWindowModel: null,
+      contextWindowProbedOnInit: false,
+      contextWindowProbedOnAssistant: false,
+      contextWindowProbeInFlight: false,
       localCfg: readClaudeLocalConfig(),
       queue,
       query,
@@ -1465,6 +1736,9 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
           }
           if (isInit) {
             session.nextAfterCompaction = nextAfterCompaction(msg.claude_code_version)
+            session.checksContextWithoutQueueing = checksContextWithoutQueueing(
+              msg.claude_code_version
+            )
           }
           if (turn.handoffTimer && msgType === 'system' && msg.subtype === 'session_state_changed' && msg.state === 'idle') {
             this.disposeSession(session, new Error('Claude 已空闲，未确认补充消息'))
@@ -1484,7 +1758,20 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
         const syncObservedModel = (candidateModel: unknown): void => {
           if (typeof candidateModel !== 'string' || !candidateModel.trim()) return
           const trimmedModel = candidateModel.trim()
-          if (!turn.observedPrimaryModel || !trimmedModel.toLowerCase().includes('haiku')) {
+          const lowerModel = trimmedModel.toLowerCase()
+          if (lowerModel === '<synthetic>') return
+          const normalizedConcrete =
+            lowerModel.startsWith('claude-') && !lowerModel.includes('haiku')
+              ? stripModelWindowSuffix(lowerModel)
+              : null
+          if (
+            normalizedConcrete &&
+            session.observedWindowModel &&
+            session.observedWindowModel !== normalizedConcrete
+          ) {
+            this.resetSessionObservedWindow(session)
+          }
+          if (!turn.observedPrimaryModel || !lowerModel.includes('haiku')) {
             turn.observedPrimaryModel = trimmedModel
           }
           const specWin = parseContextWindowFromModelSpec(trimmedModel)
@@ -1514,6 +1801,9 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
           }
           if (!parentToolUseId) {
             syncObservedModel(msg.model)
+            if (msg.subtype === 'init' && session.observedContextWindow === null) {
+              void this.probeSessionContextWindow(session, 'init')
+            }
           }
           continue
         }
@@ -1592,6 +1882,9 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
           turn.checkpoint = readNonEmptyString(msg.uuid)
           const inner = asRecord(msg.message)
           syncObservedModel(inner?.model)
+          if (session.observedContextWindow === null) {
+            void this.probeSessionContextWindow(session, 'assistant')
+          }
           const msgUsage = asRecord(inner?.usage)
           if (msgUsage) {
             turn.usage = parseClaudeAssistantUsage(msgUsage, turn.usage)
@@ -1607,14 +1900,27 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
             if (totalStreamedStepOut > (turn.usage.outputTokens ?? 0)) {
               turn.usage = { ...turn.usage, outputTokens: totalStreamedStepOut }
             }
-            if (
-              turn.effectiveConfiguredWindow &&
-              turn.effectiveConfiguredWindow > 0 &&
-              (turn.usage.contextWindow === undefined ||
-                (turn.usage.contextWindow === CLAUDE_DEFAULT_CONTEXT_WINDOW &&
-                  turn.effectiveConfiguredWindow > CLAUDE_DEFAULT_CONTEXT_WINDOW))
-            ) {
-              turn.usage = { ...turn.usage, contextWindow: turn.effectiveConfiguredWindow }
+            const resolvedWindow = resolveEffectiveClaudeContextWindow({
+              liveWindow: turn.usage.contextWindow ?? session.observedContextWindow,
+              configuredWindow: turn.effectiveConfiguredWindow,
+              contextTokens: turn.usage.contextTokens
+            })
+            if (resolvedWindow !== undefined) {
+              if (
+                session.observedContextWindow === null &&
+                turn.usage.contextTokens !== undefined &&
+                turn.usage.contextTokens > CLAUDE_DEFAULT_CONTEXT_WINDOW &&
+                resolvedWindow > CLAUDE_DEFAULT_CONTEXT_WINDOW
+              ) {
+                session.observedContextWindow = resolvedWindow
+                session.observedContextWindowSource = 'floor'
+                if (turn.observedPrimaryModel) {
+                  session.observedWindowModel = stripModelWindowSuffix(
+                    turn.observedPrimaryModel
+                  ).toLowerCase()
+                }
+              }
+              turn.usage = { ...turn.usage, contextWindow: resolvedWindow }
             }
             turn.request.callbacks.onUsage?.(turn.usage)
           }
@@ -1689,9 +1995,15 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
         if (msgType === 'result') {
           // Only the root result belongs to this turn; a subagent's result never ends or fails it.
           if (parentToolUseId) continue
+          const resultConfiguredWindow =
+            session.observedContextWindowSource === 'report' &&
+            session.observedContextWindow !== null &&
+            session.observedContextWindow > CLAUDE_DEFAULT_CONTEXT_WINDOW
+              ? Math.max(session.observedContextWindow, turn.effectiveConfiguredWindow ?? 0)
+              : turn.effectiveConfiguredWindow
           const parsedResultUsage = parseClaudeResultUsage(msg, turn.usage, {
             primaryModel: turn.observedPrimaryModel ?? turn.request.modelId,
-            configuredContextWindow: turn.effectiveConfiguredWindow
+            configuredContextWindow: resultConfiguredWindow
           })
           if (parsedResultUsage) {
             const totalStepOut = turn.accumulatedStepOutputTokens + turn.currentStepOutputTokens
@@ -1699,6 +2011,9 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
               totalStepOut > (parsedResultUsage.outputTokens ?? 0)
                 ? { ...parsedResultUsage, outputTokens: totalStepOut }
                 : parsedResultUsage
+            if (turn.usage.contextWindow && turn.usage.contextWindow > 0) {
+              this.recordSessionObservedWindow(session, turn.usage.contextWindow, 'result')
+            }
             turn.request.callbacks.onUsage?.(turn.usage)
           }
           const stopped = turn.stopped || turn.request.signal.aborted
@@ -1883,6 +2198,10 @@ export class ClaudeSdkAdapter implements StructuredAgentAdapter {
               requestedModelId && requestedModelId !== 'default' ? requestedModelId : undefined
             )
             session.modelId = requestedModelId
+            this.resetSessionObservedWindow(session)
+            if (session.checksContextWithoutQueueing) {
+              void this.probeSessionContextWindow(session, 'init')
+            }
           } catch {
             canReuse = false
           }

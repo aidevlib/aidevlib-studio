@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useEditor, EditorContent } from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
-import Placeholder from '@tiptap/extension-placeholder'
 import {
   AlertTriangle,
   ArrowUp,
@@ -48,6 +47,7 @@ import { EffortSlider } from './EffortSlider'
 import { PermissionModePicker } from './PermissionModePicker'
 import { ContextUsageBadge } from './ContextUsageBadge'
 import { computeActiveContextUsage } from './context-usage'
+import { resolveComposerOverlayState } from './composer-placeholder'
 import { ImageLightbox } from '@/components/chat/ImageLightbox'
 import {
   CommandFlagChip,
@@ -339,8 +339,22 @@ export function FloatingPillComposer({
   const isMisplacedSubmitBlocked = Boolean(
     misplacedCommand && blockedMisplacedText !== null && blockedMisplacedText === draftText.trim()
   )
-  const activePromptSuggestion =
-    activeThreadId && !isRunning && !hasText && !attachments.length ? promptSuggestion : null
+  const [editorIsEmpty, setEditorIsEmpty] = useState(
+    () => (currentDraft?.text ?? '').length === 0
+  )
+  const [isComposing, setIsComposing] = useState(false)
+  const placeholderText = `给 ${PROVIDER_DISPLAY_NAMES[provider]} 发消息`
+  const overlayState = resolveComposerOverlayState({
+    activeThreadId,
+    isRunning,
+    editorIsEmpty,
+    hasText,
+    isComposing,
+    hasAttachments: attachments.length > 0,
+    promptSuggestion,
+    placeholderText
+  })
+  const activePromptSuggestion = overlayState.kind === 'suggestion' ? overlayState.text : null
   const activeWorkflowMeta = useMemo(() => {
     const parsed = parseWorkbenchCommandInput(draftText)
     if (!parsed) return null
@@ -453,9 +467,6 @@ export function FloatingPillComposer({
     dismissPromptSuggestion: () => {}
   })
 
-  const placeholderText = `给 ${PROVIDER_DISPLAY_NAMES[provider]} 发消息`
-  const effectivePlaceholder = activePromptSuggestion ? '' : placeholderText
-
   const editor = useEditor({
     content: parsePlainTextToComposerContent(currentDraft?.text ?? '', knownCommandCategories),
     extensions: [
@@ -469,11 +480,14 @@ export function FloatingPillComposer({
       }),
       SlashCommandChip,
       CommandFlagChip,
-      FileMentionChip,
-      Placeholder.configure({
-        placeholder: placeholderText
-      })
+      FileMentionChip
     ],
+    onCreate: ({ editor: ed }) => {
+      setEditorIsEmpty(ed.isEmpty && ed.state.doc.childCount <= 1)
+    },
+    onTransaction: ({ editor: ed }) => {
+      setEditorIsEmpty(ed.isEmpty && ed.state.doc.childCount <= 1)
+    },
     editorProps: {
       attributes: {
         class: cn(
@@ -670,6 +684,9 @@ export function FloatingPillComposer({
   useLayoutEffect(() => {
     const switched = draftKeyRef.current !== draftKey
     draftKeyRef.current = draftKey
+    if (switched) {
+      setIsComposing(false)
+    }
     if (!editor || editor.isDestroyed) return
     const savedText = useWorkbenchStore.getState().composerDraftsByKey[draftKey]?.text ?? ''
     const currentText = serializeComposerDocToText(editor.state.doc)
@@ -1226,13 +1243,12 @@ export function FloatingPillComposer({
   const acceptPromptSuggestion = useCallback(() => {
     if (!editor || !activeThreadId || !activePromptSuggestion) return
     const text = activePromptSuggestion
-    clearPromptSuggestion(activeThreadId)
     editor.commands.setContent(
       parsePlainTextToComposerContent(text, keyStateRef.current.knownCommandCategories),
       { emitUpdate: true }
     )
     editor.commands.focus('end')
-  }, [activePromptSuggestion, activeThreadId, clearPromptSuggestion, editor])
+  }, [activePromptSuggestion, activeThreadId, editor])
 
   const dismissPromptSuggestion = useCallback(() => {
     if (!activeThreadId) return
@@ -1259,16 +1275,6 @@ export function FloatingPillComposer({
     },
     [editor, handleSubmit]
   )
-
-  // Keep TipTap placeholder in sync when provider or ghost suggestion changes without reading refs in render
-  useEffect(() => {
-    if (!editor || editor.isDestroyed) return
-    const ext = editor.extensionManager.extensions.find((e) => e.name === 'placeholder')
-    if (ext && 'options' in ext && ext.options && typeof ext.options === 'object') {
-      ;(ext.options as { placeholder?: string }).placeholder = effectivePlaceholder
-      editor.view.dispatch(editor.state.tr)
-    }
-  }, [editor, effectivePlaceholder])
 
   // Sync latest handlers & popup state into ref every render
   useEffect(() => {
@@ -1542,7 +1548,13 @@ export function FloatingPillComposer({
           const hasImageFile = files.some((f) => f.type.startsWith('image/'))
           const key = draftKeyRef.current
 
-          if (eventPaths.length > 0 && shouldTreatPasteAsCopiedFiles(pastedText, eventPaths)) {
+          const isMacPlatform = platform === 'darwin'
+          const pasteOptions = { isMac: isMacPlatform }
+
+          if (
+            eventPaths.length > 0 &&
+            shouldTreatPasteAsCopiedFiles(pastedText, eventPaths, pasteOptions)
+          ) {
             e.preventDefault()
             void (async () => {
               const nativePaths =
@@ -1550,7 +1562,7 @@ export function FloatingPillComposer({
               const finalPaths =
                 nativePaths.length > 0 &&
                 (nativePaths.length >= eventPaths.length ||
-                  shouldTreatPasteAsCopiedFiles(pastedText, nativePaths))
+                  shouldTreatPasteAsCopiedFiles(pastedText, nativePaths, pasteOptions))
                   ? nativePaths
                   : eventPaths
               await handleLocalFilePaths(finalPaths, key)
@@ -1564,6 +1576,14 @@ export function FloatingPillComposer({
                 (await window.workbenchApi?.readClipboardCopiedFiles?.().catch(() => [])) ?? []
               if (nativePaths.length > 0) {
                 await handleLocalFilePaths(nativePaths, key)
+                return
+              }
+              const nativeImage =
+                (await window.workbenchApi?.readClipboardImage?.().catch(() => null)) ?? null
+              if (nativeImage) {
+                const prev =
+                  useWorkbenchStore.getState().composerDraftsByKey[key]?.attachments ?? []
+                setComposerDraftAttachments(key, mergeUniqueAttachments(prev, [nativeImage]))
               }
             })()
             return
@@ -1576,7 +1596,7 @@ export function FloatingPillComposer({
                 (await window.workbenchApi?.readClipboardCopiedFiles?.().catch(() => [])) ?? []
               if (
                 nativePaths.length > 0 &&
-                shouldTreatPasteAsCopiedFiles(pastedText, nativePaths) &&
+                shouldTreatPasteAsCopiedFiles(pastedText, nativePaths, pasteOptions) &&
                 (pastedText.trim() !== '' || nativePaths.some((p) => !isRasterImagePath(p)))
               ) {
                 await handleLocalFilePaths(nativePaths, key)
@@ -1592,7 +1612,10 @@ export function FloatingPillComposer({
             void (async () => {
               const nativePaths =
                 (await window.workbenchApi?.readClipboardCopiedFiles?.().catch(() => [])) ?? []
-              if (nativePaths.length > 0 && shouldTreatPasteAsCopiedFiles(pastedText, nativePaths)) {
+              if (
+                nativePaths.length > 0 &&
+                shouldTreatPasteAsCopiedFiles(pastedText, nativePaths, pasteOptions)
+              ) {
                 await handleLocalFilePaths(nativePaths, key)
               } else {
                 insertPastedPlainText(pastedText)
@@ -1829,25 +1852,31 @@ export function FloatingPillComposer({
         {/* Rich editor body (16px horizontal rhythm matching ChatGPT) */}
         <div
           className={cn(
-            'relative cursor-text',
+            'grid cursor-text',
             compact ? 'px-3.5 pt-2.5 pb-1' : 'px-4 pt-3.5 pb-1.5'
           )}
           onClick={() => editor?.commands.focus()}
+          onCompositionStart={() => setIsComposing(true)}
+          onCompositionEnd={() => setIsComposing(false)}
+          onBlur={() => setIsComposing(false)}
         >
-          {activePromptSuggestion && (
+          <EditorContent editor={editor} className="col-start-1 row-start-1 min-w-0" />
+          {overlayState.kind === 'suggestion' ? (
             <div
               className={cn(
-                'pointer-events-none absolute inset-x-0 top-0 flex items-start justify-between gap-2',
-                compact
-                  ? 'px-3.5 pt-2.5 text-[14px] leading-[1.5]'
-                  : 'px-4 pt-3.5 text-[15px] leading-[1.55]'
+                'pointer-events-none col-start-1 row-start-1 flex min-w-0 items-start justify-between gap-2 select-none',
+                compact ? 'text-[14px] leading-[1.5]' : 'text-[15px] leading-[1.55]'
               )}
             >
-              <span className="line-clamp-2 min-w-0 flex-1 text-[var(--text-tertiary)]">
-                {activePromptSuggestion}
+              <span
+                aria-hidden="true"
+                className="line-clamp-2 min-w-0 flex-1 text-[var(--text-tertiary)]"
+              >
+                {overlayState.text}
               </span>
               <button
                 type="button"
+                tabIndex={-1}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={(e) => {
                   e.stopPropagation()
@@ -1858,8 +1887,17 @@ export function FloatingPillComposer({
                 Tab 填入
               </button>
             </div>
-          )}
-          <EditorContent editor={editor} />
+          ) : overlayState.kind === 'placeholder' ? (
+            <div
+              aria-hidden="true"
+              className={cn(
+                'pointer-events-none col-start-1 row-start-1 min-w-0 truncate text-[var(--text-tertiary)] select-none',
+                compact ? 'text-[14px] leading-[1.5]' : 'text-[15px] leading-[1.55]'
+              )}
+            >
+              {overlayState.text}
+            </div>
+          ) : null}
         </div>
 
         {/* Bottom action bar inside composer (+ button optically aligned with 16px text edge) */}

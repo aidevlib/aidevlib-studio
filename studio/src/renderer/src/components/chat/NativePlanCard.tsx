@@ -41,7 +41,7 @@ export function composeAssistantMarkdown(
 ): string {
   const parts: string[] = []
   for (const item of items) {
-    if (item?.kind === 'text' && item.text.length > 0) {
+    if (item?.kind === 'text' && item.text.trim().length > 0) {
       parts.push(item.text)
     }
   }

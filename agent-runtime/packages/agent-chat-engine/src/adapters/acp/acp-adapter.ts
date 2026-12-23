@@ -37,6 +37,7 @@ import {
   getAcpDialectTraits,
   isAntigravityTaskKillCall,
   isAntigravityTaskKillTermination,
+  matchCursorReplyNotice,
   type AcpDialectTraits
 } from './acp-dialect-traits.js'
 import { AcpStepBoundaryTracker } from './acp-step-boundary.js'
@@ -246,6 +247,7 @@ interface ActiveAcpSession {
   runningExecutes: Map<string, ToolCallMeta>
   backgroundTasks: Map<string, BackgroundTaskInfo>
   pendingTaskKills: number
+  pendingReplyNotice: { raw: string; detail: string; provisional: boolean } | null
   stepBoundary: AcpStepBoundaryTracker
 }
 
@@ -839,6 +841,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
   private cachedModelsAt = 0
   private cachedLiveCommands: SlashCommandItem[] = []
   private readonly sharedProcesses = new Map<string, SharedAcpProcess>()
+  private readonly connectingProcesses = new Map<string, Promise<SharedAcpProcess>>()
   private readonly sessions = new Map<string, ActiveAcpSession>()
   private readonly traits: AcpDialectTraits
   private reactiveUpdateHandler:
@@ -965,6 +968,25 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       this.closeSharedProcess(existing)
     }
 
+    const inflight = this.connectingProcesses.get(safeCwd)
+    if (inflight) {
+      return inflight
+    }
+
+    const launchPromise = this.spawnSharedProcess(executablePath, safeCwd).finally(() => {
+      if (this.connectingProcesses.get(safeCwd) === launchPromise) {
+        this.connectingProcesses.delete(safeCwd)
+      }
+    })
+    this.connectingProcesses.set(safeCwd, launchPromise)
+    return launchPromise
+  }
+
+  private async spawnSharedProcess(
+    executablePath: string,
+    safeCwd: string
+  ): Promise<SharedAcpProcess> {
+
     const env: NodeJS.ProcessEnv = buildSpawnEnv({
       AGY_CLI_DISABLE_AUTO_UPDATE: '1'
     })
@@ -978,6 +1000,18 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     })
 
     let spawnError: Error | null = null
+    let proc: SharedAcpProcess | null = null
+    child.on('error', (err) => {
+      spawnError = err
+      if (proc) {
+        this.closeSharedProcess(proc, err)
+      }
+    })
+    child.once('exit', () => {
+      if (proc) {
+        this.closeSharedProcess(proc)
+      }
+    })
     let stderrTail = ''
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', (chunk: string) => {
@@ -987,11 +1021,25 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       // Ignore EPIPE when child exits before stdin flush
     })
 
-    let proc!: SharedAcpProcess
+    if (child.pid === undefined) {
+      await new Promise<void>((resolve) => process.nextTick(resolve))
+      const errAfterTick = spawnError as Error | null
+      if (errAfterTick) {
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          // Ignore already exited child
+        }
+        const detail = stderrTail.trim() ? ` (${stderrTail.trim().slice(0, 300)})` : ''
+        throw new Error(`${this.providerId} ACP 启动失败: ${errAfterTick.message}${detail}`)
+      }
+    }
+
+    let resolvedProc!: SharedAcpProcess
     const peer = new AcpJsonRpcPeer(child.stdout, child.stdin, {
-      onNotification: (method, params) => this.handleNotification(proc, method, params),
-      onRequest: (method, params) => this.handleIncomingRequest(proc, method, params),
-      onClose: (err) => this.closeSharedProcess(proc, err)
+      onNotification: (method, params) => this.handleNotification(resolvedProc, method, params),
+      onRequest: (method, params) => this.handleIncomingRequest(resolvedProc, method, params),
+      onClose: (err) => this.closeSharedProcess(resolvedProc, spawnError ?? err)
     })
 
     const formatStartError = (err: unknown): Error => {
@@ -1030,15 +1078,15 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
           },
           20_000
         )) as Record<string, unknown>
-        proc.initCaps = asRecord(initResult?.agentCapabilities)
+        resolvedProc.initCaps = asRecord(initResult?.agentCapabilities)
       } catch (err) {
         const formatted = formatStartError(err)
-        this.closeSharedProcess(proc, formatted)
+        this.closeSharedProcess(resolvedProc, formatted)
         throw formatted
       }
     })()
 
-    proc = {
+    resolvedProc = {
       cwd: safeCwd,
       executablePath,
       child,
@@ -1053,18 +1101,11 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       idleTimer: null,
       closed: false
     }
-    this.sharedProcesses.set(safeCwd, proc)
-
-    child.on('error', (err) => {
-      spawnError = err
-      this.closeSharedProcess(proc, err)
-    })
-    child.once('exit', () => {
-      this.closeSharedProcess(proc)
-    })
+    proc = resolvedProc
+    this.sharedProcesses.set(safeCwd, resolvedProc)
 
     await initialized
-    return proc
+    return resolvedProc
   }
 
   private newAcpSession(proc: SharedAcpProcess): Promise<OpenedAcpSession> {
@@ -1244,6 +1285,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       session.runningExecutes.clear()
       session.backgroundTasks.clear()
       session.pendingTaskKills = 0
+      session.pendingReplyNotice = null
       session.stepBoundary.reset()
       const prompts = new AcpTurnPrompts(session, applied ? 'default' : mode, () => {
         session.process.abandonedSessions.add(session.sessionId)
@@ -1252,6 +1294,11 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       session.prompts = prompts
       const interrupted = await prompts.run(prompt, this.providerId === 'antigravity')
       session.needsHandoff = false
+      const pendingNotice = session.pendingReplyNotice as ActiveAcpSession['pendingReplyNotice']
+      session.pendingReplyNotice = null
+      if (pendingNotice && !interrupted && !request.signal.aborted) {
+        throw new Error(pendingNotice.detail)
+      }
       return {
         nativeSessionId: session.sessionId,
         usage: session.activeUsage,
@@ -1265,6 +1312,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       }
       session.runningExecutes.clear()
       session.pendingTaskKills = 0
+      session.pendingReplyNotice = null
       session.running = false
       session.activeTurnCallbacks = null
       session.prompts = null
@@ -1355,6 +1403,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       runningExecutes: new Map(),
       backgroundTasks: new Map(),
       pendingTaskKills: 0,
+      pendingReplyNotice: null,
       stepBoundary: new AcpStepBoundaryTracker(this.traits.usageEndsModelStep)
     }
     this.sessions.set(threadId, session)
@@ -1532,10 +1581,27 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       })
     }
 
+    const flushProvisionalReplyNotice = (): void => {
+      if (session.pendingReplyNotice?.provisional) {
+        const { raw } = session.pendingReplyNotice
+        session.pendingReplyNotice = null
+        callbacks.onTextDelta(raw)
+      }
+    }
+
     if (kind === 'agent_message_chunk') {
       const content = asRecord(update.content)
       if (content?.type === 'text' && typeof content.text === 'string' && content.text.length > 0) {
         session.prompts?.onOutput()
+        if (this.providerId === 'cursor') {
+          flushProvisionalReplyNotice()
+          const notice = matchCursorReplyNotice(content.text)
+          if (notice) {
+            session.pendingReplyNotice = { raw: content.text, ...notice }
+            syncStepBoundary()
+            return
+          }
+        }
         callbacks.onTextDelta(content.text)
       }
       syncStepBoundary()
@@ -1546,6 +1612,7 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
       const content = asRecord(update.content)
       if (content?.type === 'text' && typeof content.text === 'string' && content.text.length > 0) {
         session.prompts?.onOutput()
+        if (this.providerId === 'cursor') flushProvisionalReplyNotice()
         callbacks.onThinkingDelta(content.text)
       }
       syncStepBoundary()
@@ -1553,7 +1620,10 @@ export class AcpAgentAdapter implements StructuredAgentAdapter {
     }
 
     if (kind === 'tool_call' || kind === 'tool_call_update') {
-      if (kind === 'tool_call') session.prompts?.onOutput()
+      if (kind === 'tool_call') {
+        session.prompts?.onOutput()
+        if (this.providerId === 'cursor') flushProvisionalReplyNotice()
+      }
       const toolCallId =
         typeof update.toolCallId === 'string' ? update.toolCallId : randomUUID()
       const existing = session.toolTitles.get(toolCallId)

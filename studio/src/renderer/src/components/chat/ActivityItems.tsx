@@ -18,6 +18,7 @@ import { Button } from '@/components/ui/button'
 import { Tooltip } from '@/components/ui/tooltip'
 import { openChatLink } from '@/lib/chat-link-router'
 import { cn } from '@/lib/cn'
+import { stripToolAnsiSequences } from '@shared/ansi-strip'
 import { buildProcessGroupSummary, type ProcessGroupSummary } from './process-group-summary'
 
 function formatDuration(ms?: number): string {
@@ -155,7 +156,7 @@ export function ToolStepRow({ item }: { item: TurnItemRecord }): React.JSX.Eleme
           )}
           {meta.output && (
             <pre className="thin-scroll m-0 max-h-56 overflow-auto px-3 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap text-[var(--text-secondary)]">
-              {meta.output}
+              {stripToolAnsiSequences(meta.output)}
             </pre>
           )}
           {!meta.command && !meta.output && meta.inputSummary && (

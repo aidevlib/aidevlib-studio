@@ -371,10 +371,40 @@ interface SharedCodexServer {
   peer: AcpJsonRpcPeer
   initialized: Promise<void>
   closed: boolean
+  staleAuth?: boolean
   activeTurnsByCodexThreadId: Map<string, ActiveCodexTurn>
   activeTurnsByWorkbenchThreadId: Map<string, ActiveCodexTurn>
   loadedCodexThreads: Map<string, { cwd: string; mode: PermissionMode }>
   idleTimer: ReturnType<typeof setTimeout> | null
+}
+
+const CODEX_AUTH_ERROR_PATTERN =
+  /unauthorized|notSignedIn|not signed in|http\s*401|status\s*401|authentication_error|invalid_api_key|token expired|token revoked/i
+
+export function isCodexUnauthorizedError(source: unknown): boolean {
+  if (!source) return false
+  if (typeof source === 'string') {
+    return CODEX_AUTH_ERROR_PATTERN.test(source)
+  }
+  if (source instanceof Error) {
+    return CODEX_AUTH_ERROR_PATTERN.test(source.message)
+  }
+  const rec = asRecord(source)
+  if (!rec) return false
+  if (rec.codexErrorInfo === 'unauthorized') return true
+  if (rec.httpStatusCode === 401 || rec.status === 401) return true
+  if (typeof rec.message === 'string' && CODEX_AUTH_ERROR_PATTERN.test(rec.message)) return true
+  if (
+    typeof rec.additionalDetails === 'string' &&
+    CODEX_AUTH_ERROR_PATTERN.test(rec.additionalDetails)
+  ) {
+    return true
+  }
+  return (
+    isCodexUnauthorizedError(rec.error) ||
+    isCodexUnauthorizedError(rec.turn) ||
+    isCodexUnauthorizedError(rec.data)
+  )
 }
 
 function codexTurnId(params: Record<string, unknown> | null): string | null {
@@ -441,6 +471,7 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
   private cachedModels: ModelOption[] | null = null
   private cachedModelsAt = 0
   private sharedServer: SharedCodexServer | null = null
+  private connectingServer: Promise<{ server: SharedCodexServer; reused: boolean }> | null = null
   private readonly workbenchToCodexThreadId = new Map<string, string>()
 
   constructor(options: CodexAppServerAdapterOptions = {}) {
@@ -466,6 +497,18 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
       clearTimeout(server.idleTimer)
       server.idleTimer = null
     }
+  }
+
+  private finalizeServerIdle(server: SharedCodexServer): void {
+    if (
+      server.staleAuth &&
+      server.activeTurnsByWorkbenchThreadId.size === 0 &&
+      server.activeTurnsByCodexThreadId.size === 0
+    ) {
+      this.closeServer(server)
+      return
+    }
+    this.armIdleTimer(server)
   }
 
   private armIdleTimer(server: SharedCodexServer): void {
@@ -670,6 +713,9 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
       turn.settled = true
       const completed = asRecord(rec.turn)
       if (completed?.status === 'failed' && !turn.stopped) {
+        if (isCodexUnauthorizedError(rec) || isCodexUnauthorizedError(completed.error)) {
+          server.staleAuth = true
+        }
         const message = asRecord(completed.error)?.message
         turn.reject(new Error(typeof message === 'string' ? message : 'Codex 回合执行失败'))
       } else {
@@ -680,6 +726,9 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
       // Upstream orca `codex-open-text-items.ts`: mark open drafts abandoned; discard only when retry produces output
       turn.openTextItems.markAbandoned()
     } else if (method === 'error' && !rec.willRetry) {
+      if (isCodexUnauthorizedError(rec)) {
+        server.staleAuth = true
+      }
       const message = rec.message ?? asRecord(rec.error)?.message
       const msg = typeof message === 'string' ? message : 'Codex turn error'
       turn.settled = true
@@ -826,11 +875,12 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
       existing &&
       !existing.closed &&
       !existing.peer.closed &&
+      !existing.staleAuth &&
       existing.executablePath === executablePath
     ) {
       this.clearIdleTimer(existing)
       await existing.initialized
-      if (!existing.closed && !existing.peer.closed) {
+      if (!existing.closed && !existing.peer.closed && !existing.staleAuth) {
         return { server: existing, reused: true }
       }
     }
@@ -838,6 +888,27 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
     if (existing) {
       this.closeServer(existing)
     }
+
+    if (this.connectingServer) {
+      const { server } = await this.connectingServer
+      if (!server.closed && !server.peer.closed && !server.staleAuth && server.executablePath === executablePath) {
+        return { server, reused: true }
+      }
+    }
+
+    const launchPromise = this.spawnSharedServer(executablePath, cwd).finally(() => {
+      if (this.connectingServer === launchPromise) {
+        this.connectingServer = null
+      }
+    })
+    this.connectingServer = launchPromise
+    return launchPromise
+  }
+
+  private async spawnSharedServer(
+    executablePath: string,
+    cwd: string
+  ): Promise<{ server: SharedCodexServer; reused: boolean }> {
 
     const safeCwd = resolveSafeSpawnCwd(cwd)
     const child = this.spawnFn(executablePath, ['app-server'], {
@@ -847,18 +918,45 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
       windowsHide: true,
       shell: needsWindowsCmdShell(executablePath)
     })
+    let spawnError: Error | null = null
+    let server: SharedCodexServer | null = null
+    child.on('error', (err) => {
+      spawnError = err
+      if (server) {
+        this.closeServer(server, err)
+      }
+    })
+    child.once('exit', () => {
+      if (server) {
+        this.closeServer(server)
+      }
+    })
     child.stdin.on('error', () => {
       // Ignore EPIPE on early exit
     })
 
-    let server!: SharedCodexServer
+    if (child.pid === undefined) {
+      await new Promise<void>((resolve) => process.nextTick(resolve))
+      const errAfterTick = spawnError as Error | null
+      if (errAfterTick) {
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          // Ignore already exited child
+        }
+        throw errAfterTick
+      }
+    }
+
+    let resolvedServer!: SharedCodexServer
     const peer = new AcpJsonRpcPeer(child.stdout, child.stdin, {
-      onNotification: (method, params) => this.handleServerNotification(server, method, params),
-      onRequest: (method, params) => this.handleServerRequest(server, method, params),
-      onClose: (err) => this.closeServer(server, err)
+      onNotification: (method, params) => this.handleServerNotification(resolvedServer, method, params),
+      onRequest: (method, params) => this.handleServerRequest(resolvedServer, method, params),
+      onClose: (err) => this.closeServer(resolvedServer, spawnError ?? err)
     })
 
     const initialized = (async () => {
+      if (spawnError) throw spawnError
       await peer.request(
         'initialize',
         { clientInfo: { name: 'aidevlib-studio', version: '0.1.0' }, capabilities: { experimentalApi: true } },
@@ -867,31 +965,27 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
       peer.notify('initialized', {})
     })()
 
-    server = {
+    resolvedServer = {
       executablePath,
       child,
       peer,
       initialized,
       closed: false,
+      staleAuth: false,
       activeTurnsByCodexThreadId: new Map(),
       activeTurnsByWorkbenchThreadId: new Map(),
       loadedCodexThreads: new Map(),
       idleTimer: null
     }
-    this.sharedServer = server
-
-    child.on('error', (err) => {
-      this.closeServer(server, err)
-    })
-    child.once('exit', () => {
-      this.closeServer(server)
-    })
+    server = resolvedServer
+    this.sharedServer = resolvedServer
 
     try {
       await initialized
     } catch (err) {
-      this.closeServer(server, err instanceof Error ? err : new Error(String(err)))
-      throw err
+      const rootErr = spawnError ?? (err instanceof Error ? err : new Error(String(err)))
+      this.closeServer(resolvedServer, rootErr)
+      throw rootErr
     }
 
     return { server, reused: false }
@@ -929,11 +1023,14 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
         this.cachedModelsAt = Date.now()
         return parsed
       }
-    } catch {
+    } catch (err) {
+      if (server && isCodexUnauthorizedError(err)) {
+        server.staleAuth = true
+      }
       // Fall back to static defaults when codex CLI is offline or unauthenticated
     } finally {
       if (server) {
-        this.armIdleTimer(server)
+        this.finalizeServerIdle(server)
       }
     }
     return [...CODEX_FALLBACK_MODELS]
@@ -1047,6 +1144,7 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
       !existingServer ||
       existingServer.closed ||
       existingServer.peer.closed ||
+      existingServer.staleAuth ||
       existingServer.executablePath !== probe.executablePath
     if (needsColdConnect) {
       request.callbacks.onPhaseChange?.('connecting')
@@ -1056,8 +1154,13 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
     try {
       if (request.signal.aborted) return cancelled
       return await this.runServerTurn(server, request)
+    } catch (err) {
+      if (isCodexUnauthorizedError(err)) {
+        server.staleAuth = true
+      }
+      throw err
     } finally {
-      this.armIdleTimer(server)
+      this.finalizeServerIdle(server)
     }
   }
 
@@ -1241,7 +1344,7 @@ export class CodexAppServerAdapter implements StructuredAgentAdapter {
     if (targetCodexId) {
       server.loadedCodexThreads.delete(targetCodexId)
     }
-    this.armIdleTimer(server)
+    this.finalizeServerIdle(server)
   }
 
   async disposeAll(): Promise<void> {

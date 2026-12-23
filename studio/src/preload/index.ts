@@ -120,6 +120,7 @@ const workbenchApi: WorkbenchApi = {
     }
   },
   readClipboardCopiedFiles: () => ipcRenderer.invoke('clipboard:readCopiedFiles'),
+  readClipboardImage: () => ipcRenderer.invoke('clipboard:readImage'),
   resolveLocalFileAttachments: (paths, projectRoot) =>
     ipcRenderer.invoke('files:resolveLocalAttachments', paths, projectRoot),
 

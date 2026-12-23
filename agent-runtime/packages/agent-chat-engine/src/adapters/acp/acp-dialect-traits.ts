@@ -100,3 +100,24 @@ export function isAntigravityTaskKillTermination(
     output.startsWith(ANTIGRAVITY_TERMINATED_PREFIX)
   )
 }
+
+const CURSOR_BILLING_NOTICE = /^\n\n(?:Upgrade your plan|Add a payment method) to continue$/
+const CURSOR_TRANSPORT_NOTICE = /^\n\nError: RetriableError: [^\n]+$/
+
+/**
+ * Upstream orca `src/main/acp/acp-dialects/cursor-dialect.ts`:
+ * cursor-agent sends billing refusals and retriable transport failures as ordinary reply chunks
+ * followed by `end_turn`. Transport notices are provisional: later output or a tool call releases
+ * them as normal prose; ending the turn on them fails the turn with the notice text.
+ */
+export function matchCursorReplyNotice(
+  text: string
+): { detail: string; provisional: boolean } | null {
+  if (CURSOR_BILLING_NOTICE.test(text)) {
+    return { detail: text.trim(), provisional: false }
+  }
+  if (CURSOR_TRANSPORT_NOTICE.test(text)) {
+    return { detail: text.trim(), provisional: true }
+  }
+  return null
+}

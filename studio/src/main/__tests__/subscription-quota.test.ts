@@ -1,4 +1,15 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+
+vi.mock('../services/subscription-quota/quota-utils', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/subscription-quota/quota-utils')>()
+  return {
+    ...actual,
+    readMacKeychainPassword: vi.fn(async () => null)
+  }
+})
 import type {
   EngineStreamEvent,
   ProviderId,
@@ -23,6 +34,11 @@ import {
   resolveAntigravityUsageArgs,
   resolveKimiRuntimeAuth
 } from '../services/subscription-quota/parsers'
+import {
+  fetchClaudeQuota,
+  parseRetryAfterMs,
+  resetClaudeQuotaHoldState
+} from '../services/subscription-quota/provider-fetchers'
 import {
   SubscriptionQuotaService,
   type SubscriptionQuotaEnginePort
@@ -516,6 +532,7 @@ describe('SubscriptionQuotaService', () => {
     expect(codexFetcher).toHaveBeenCalledTimes(1)
 
     // Post-turn refresh: triggers only for subscribed provider ('claude'), NOT api_key ('codex')
+    currentTime += 5 * 60_000
     vi.useFakeTimers()
     try {
       const nextClaudeResult: ProviderSubscriptionQuota = {
@@ -557,6 +574,218 @@ describe('SubscriptionQuotaService', () => {
     } finally {
       vi.useRealTimers()
       service.dispose()
+    }
+  })
+
+  it('parses Retry-After, handles Codex monthly windows, Antigravity emptyQuotaNote, and OpenCode BOM auth.json', () => {
+    expect(parseRetryAfterMs('120', 1000)).toBe(120_000)
+    expect(parseRetryAfterMs(new Date(61_000).toUTCString(), 1000)).toBe(60_000)
+    expect(parseRetryAfterMs('invalid', 1000)).toBeNull()
+
+    const codex = parseCodexBackendUsagePayload({
+      plan_type: 'plus',
+      rate_limit: {
+        primary_window: { used_percent: 25, limit_window_seconds: 10079 * 60, reset_at: 1_900_000_000 },
+        secondary_window: { used_percent: 60, limit_window_seconds: 40260 * 60, reset_at: 1_900_100_000 }
+      }
+    })
+    expect(codex.windows.map((w) => w.id)).toEqual(['weekly', 'monthly'])
+
+    const agyNote = parseAntigravityUsageStdout(
+      JSON.stringify({
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            plan_type: 'enterprise',
+            groups: [
+              { name: 'Managed', description: '由组织统一计费，无个人额度上限', buckets: [] }
+            ]
+          }
+        }
+      })
+    )
+    expect(agyNote).toEqual({
+      windows: [],
+      planType: 'enterprise',
+      emptyQuotaNote: '由组织统一计费，无个人额度上限'
+    })
+
+    expect(extractOpenCodeGoKeyFromAuthJson('\uFEFF{"opencode-go":{"type":"api","key":"sk-go-1"}}')).toBe(
+      'sk-go-1'
+    )
+    resetClaudeQuotaHoldState()
+  })
+
+  it('suppresses automatic post-turn refresh while cached Claude quota is in error or inside freshness window', async () => {
+    vi.useFakeTimers()
+    const listeners = new Set<(event: EngineStreamEvent) => void>()
+    const threads: Record<string, ThreadRecord> = {
+      'thr-claude': {
+        id: 'thr-claude',
+        projectId: 'p1',
+        title: 'Claude',
+        titleSource: 'user',
+        provider: 'claude',
+        modelId: 'opus',
+        effort: 'high',
+        nativeSessionId: null,
+        permissionMode: 'auto',
+        pinned: false,
+        archived: false,
+        workItemId: null,
+        threadKind: 'chat',
+        createdAt: 0,
+        updatedAt: 0
+      }
+    }
+    const probe: ProviderProbeInfo = {
+      id: 'claude',
+      name: 'Claude',
+      command: 'claude',
+      installed: true,
+      executablePath: '/usr/bin/claude',
+      version: '2.0.0',
+      installHint: '',
+      supportsImages: true,
+      probedAt: 0
+    }
+    let clock = 1_000_000
+    const claudeFetcher = vi
+      .fn<() => Promise<ProviderSubscriptionQuota>>()
+      .mockResolvedValueOnce({
+        providerId: 'claude',
+        eligibility: 'subscription',
+        status: 'ok',
+        planType: 'pro',
+        windows: [{ id: 'session', label: '5h', usedPercent: 10, windowMinutes: 300, resetsAt: null }],
+        updatedAt: clock,
+        error: null
+      })
+      .mockResolvedValueOnce({
+        providerId: 'claude',
+        eligibility: 'subscription',
+        status: 'error',
+        planType: 'pro',
+        windows: [],
+        updatedAt: clock + 600_000,
+        error: 'rate limited'
+      })
+
+    const service = new SubscriptionQuotaService({
+      engine: {
+        probeProviders: async () => [probe],
+        onEvent: (listener) => {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        getThread: (id) => threads[id] ?? null
+      },
+      now: () => clock,
+      fetchers: { claude: claudeFetcher }
+    })
+
+    try {
+      await service.getQuotas({ providerId: 'claude' })
+      expect(claudeFetcher).toHaveBeenCalledTimes(1)
+
+      // Within 5-minute freshness window -> automatic post-turn refresh skipped
+      clock += 60_000
+      for (const listener of listeners) {
+        listener({ type: 'turn.completed', threadId: 'thr-claude', turnId: 't1', status: 'completed', durationMs: 100, usage: null })
+      }
+      await vi.advanceTimersByTimeAsync(2_100)
+      expect(claudeFetcher).toHaveBeenCalledTimes(1)
+
+      // Explicit manual refresh hits error state -> subsequent automatic post-turn refreshes stay suppressed
+      clock += 540_000
+      await service.getQuotas({ providerId: 'claude', forceRefresh: true })
+      expect(claudeFetcher).toHaveBeenCalledTimes(2)
+      expect(service.getSnapshot().providers.claude.status).toBe('error')
+
+      clock += 600_000
+      for (const listener of listeners) {
+        listener({ type: 'turn.completed', threadId: 'thr-claude', turnId: 't2', status: 'completed', durationMs: 100, usage: null })
+      }
+      await vi.advanceTimersByTimeAsync(2_100)
+      expect(claudeFetcher).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+      service.dispose()
+    }
+  })
+
+  it('holds fetchClaudeQuota on 429 Retry-After and 401 token digest until token rotates', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'claude-quota-hold-'))
+    const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
+    const prevAnthropicKey = process.env.ANTHROPIC_API_KEY
+    const prevFetch = globalThis.fetch
+    process.env.CLAUDE_CONFIG_DIR = tmpDir
+    delete process.env.ANTHROPIC_API_KEY
+    resetClaudeQuotaHoldState()
+
+    const writeToken = (accessToken: string): void => {
+      writeFileSync(
+        join(tmpDir, '.credentials.json'),
+        JSON.stringify({ claudeAiOauth: { accessToken, subscriptionType: 'pro' } }),
+        'utf8'
+      )
+    }
+
+    try {
+      let nowMs = 1_000_000
+      const fetchMock = vi.fn<typeof fetch>()
+      globalThis.fetch = fetchMock
+
+      writeToken('tok-1')
+
+      // 1) 429 with Retry-After: 600s (> 5m floor)
+      fetchMock.mockResolvedValueOnce(
+        new Response('rate limited', { status: 429, headers: { 'retry-after': '600' } })
+      )
+      const r1 = await fetchClaudeQuota({ executablePath: '/usr/bin/claude', now: () => nowMs })
+      expect(r1.status).toBe('error')
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      // Still inside 600s Retry-After hold -> no network call
+      nowMs += 300_000
+      const r2 = await fetchClaudeQuota({ executablePath: '/usr/bin/claude', now: () => nowMs })
+      expect(r2.status).toBe('error')
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+
+      // Past 600s hold -> hits 401 auth hold
+      nowMs += 301_000
+      fetchMock.mockResolvedValueOnce(new Response('unauthorized', { status: 401 }))
+      const r3 = await fetchClaudeQuota({ executablePath: '/usr/bin/claude', now: () => nowMs })
+      expect(r3.status).toBe('error')
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+
+      // Same token digest -> stays held without network call
+      nowMs += 3_600_000
+      const r4 = await fetchClaudeQuota({ executablePath: '/usr/bin/claude', now: () => nowMs })
+      expect(r4.status).toBe('error')
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+
+      // Rotate token -> auth hold clears automatically and fetches fresh windows
+      writeToken('tok-2')
+      fetchMock.mockResolvedValueOnce(
+        new Response(JSON.stringify({ five_hour: { utilization: 42, resets_at: null } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      )
+      const r5 = await fetchClaudeQuota({ executablePath: '/usr/bin/claude', now: () => nowMs })
+      expect(r5.status).toBe('ok')
+      expect(r5.windows[0]?.usedPercent).toBe(42)
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+    } finally {
+      resetClaudeQuotaHoldState()
+      globalThis.fetch = prevFetch
+      if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = prevConfigDir
+      if (prevAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY
+      else process.env.ANTHROPIC_API_KEY = prevAnthropicKey
+      rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 })

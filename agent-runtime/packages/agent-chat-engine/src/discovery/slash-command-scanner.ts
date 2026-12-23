@@ -27,11 +27,49 @@ const ANTIGRAVITY_BUILTIN_COMMANDS: readonly SlashCommandItem[] = [
   { name: 'schedule', description: '创建定时或周期性自动任务', category: 'skill', source: 'cli-builtin' }
 ]
 
-function parseFrontmatter(raw: string): { name?: string; description?: string } {
-  const snippet = raw.slice(0, MAX_FRONTMATTER_BYTES)
+const BLOCK_SCALAR_HEADER = /^[|>](?:([1-9])[+-]?|[+-]([1-9])?)?(?:\s+#.*)?$/
+const DOUBLE_QUOTED_SCALAR = /^"((?:[^"\\]|\\[\s\S])*)"(?:\s+#[\s\S]*)?$/
+const SINGLE_QUOTED_SCALAR = /^'((?:[^']|'')*)'(?:\s+#[\s\S]*)?$/
+const DOUBLE_QUOTE_CLOSE = /^(?:[^"\\]|\\[\s\S])*"/
+const SINGLE_QUOTE_CLOSE = /^(?:[^']|'')*'(?!')/
+const NESTED_MAPPING_KEY = /^[A-Za-z0-9_-]+:(?:\s|$)/
+
+const foldYamlLines = (text: string): string =>
+  text.replace(/\n(\n*)/g, (_, blankLines: string) => blankLines || ' ')
+
+function decodeDoubleQuotedScalar(inner: string): string {
+  const unfolded = inner.replace(/\\\n/g, '')
+  return foldYamlLines(unfolded).replace(/\\(["\\nt/r]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4})/g, (m, esc: string) => {
+    if (esc === 'n') return '\n'
+    if (esc === 't') return '\t'
+    if (esc === 'r') return '\r'
+    if (esc === '"' || esc === '\\' || esc === '/') return esc
+    if (esc.startsWith('x') || esc.startsWith('u')) {
+      return String.fromCodePoint(Number.parseInt(esc.slice(1), 16))
+    }
+    return m
+  })
+}
+
+function stripYamlScalarQuotes(value: string): string {
+  const trimmed = value.trim()
+  const dq = DOUBLE_QUOTED_SCALAR.exec(trimmed)
+  if (dq?.[1] !== undefined) return decodeDoubleQuotedScalar(dq[1])
+  const sq = SINGLE_QUOTED_SCALAR.exec(trimmed)
+  if (sq?.[1] !== undefined) return foldYamlLines(sq[1]).replace(/''/g, "'")
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    return foldYamlLines(trimmed.slice(1, -1)).replace(/\\(["\\])/g, '$1')
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+    return foldYamlLines(trimmed.slice(1, -1)).replace(/''/g, "'")
+  }
+  return foldYamlLines(trimmed)
+}
+
+export function parseFrontmatter(raw: string): { name?: string; description?: string } {
+  const snippet = raw.replace(/^\uFEFF/, '').slice(0, MAX_FRONTMATTER_BYTES)
   const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(snippet)
   if (!fmMatch || !fmMatch[1]) {
-    // Fallback to first non-empty non-heading line
     const firstLine = snippet
       .split(/\r?\n/)
       .map((l) => l.trim())
@@ -39,36 +77,84 @@ function parseFrontmatter(raw: string): { name?: string; description?: string } 
     return firstLine ? { description: firstLine.slice(0, 140) } : {}
   }
 
-  const block = fmMatch[1]
-  let name: string | undefined
-  let description: string | undefined
-  const lines = block.split(/\r?\n/)
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] ?? ''
-    const nameMatch = /^name:\s*(.+)$/.exec(line)
-    if (nameMatch?.[1]) {
-      name = nameMatch[1].trim().replace(/^["']|["']$/g, '')
+  const lines = fmMatch[1].replace(/\r\n/g, '\n').replace(/\r$/, '').split('\n')
+  const fields: Record<string, string> = {}
+  let index = 0
+  while (index < lines.length) {
+    const line = lines[index] ?? ''
+    const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line)
+    if (!match?.[1]) {
+      index += 1
       continue
     }
-    const descMatch = /^description:\s*(.*)$/.exec(line)
-    if (descMatch) {
-      let value = (descMatch[1] ?? '').trim()
-      if (value === '|' || value === '>' || value === '>-' || value === '|-') {
-        const multi: string[] = []
-        for (let j = i + 1; j < lines.length; j++) {
-          const nextLine = lines[j] ?? ''
-          if (/^\s+/.test(nextLine)) {
-            multi.push(nextLine.trim())
-          } else {
+    const key = match[1]
+    let value = (match[2] ?? '').trim()
+
+    if (value === '' || value.startsWith('#')) {
+      index += 1
+      while (index < lines.length && /^\s*(?:#.*)?$/.test(lines[index] ?? '')) {
+        index += 1
+      }
+      if (
+        index >= lines.length ||
+        !/^\s/.test(lines[index] ?? '') ||
+        NESTED_MAPPING_KEY.test((lines[index] ?? '').trim()) ||
+        /^\s*-(?:\s|$)/.test(lines[index] ?? '')
+      ) {
+        fields[key] = ''
+        continue
+      }
+      value = (lines[index] ?? '').trim()
+    }
+
+    const blockHeader = BLOCK_SCALAR_HEADER.exec(value)
+    if (blockHeader) {
+      const block: string[] = []
+      let bodyIndent = Number(blockHeader[1] ?? blockHeader[2] ?? 0)
+      index += 1
+      while (index < lines.length) {
+        const nextLine = lines[index] ?? ''
+        const indent = nextLine.search(/\S/)
+        if (indent !== -1) {
+          bodyIndent ||= indent
+          if (indent === 0 || (indent < bodyIndent && nextLine[indent] === '#')) {
             break
           }
         }
-        value = multi.join(' ')
+        block.push(nextLine)
+        index += 1
       }
-      description = value.replace(/^["']|["']$/g, '').trim()
+      fields[key] = block.join(' ').replace(/\s+/g, ' ').trim()
+      continue
     }
+
+    const quote = value[0] === '"' || value[0] === "'" ? value[0] : null
+    const quoteClose = quote === '"' ? DOUBLE_QUOTE_CLOSE : SINGLE_QUOTE_CLOSE
+    let quoteOpen = quote !== null && !quoteClose.test(value.slice(1))
+    const folded: string[] = []
+    let segment: string | null = value
+    while (segment !== null) {
+      const commentStart = quote === null ? segment.search(/\s#/) : -1
+      folded.push(commentStart === -1 ? segment : segment.slice(0, commentStart))
+      const blankStart = index + 1
+      index = blankStart
+      while ((quote === null || quoteOpen) && index < lines.length && (lines[index] ?? '').trim() === '') {
+        index += 1
+      }
+      const next = lines[index] ?? ''
+      segment = null
+      if (commentStart === -1 && (quoteOpen ? /^\s/ : /^\s+[^\s#]/).test(next)) {
+        segment = '\n'.repeat(index - blankStart) + next.trim()
+        quoteOpen &&= !quoteClose.test(next.trim())
+      }
+    }
+    fields[key] = stripYamlScalarQuotes(folded.join('\n'))
   }
-  return { name, description }
+
+  return {
+    ...(fields.name ? { name: fields.name } : {}),
+    ...(fields.description ? { description: fields.description } : {})
+  }
 }
 
 function scanSkillFolder(

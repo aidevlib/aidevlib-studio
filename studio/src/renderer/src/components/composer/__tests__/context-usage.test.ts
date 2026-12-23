@@ -357,4 +357,89 @@ describe('context-usage', () => {
     expect(tel.totalModelDurationMs).toBe(47_100)
     expect(tel.totalToolDurationMs).toBe(40_100)
   })
+
+  it('inherits prior 1M contextWindow during streaming for the same model, ignores cross-model carryover, and applies >200K floor', () => {
+    const bareModels: ModelOption[] = [
+      { id: 'opus', label: 'Claude Opus 5.6', provider: 'claude', efforts: [], contextWindow: 200_000 },
+      { id: 'haiku', label: 'Claude Haiku', provider: 'claude', efforts: [], contextWindow: 200_000 }
+    ]
+
+    const streamingSameModelTurns: TelemetryTurn[] = [
+      { ...makeTurn({ id: 'u1', seq: 1, role: 'user', userText: 'first' }), modelId: 'opus' },
+      {
+        ...makeTurn({
+          id: 'a1',
+          seq: 2,
+          role: 'assistant',
+          usage: { inputTokens: 10, cachedInputTokens: 120_000, contextTokens: 120_010, contextWindow: 1_000_000 }
+        }),
+        modelId: 'opus'
+      },
+      { ...makeTurn({ id: 'u2', seq: 3, role: 'user', userText: 'second' }), modelId: 'opus' },
+      {
+        ...makeTurn({
+          id: 'a2',
+          seq: 4,
+          role: 'assistant',
+          status: 'streaming',
+          usage: { inputTokens: 12, cachedInputTokens: 149_988, contextTokens: 150_000 }
+        }),
+        modelId: 'opus'
+      }
+    ]
+    const inherited = computeActiveContextUsage(streamingSameModelTurns, 'claude', 'opus', bareModels)
+    expect(inherited.windowTokens).toBe(1_000_000)
+    expect(inherited.percent).toBe(15)
+    expect(inherited.tier).toBe('normal')
+    const tel = computeSessionTelemetry({ turns: streamingSameModelTurns, getItem: () => undefined, contextUsage: inherited })
+    expect(tel.remainingTokens).toBe(850_000)
+
+    // Cross-model switch (opus 1M -> haiku streaming without contextWindow) must NOT inherit 1M.
+    const switchedModelTurns: TelemetryTurn[] = [
+      { ...makeTurn({ id: 'u1', seq: 1, role: 'user', userText: 'first' }), modelId: 'opus' },
+      {
+        ...makeTurn({
+          id: 'a1',
+          seq: 2,
+          role: 'assistant',
+          usage: { inputTokens: 10, cachedInputTokens: 120_000, contextTokens: 120_010, contextWindow: 1_000_000 }
+        }),
+        modelId: 'opus'
+      },
+      { ...makeTurn({ id: 'u2', seq: 3, role: 'user', userText: 'switch' }), modelId: 'haiku' },
+      {
+        ...makeTurn({
+          id: 'a2',
+          seq: 4,
+          role: 'assistant',
+          status: 'streaming',
+          usage: { inputTokens: 10, cachedInputTokens: 60_000, contextTokens: 60_010 }
+        }),
+        modelId: 'haiku'
+      }
+    ]
+    const switched = computeActiveContextUsage(switchedModelTurns, 'claude', 'haiku', bareModels)
+    expect(switched.windowTokens).toBe(200_000)
+    expect(switched.percent).toBe(30)
+
+    // Single Claude turn exceeding 200K with stale 200K contextWindow upgrades to 1M floor.
+    const overflowTurns: TelemetryTurn[] = [
+      { ...makeTurn({ id: 'u1', seq: 1, role: 'user', userText: 'big' }), modelId: 'opus' },
+      {
+        ...makeTurn({
+          id: 'a1',
+          seq: 2,
+          role: 'assistant',
+          usage: { inputTokens: 10, cachedInputTokens: 286_990, contextTokens: 287_000, contextWindow: 200_000 }
+        }),
+        modelId: 'opus'
+      }
+    ]
+    const floored = computeActiveContextUsage(overflowTurns, 'claude', 'opus', bareModels)
+    expect(floored.windowTokens).toBe(1_000_000)
+    expect(floored.percent).toBe(29)
+    expect(floored.tier).toBe('normal')
+    const flooredTel = computeSessionTelemetry({ turns: overflowTurns, getItem: () => undefined, contextUsage: floored })
+    expect(flooredTel.remainingTokens).toBe(713_000)
+  })
 })

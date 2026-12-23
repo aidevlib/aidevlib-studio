@@ -17,6 +17,8 @@ import {
 
 const DEFAULT_CACHE_TTL_MS = 2 * 60_000
 const POST_TURN_REFRESH_DEBOUNCE_MS = 2_000
+const POST_TURN_MIN_INTERVAL_MS = 60_000
+const CLAUDE_POST_TURN_MIN_INTERVAL_MS = 5 * 60_000
 
 export interface SubscriptionQuotaEnginePort {
   probeProviders(forceRefresh?: boolean): Promise<ProviderProbeInfo[]>
@@ -98,12 +100,14 @@ export class SubscriptionQuotaService {
   async getQuotas(options?: {
     forceRefresh?: boolean
     providerId?: ProviderId
+    automatic?: boolean
   }): Promise<SubscriptionQuotaSnapshot> {
     if (this.disposed) {
       return this.getSnapshot()
     }
 
     const forceRefresh = options?.forceRefresh === true
+    const manualRefresh = forceRefresh && options?.automatic !== true
     const probes = await this.engine.probeProviders(false)
     const probeById = new Map<ProviderId, ProviderProbeInfo>(probes.map((p) => [p.id, p]))
     const targetIds: readonly ProviderId[] = options?.providerId
@@ -149,7 +153,7 @@ export class SubscriptionQuotaService {
       }
 
       tasks.push(
-        this.fetchProviderSingleFlight(providerId, probe.executablePath).then(() => {
+        this.fetchProviderSingleFlight(providerId, probe.executablePath, manualRefresh).then(() => {
           mutated = true
         })
       )
@@ -166,13 +170,14 @@ export class SubscriptionQuotaService {
 
   private fetchProviderSingleFlight(
     providerId: ProviderId,
-    executablePath: string
+    executablePath: string,
+    manualRefresh: boolean
   ): Promise<ProviderSubscriptionQuota> {
     const existing = this.inflight.get(providerId)
     if (existing) return existing
 
     const fetcher = this.fetchers[providerId]
-    const promise = fetcher({ executablePath })
+    const promise = fetcher({ executablePath, manualRefresh, now: this.now })
       .catch(
         (): ProviderSubscriptionQuota => ({
           providerId,
@@ -211,6 +216,14 @@ export class SubscriptionQuotaService {
     if (cached.status !== 'idle' && cached.eligibility !== 'subscription') {
       return
     }
+    if (cached.status === 'error') {
+      return
+    }
+    const minIntervalMs =
+      providerId === 'claude' ? CLAUDE_POST_TURN_MIN_INTERVAL_MS : POST_TURN_MIN_INTERVAL_MS
+    if (cached.status === 'ok' && this.now() - cached.updatedAt < minIntervalMs) {
+      return
+    }
 
     const prevTimer = this.refreshTimers.get(providerId)
     if (prevTimer !== undefined) {
@@ -220,7 +233,7 @@ export class SubscriptionQuotaService {
     const timer = setTimeout(() => {
       this.refreshTimers.delete(providerId)
       if (!this.disposed) {
-        void this.getQuotas({ forceRefresh: true, providerId })
+        void this.getQuotas({ forceRefresh: true, providerId, automatic: true })
       }
     }, POST_TURN_REFRESH_DEBOUNCE_MS)
     timer.unref?.()

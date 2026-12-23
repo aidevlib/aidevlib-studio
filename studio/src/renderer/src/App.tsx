@@ -171,6 +171,9 @@ export function App(): React.JSX.Element {
       applyQuotaSnapshot(snapshot)
     })
     const offFocusThread = window.workbenchApi.onFocusThread?.((threadId) => {
+      useWorkbenchStore.getState().dismissCoveringOverlays()
+      useWorkStore.getState().openWorkItemDetail(null)
+      useTeamStore.getState().closeTeamRunDetail()
       void selectThread(threadId)
     })
     const offWork = subscribeWorkEvents()

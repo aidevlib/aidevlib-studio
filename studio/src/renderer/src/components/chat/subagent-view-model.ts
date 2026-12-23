@@ -5,6 +5,7 @@ import type {
   TurnItemRecord
 } from '@aidevlib/agent-chat-engine'
 import { formatCompactTokens } from '@/components/composer/context-usage'
+import { stripToolAnsiSequences } from '@shared/ansi-strip'
 
 export type TurnSegment =
   | { type: 'single'; id: string; kind: TurnItemRecord['kind'] }
@@ -67,6 +68,8 @@ export function layoutTurnItems(
       pushProcessItem(id)
     } else if (item.kind === 'thinking') {
       pushProcessItem(id)
+    } else if (item.kind === 'text' && !/\S/.test(item.text)) {
+      continue
     } else {
       segments.push({ type: 'single', id, kind: item.kind })
     }
@@ -142,7 +145,7 @@ export function subagentDetailLine(subagent: SubagentMeta, output?: string): str
         (subagent.lastToolName ? `正在使用 ${subagent.lastToolName}` : '正在启动…')
       )
     case 'completed':
-      return subagent.summary ?? firstLine(output) ?? '已完成，没有返回内容'
+      return subagent.summary ?? firstLine(output ? stripToolAnsiSequences(output) : output) ?? '已完成，没有返回内容'
     case 'failed':
       return subagent.endReason ?? subagent.summary ?? '子代理执行失败'
     case 'stopped':

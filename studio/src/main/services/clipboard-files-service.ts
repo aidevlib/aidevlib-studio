@@ -1,6 +1,6 @@
 import { readFile, stat } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
-import { clipboard } from 'electron'
+import { clipboard, nativeImage, type NativeImage } from 'electron'
 import type { ChatAttachment } from '@aidevlib/agent-chat-engine'
 import {
   basenameOfPath,
@@ -223,6 +223,86 @@ export async function readClipboardCopiedFilePaths(): Promise<string[]> {
     return await readClipboardCopiedFilePathsFromReader(reader, process.platform)
   } catch {
     return []
+  }
+}
+
+export async function readClipboardNativeImageFromReader(
+  reader: ClipboardBufferReader,
+  availableFormats: readonly string[],
+  platform: NodeJS.Platform = process.platform
+): Promise<NativeImage> {
+  const imageTypes = availableFormats.filter((type) => type.startsWith('image/'))
+  const formats = [
+    ...new Set([
+      'image/png',
+      ...imageTypes,
+      // On macOS Electron 45.6.1, screenshots copied alongside a file URL can hide image/png
+      // while keeping raw bytes under legacy Apple PNG / TIFF pasteboard types.
+      ...(platform === 'darwin'
+        ? ['public.png', 'Apple PNG pasteboard type', 'public.tiff']
+        : [])
+    ])
+  ]
+  for (const format of formats) {
+    const buffer = await reader.readBuffer(format)
+    if (buffer.byteLength === 0 || buffer.byteLength > MAX_LOCAL_IMAGE_INLINE_BYTES) {
+      continue
+    }
+    const image = nativeImage.createFromBuffer(buffer)
+    if (!image.isEmpty()) {
+      return image
+    }
+  }
+  return nativeImage.createEmpty()
+}
+
+/** Read a clipboard image attachment (including macOS legacy Apple PNG fallback when file URLs hide image/png). */
+export async function readClipboardImageAttachment(): Promise<ChatAttachment | null> {
+  try {
+    let image = nativeImage.createEmpty()
+    const items = await clipboard.read().catch(() => [])
+    if (items && items.length > 0) {
+      const availableFormats = [...new Set(items.flatMap((entry) => entry.types))]
+      const cache = new Map<string, Promise<Buffer>>()
+      const reader: ClipboardBufferReader = {
+        readBuffer: (format) => {
+          const cached = cache.get(format)
+          if (cached) return cached
+          const promise = (async () => {
+            for (const type of [format, nativeClipboardFormat(format)]) {
+              const item = items.find((entry) => entry.types.includes(type))
+              if (!item) continue
+              const blob = await item.getType(type)
+              if (!(blob instanceof Blob)) continue
+              if (blob.size > MAX_LOCAL_IMAGE_INLINE_BYTES) {
+                return Buffer.alloc(0)
+              }
+              return Buffer.from(await blob.arrayBuffer())
+            }
+            return Buffer.alloc(0)
+          })()
+          cache.set(format, promise)
+          return promise
+        }
+      }
+      image = await readClipboardNativeImageFromReader(reader, availableFormats, process.platform)
+    }
+
+    if (image.isEmpty()) return null
+    const png = image.toPNG()
+    if (png.byteLength === 0 || png.byteLength > MAX_LOCAL_IMAGE_INLINE_BYTES) {
+      return null
+    }
+    return {
+      id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      kind: 'image',
+      name: 'clipboard-image.png',
+      mimeType: 'image/png',
+      base64: png.toString('base64'),
+      sizeBytes: png.byteLength
+    }
+  } catch {
+    return null
   }
 }
 

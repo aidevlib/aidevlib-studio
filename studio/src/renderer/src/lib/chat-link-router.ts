@@ -134,12 +134,63 @@ const KNOWN_FILE_EXTENSIONS = new Set<string>([
   '.mov'
 ])
 
+const KNOWN_DOTFILES = new Set<string>([
+  '.gitignore',
+  '.gitattributes',
+  '.gitmodules',
+  '.editorconfig',
+  '.npmrc',
+  '.nvmrc',
+  '.prettierrc',
+  '.prettierignore',
+  '.eslintrc',
+  '.eslintignore',
+  '.stylelintrc',
+  '.commitlintrc',
+  '.env',
+  '.dockerignore',
+  '.browserslistrc',
+  '.yarnrc',
+  '.tool-versions',
+  '.mise.toml'
+])
+
 const LINE_HASH_SUFFIX_RE = /#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i
 const COLON_LINE_SUFFIX_RE = /:\d+(?:-\d+)?(?::\d+(?:-\d+(?::\d+)?)?)?$/
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/
 const EXPLICIT_PATH_PREFIX_RE = /^(?:\/(?!\/)|~[\\/]|(?:\.\.?[\\/])|[A-Za-z]:[\\/])/
 const MULTI_CHAR_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]+:/
-const DISALLOWED_INLINE_CHARS_RE = /[(){};="'`<>|&$*?!,\t\r\n]/
+const DISALLOWED_INLINE_CHARS_RE = /[{};="'`<>|&*?!,\t\r\n]/
+
+function hasBalancedParens(text: string): boolean {
+  let depth = 0
+  for (const ch of text) {
+    if (ch === '(') {
+      depth += 1
+    } else if (ch === ')') {
+      depth -= 1
+      if (depth < 0) return false
+    }
+  }
+  return depth === 0
+}
+
+function isKnownDotfilePath(filePath: string, hasLocationSuffix: boolean): boolean {
+  const clean = filePath.replace(/[\\/]+$/, '')
+  if (!clean) return false
+  const lastSep = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'))
+  const base = lastSep >= 0 ? clean.slice(lastSep + 1) : clean
+  if (!base.startsWith('.') || base === '.' || base === '..') return false
+  const lower = base.toLowerCase()
+  if (KNOWN_DOTFILES.has(lower) || /^\.env\.[a-z0-9._-]+$/i.test(base)) {
+    return true
+  }
+  return (
+    hasLocationSuffix &&
+    !KNOWN_FILE_EXTENSIONS.has(lower) &&
+    /^\.[A-Za-z0-9][A-Za-z0-9._-]*$/.test(base)
+  )
+}
 
 function stripAngleBrackets(raw: string): string {
   const trimmed = raw.trim()
@@ -247,7 +298,11 @@ export function classifyChatHref(href: string): ChatLinkKind {
   }
 
   const withoutLocation = stripLocationSuffix(trimmed, true)
-  if (extractKnownExtension(withoutLocation) !== null) {
+  const hasLocationSuffix = withoutLocation !== trimmed
+  if (
+    extractKnownExtension(withoutLocation) !== null ||
+    isKnownDotfilePath(withoutLocation, hasLocationSuffix)
+  ) {
     // Disallow obvious whitespace-separated prose / commands in hrefs
     if (hasValidPathSpaces(withoutLocation)) {
       return 'file'
@@ -283,9 +338,13 @@ export function isLikelyInlineFilePath(raw: string): boolean {
   if (colonCheckTarget.includes(':')) return false
   if (clean.includes('#')) return false
 
+  if (!hasBalancedParens(clean)) return false
   if (!hasValidPathSpaces(clean)) return false
 
-  return extractKnownExtension(clean) !== null
+  return (
+    extractKnownExtension(clean) !== null ||
+    isKnownDotfilePath(clean, clean !== trimmed)
+  )
 }
 
 /**

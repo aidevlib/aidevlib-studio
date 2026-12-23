@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { readFile } from 'node:fs/promises'
 import { homedir, userInfo } from 'node:os'
@@ -5,6 +6,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
   AcpJsonRpcPeer,
+  BACKGROUND_PROBE_NO_INSTALL_ENV,
   buildSpawnEnv,
   needsWindowsCmdShell,
   type ProviderId
@@ -45,6 +47,8 @@ import {
 export interface ProviderQuotaFetchInput {
   executablePath: string | null
   signal?: AbortSignal
+  manualRefresh?: boolean
+  now?: () => number
 }
 
 export type ProviderQuotaFetcher = (
@@ -203,12 +207,40 @@ export async function fetchAntigravityQuota(
 // ============================================================================
 
 const CLAUDE_OAUTH_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage'
+const CLAUDE_429_BACKOFF_FLOORS_MS = [5 * 60_000, 15 * 60_000, 30 * 60_000, 60 * 60_000] as const
+
+let claudeAuthHold: { tokenDigest: string; result: ProviderSubscriptionQuota } | null = null
+let claudeRateLimitHold: {
+  untilMs: number
+  consecutive429s: number
+  result: ProviderSubscriptionQuota
+} | null = null
+
+export function resetClaudeQuotaHoldState(): void {
+  claudeAuthHold = null
+  claudeRateLimitHold = null
+}
+
+export function parseRetryAfterMs(header: string | null, nowMs: number): number | null {
+  if (!header) return null
+  const trimmed = header.trim()
+  if (!trimmed) return null
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed)
+    return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds * 1000) : null
+  }
+  const dateMs = Date.parse(trimmed)
+  if (!Number.isFinite(dateMs)) return null
+  const diff = dateMs - nowMs
+  return diff > 0 ? diff : null
+}
 
 export async function fetchClaudeQuota(
   input: ProviderQuotaFetchInput
 ): Promise<ProviderSubscriptionQuota> {
+  const now = input.now ?? Date.now
   if (!input.executablePath) {
-    return quotaResult('claude', { eligibility: 'not_installed', status: 'unavailable' })
+    return quotaResult('claude', { eligibility: 'not_installed', status: 'unavailable', updatedAt: now() })
   }
 
   const env = buildSpawnEnv()
@@ -232,11 +264,24 @@ export async function fetchClaudeQuota(
   })
 
   if (nonSubscription && !creds?.accessToken) {
-    return quotaResult('claude', { eligibility: 'api_key', status: 'unavailable' })
+    return quotaResult('claude', { eligibility: 'api_key', status: 'unavailable', updatedAt: now() })
   }
 
   if (!creds?.accessToken) {
-    return quotaResult('claude', { eligibility: 'unauthenticated', status: 'unavailable' })
+    return quotaResult('claude', { eligibility: 'unauthenticated', status: 'unavailable', updatedAt: now() })
+  }
+
+  const tokenDigest = createHash('sha256').update(creds.accessToken).digest('hex')
+  if (claudeAuthHold && claudeAuthHold.tokenDigest !== tokenDigest) {
+    claudeAuthHold = null
+  }
+  if (!input.manualRefresh) {
+    if (claudeAuthHold && claudeAuthHold.tokenDigest === tokenDigest) {
+      return { ...claudeAuthHold.result, updatedAt: now() }
+    }
+    if (claudeRateLimitHold && now() < claudeRateLimitHold.untilMs) {
+      return { ...claudeRateLimitHold.result, updatedAt: now() }
+    }
   }
 
   try {
@@ -257,22 +302,39 @@ export async function fetchClaudeQuota(
 
     if (res.status === 401 || res.status === 403) {
       await res.body?.cancel().catch(() => undefined)
-      return quotaResult('claude', {
+      const result = quotaResult('claude', {
         eligibility: 'subscription',
         status: 'error',
         planType: creds.planType,
-        error: 'Claude 订阅授权已过期，请在终端运行 claude 刷新登录后重试'
+        error: 'Claude 订阅授权已过期，请在终端运行 claude 刷新登录后重试',
+        updatedAt: now()
       })
+      claudeAuthHold = { tokenDigest, result }
+      return result
     }
 
     if (res.status === 429) {
+      const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'), now())
       await res.body?.cancel().catch(() => undefined)
-      return quotaResult('claude', {
+      const result = quotaResult('claude', {
         eligibility: 'subscription',
         status: 'error',
         planType: creds.planType,
-        error: 'Claude 额度查询触发限流，请稍后再试'
+        error: 'Claude 额度查询触发限流，请稍后再试',
+        updatedAt: now()
       })
+      const consecutive = claudeRateLimitHold?.consecutive429s ?? 0
+      const floorMs =
+        CLAUDE_429_BACKOFF_FLOORS_MS[
+          Math.min(consecutive, CLAUDE_429_BACKOFF_FLOORS_MS.length - 1)
+        ]!
+      const delayMs = Math.max(floorMs, retryAfterMs ?? 0)
+      claudeRateLimitHold = {
+        untilMs: now() + delayMs,
+        consecutive429s: consecutive + 1,
+        result
+      }
+      return result
     }
 
     if (!res.ok) {
@@ -281,7 +343,8 @@ export async function fetchClaudeQuota(
         eligibility: 'subscription',
         status: 'error',
         planType: creds.planType,
-        error: `Claude 额度查询失败 (HTTP ${res.status})`
+        error: `Claude 额度查询失败 (HTTP ${res.status})`,
+        updatedAt: now()
       })
     }
 
@@ -292,22 +355,27 @@ export async function fetchClaudeQuota(
         eligibility: 'subscription',
         status: 'error',
         planType: creds.planType,
-        error: 'Claude 未返回有效的订阅额度窗口'
+        error: 'Claude 未返回有效的订阅额度窗口',
+        updatedAt: now()
       })
     }
 
+    claudeAuthHold = null
+    claudeRateLimitHold = null
     return quotaResult('claude', {
       eligibility: 'subscription',
       status: 'ok',
       planType: creds.planType,
-      windows
+      windows,
+      updatedAt: now()
     })
   } catch (error) {
     return quotaResult('claude', {
       eligibility: 'subscription',
       status: 'error',
       planType: creds.planType,
-      error: error instanceof Error ? '无法连接 Claude 额度接口' : 'Claude 额度查询失败'
+      error: error instanceof Error ? '无法连接 Claude 额度接口' : 'Claude 额度查询失败',
+      updatedAt: now()
     })
   }
 }
@@ -334,7 +402,7 @@ async function readCodexLimitsViaAppServer(
   message: string
 }> {
   const child = spawn(executablePath, ['app-server'], {
-    env: buildSpawnEnv(),
+    env: buildSpawnEnv(BACKGROUND_PROBE_NO_INSTALL_ENV),
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
     shell: needsWindowsCmdShell(executablePath)

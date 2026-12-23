@@ -10,6 +10,7 @@ export interface TempPlanPaths {
   implPath: string
   testPath: string
   contextPath: string
+  diffPath?: string
 }
 
 function normalizeRel(relPath: string): string {
@@ -103,12 +104,19 @@ export async function allocateTempPlanPaths(
     const implAbs = join(dirAbs, `${slug}.md`)
     const testAbs = join(dirAbs, `${slug}.test.md`)
     const contextAbs = join(dirAbs, `${slug}.context.md`)
-    if (!existsSync(implAbs) && !existsSync(testAbs) && !existsSync(contextAbs)) {
+    const diffAbs = join(dirAbs, `${slug}.diff`)
+    if (
+      !existsSync(implAbs) &&
+      !existsSync(testAbs) &&
+      !existsSync(contextAbs) &&
+      !existsSync(diffAbs)
+    ) {
       return {
         slug,
         implPath: `${TEMP_IMPL_PLAN_DIR}/${slug}.md`,
         testPath: `${TEMP_IMPL_PLAN_DIR}/${slug}.test.md`,
-        contextPath: `${TEMP_IMPL_PLAN_DIR}/${slug}.context.md`
+        contextPath: `${TEMP_IMPL_PLAN_DIR}/${slug}.context.md`,
+        diffPath: `${TEMP_IMPL_PLAN_DIR}/${slug}.diff`
       }
     }
   }
@@ -118,7 +126,8 @@ export async function allocateTempPlanPaths(
     slug: fallback,
     implPath: `${TEMP_IMPL_PLAN_DIR}/${fallback}.md`,
     testPath: `${TEMP_IMPL_PLAN_DIR}/${fallback}.test.md`,
-    contextPath: `${TEMP_IMPL_PLAN_DIR}/${fallback}.context.md`
+    contextPath: `${TEMP_IMPL_PLAN_DIR}/${fallback}.context.md`,
+    diffPath: `${TEMP_IMPL_PLAN_DIR}/${fallback}.diff`
   }
 }
 

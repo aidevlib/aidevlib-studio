@@ -387,8 +387,17 @@ export async function resolveExecutablePath(commands: readonly string[]): Promis
   return null
 }
 
+/** Stops mise and aqua shims from downloading lazy tools during short-timeout background probes. */
+export const BACKGROUND_PROBE_NO_INSTALL_ENV = {
+  MISE_OFFLINE: '1',
+  MISE_AUTO_INSTALL: '0',
+  MISE_EXEC_AUTO_INSTALL: '0',
+  MISE_NOT_FOUND_AUTO_INSTALL: '0',
+  AQUA_DISABLE_LAZY_INSTALL: 'true'
+} as const
+
 export async function probeCliVersion(executablePath: string): Promise<string | null> {
-  const env = buildSpawnEnv()
+  const env = buildSpawnEnv(BACKGROUND_PROBE_NO_INSTALL_ENV)
   try {
     const { stdout, stderr } = await execFileAsync(executablePath, ['--version'], {
       env,

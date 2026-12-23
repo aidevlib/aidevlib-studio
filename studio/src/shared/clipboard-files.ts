@@ -101,31 +101,86 @@ function labelledFileName(line: string): string {
   return /^(?:\/|[A-Za-z]:[\\/])/.test(line) ? basenameOfPath(line) : line
 }
 
+const MAC_HIDDEN_EXT_IMAGE_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.heic',
+  '.heif',
+  '.tiff',
+  '.tif',
+  '.bmp',
+  '.avif'
+])
+
+function isMacHiddenExtImagePath(filePath: string): boolean {
+  return MAC_HIDDEN_EXT_IMAGE_EXTENSIONS.has(extensionOfPath(filePath))
+}
+
 /**
  * True when clipboard plain text only lists the basenames, full paths, or file:// URLs
  * of the copied files (e.g., Finder / Explorer / Linux file managers).
+ * On macOS, when `isMac` is true, also matches Finder display names with hidden image extensions.
  */
-export function textOnlyLabelsCopiedFiles(text: string, files: readonly string[]): boolean {
+export function textOnlyLabelsCopiedFiles(
+  text: string,
+  files: readonly string[],
+  options?: { isMac?: boolean }
+): boolean {
   if (files.length === 0) return false
   const trimmed = text.trim()
   if (!trimmed) return false
 
-  const names = files.map(basenameOfPath).sort()
-  const labels = trimmed
+  const rawLabels = trimmed
     .split(/\r\n|\r|\n/, files.length + 1)
-    .map((line) => labelledFileName(line.trim()))
-    .sort()
+    .map((line) => labelledFileName(line.trim()).normalize('NFC'))
+  if (rawLabels.length !== files.length) return false
 
-  return labels.length === names.length && labels.every((label, i) => label === names[i])
+  const names = files.map((file) => basenameOfPath(file).normalize('NFC'))
+  const sortedNames = [...names].sort()
+  const sortedLabels = [...rawLabels].sort()
+  if (sortedLabels.every((label, i) => label === sortedNames[i])) {
+    return true
+  }
+
+  if (!options?.isMac) {
+    return false
+  }
+
+  const remaining = new Map<string, number>()
+  for (const label of rawLabels) {
+    remaining.set(label, (remaining.get(label) ?? 0) + 1)
+  }
+
+  // Longest filenames first so a longer name can match its stem without stealing a shorter exact name.
+  return [...names]
+    .sort((a, b) => b.length - a.length)
+    .every((name) => {
+      const dot = name.lastIndexOf('.')
+      const key =
+        !remaining.get(name) && dot > 0 && isMacHiddenExtImagePath(name)
+          ? name.slice(0, dot)
+          : name
+      const count = remaining.get(key)
+      if (!count) {
+        return false
+      }
+      remaining.set(key, count - 1)
+      return true
+    })
 }
 
 /** True when a paste event represents copied files rather than user-authored prompt text. */
 export function shouldTreatPasteAsCopiedFiles(
   text: string,
-  filePaths: readonly string[]
+  filePaths: readonly string[],
+  options?: { isMac?: boolean }
 ): boolean {
   return (
-    filePaths.length > 0 && (text.trim() === '' || textOnlyLabelsCopiedFiles(text, filePaths))
+    filePaths.length > 0 &&
+    (text.trim() === '' || textOnlyLabelsCopiedFiles(text, filePaths, options))
   )
 }
 

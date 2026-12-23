@@ -20,6 +20,8 @@ import { splitTopLevelMarkdownBlocks } from './markdown-blocks'
 import { chatMarkdownBlocks, type ChatMarkdownBlock } from './chat-markdown'
 import { MarkdownDocumentCard } from './MarkdownDocumentCard'
 import { remarkSafeBr } from './remark-safe-br'
+import { remarkAutolinkLiteralProseBoundary } from './remark-autolink-literal-prose-boundary'
+import { remarkSafeInlineMath } from './remark-safe-inline-math'
 import { CodeBlockView } from './CodeBlockView'
 import { MermaidBlock } from './MermaidBlock'
 import { ImageLightbox } from '@/components/chat/ImageLightbox'
@@ -32,7 +34,14 @@ import {
 } from '@/lib/chat-link-router'
 import { cn } from '@/lib/cn'
 
-const REMARK_PLUGINS = [remarkGfm, remarkCjkFriendly, remarkMath, remarkSafeBr]
+const REMARK_PLUGINS: React.ComponentProps<typeof ReactMarkdown>['remarkPlugins'] = [
+  remarkGfm,
+  remarkAutolinkLiteralProseBoundary as never,
+  remarkCjkFriendly,
+  [remarkMath, { singleDollarTextMath: false }],
+  remarkSafeInlineMath as never,
+  remarkSafeBr
+]
 const REHYPE_PLUGINS = [rehypeKatex]
 
 interface LightboxPayload {

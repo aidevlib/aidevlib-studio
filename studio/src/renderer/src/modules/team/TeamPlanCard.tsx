@@ -317,17 +317,21 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-amber-800 dark:text-amber-200">
                 <span>
-                  {run.pendingApproval.kind === 'requirements_gate'
-                    ? '需求文件确认'
-                    : run.pendingApproval.kind === 'freeze_decision'
-                      ? '主控待拍板决策'
-                      : run.pendingApproval.kind === 'freeze_confirm'
-                        ? '冻结计划确认'
-                        : run.pendingApproval.kind === 'test_cases_gate'
-                          ? '测试用例确认'
-                          : run.pendingApproval.kind === 'verify_gate'
-                            ? '开测确认'
-                            : `需要授权：${run.pendingApproval.roleName}`}
+                  {run.pendingApproval.kind === 'wf_pause'
+                    ? '任务已暂停'
+                    : run.pendingApproval.kind === 'do_plan_gate'
+                      ? '确认计划与测试'
+                      : run.pendingApproval.kind === 'requirements_gate'
+                        ? '需求文件确认'
+                        : run.pendingApproval.kind === 'freeze_decision'
+                          ? '主控待拍板决策'
+                          : run.pendingApproval.kind === 'freeze_confirm'
+                            ? '冻结计划确认'
+                            : run.pendingApproval.kind === 'test_cases_gate'
+                              ? '测试用例确认'
+                              : run.pendingApproval.kind === 'verify_gate'
+                                ? '开测确认'
+                                : `需要授权：${run.pendingApproval.roleName}`}
                 </span>
                 <span className="font-mono text-[11px] opacity-80">
                   ({PROVIDER_DISPLAY_NAMES[run.pendingApproval.provider]})
@@ -342,7 +346,9 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
                 </pre>
               )}
               {(run.pendingApproval.kind === 'freeze_decision' ||
-                run.pendingApproval.kind === 'requirements_gate') && (
+                run.pendingApproval.kind === 'requirements_gate' ||
+                run.pendingApproval.kind === 'do_plan_gate' ||
+                run.pendingApproval.kind === 'wf_pause') && (
                 <div className="mt-2 -m-1 p-1">
                   <input
                     type="text"
@@ -595,6 +601,7 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
       {!openBlockingNotice &&
         run.flowKind === 'guided_plan' &&
         run.guidedTestCases &&
+        !(run.workflowMode && run.guidedTestCases.status === 'pending') &&
         run.pendingApproval?.kind !== 'test_cases_gate' && (
           <div
             className={cn(
@@ -692,24 +699,26 @@ export function TeamPlanCard({ run }: TeamPlanCardProps): React.JSX.Element {
                 <span className="min-w-0 flex-1 truncate">
                   编写测试用例失败：{run.guidedTestCases.error || '未知错误'}
                 </span>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    disabled={busyAction !== null}
-                    onClick={() => void handleRespondGuidedTestCases('write')}
-                  >
-                    重试编写
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={busyAction !== null}
-                    onClick={() => void handleRespondGuidedTestCases('skip')}
-                  >
-                    跳过测试
-                  </Button>
-                </div>
+                {!run.workflowMode && (
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleRespondGuidedTestCases('write')}
+                    >
+                      重试编写
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleRespondGuidedTestCases('skip')}
+                    >
+                      跳过测试
+                    </Button>
+                  </div>
+                )}
               </div>
             )}
           </div>

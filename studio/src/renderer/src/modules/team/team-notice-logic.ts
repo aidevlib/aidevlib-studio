@@ -31,6 +31,7 @@ export function deriveLiveNoticeControl(
         approval.kind === 'freeze_decision' ||
         approval.kind === 'requirements_gate' ||
         approval.kind === 'do_plan_gate' ||
+        approval.kind === 'wf_pause' ||
         approval.kind === 'verify_gate' ||
         approval.kind === 'tier_b_patch'
       return { kind: 'approval', approval, supportsNote }

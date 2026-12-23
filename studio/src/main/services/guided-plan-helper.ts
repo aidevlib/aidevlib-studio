@@ -470,38 +470,53 @@ export function setSpecHandoffStatus(
   return `---\n${nextLines.join('\n')}\n---\n${rest}`
 }
 
-function extractPathsFromText(text: string): string[] {
+const PLAN_PATH_TOKEN_RE = /^(?:\.\/)?(?:[\p{L}\p{N}_.@$()[\]-]+\/)+[\p{L}\p{N}_.@$()[\]-]+\.[A-Za-z0-9]+$/u
+const PLAN_BARE_FILE_RE =
+  /^[\p{L}_][\p{L}\p{N}_.-]*\.(?:ts|tsx|js|jsx|mjs|cjs|java|kt|py|go|rs|vue|svelte|css|scss|html|sql|xml|yaml|yml|toml|json|sh|md)$/u
+
+function extractPathsFromText(text: string, options: { allowPlanDir?: boolean } = {}): string[] {
   const found = new Set<string>()
+  const isExcluded = (token: string): boolean =>
+    token.startsWith('http') ||
+    token.startsWith('-') ||
+    token.startsWith('.coding/temp/') ||
+    (!options.allowPlanDir && token.startsWith('.coding/plans/'))
   for (const m of text.matchAll(/`([^`\n]+)`/g)) {
     const token = (m[1] ?? '').trim()
-    if (
-      !token ||
-      token.startsWith('http') ||
-      token.startsWith('.coding/plans/') ||
-      token.startsWith('.coding/temp/')
-    )
-      continue
-    if (
-      /^(?:\.\/)?(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]+$/.test(token) ||
-      /^[A-Za-z][A-Za-z0-9_.-]*\.(?:ts|tsx|js|jsx|mjs|cjs|java|kt|py|go|rs|vue|svelte|css|scss|html|sql|xml|yaml|yml|toml|json|sh)$/.test(
-        token
-      )
-    ) {
+    if (!token || isExcluded(token)) continue
+    if (PLAN_PATH_TOKEN_RE.test(token) || PLAN_BARE_FILE_RE.test(token)) {
       found.add(token.replace(/^\.\//, ''))
     }
   }
   for (const m of text.matchAll(
-    /(?:^|[\s(（:：,])((?:src|apps|packages|lib|server|client|studio|agent-runtime|docs|tests?)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)(?=$|[\s)）:：,，。;；])/g
+    /(?:^|[\s(（:：,])((?:src|apps|packages|lib|server|client|studio|agent-runtime|docs|tests?)\/[\p{L}\p{N}_./-]+\.[A-Za-z0-9]+)(?=$|[\s)）:：,，。;；])/gu
   )) {
     const token = (m[1] ?? '').trim()
-    if (
-      token &&
-      !token.startsWith('.coding/plans/') &&
-      !token.startsWith('.coding/temp/')
-    )
-      found.add(token)
+    if (token && !isExcluded(token)) found.add(token)
   }
   return Array.from(found)
+}
+
+/** Drops bare file names (`a.ts`) already covered by a full path (`src/a.ts`) in the same list. */
+function dropShadowedBareFiles(files: readonly string[]): string[] {
+  return files.filter(
+    (f) => f.includes('/') || !files.some((other) => other !== f && other.endsWith(`/${f}`))
+  )
+}
+
+type PlanFileLabel = 'create' | 'modify' | 'other'
+
+/** Reads a leading field label such as `**新增**：` / `修改：` / `关键约束：` from a sub-bullet. */
+function readPlanFieldLabel(text: string): { label: PlanFileLabel; rest: string } | null {
+  const m = /^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*)?([\p{L}][\p{L}\p{N} _/-]{0,15}?)(?:\*\*)?\s*[:：](?:\*\*)?\s*(.*)$/u.exec(text)
+  if (!m?.[1]) return null
+  const name = m[1].trim()
+  const label: PlanFileLabel = /^(?:新增|新建|创建|create|add|new)(?:文件)?$/i.test(name)
+    ? 'create'
+    : /^(?:修改|改动|删除|涉及文件|文件|modify|update|delete|files?)(?:文件)?$/i.test(name)
+      ? 'modify'
+      : 'other'
+  return { label, rest: m[2] ?? '' }
 }
 
 /**
@@ -521,6 +536,9 @@ export function normalizePlanToStandardTasks(
     title: string
     priority?: string
     files: string[]
+    createFiles?: string[]
+    /** Files mentioned outside any 新增/修改 field; only used when the task has no file field. */
+    looseFiles?: string[]
     substeps: string[]
   }
 
@@ -531,7 +549,9 @@ export function normalizePlanToStandardTasks(
   let inFence = false
   let currentHeading = ''
   let activeTask: RawNormalizedTask | null = null
-  for (const rawLine of lines) {
+  let activeLabel: { label: PlanFileLabel; indent: number } | null = null
+  const taskLineIndexes = new Set(collectPlanTaskLines(lines).map((t) => t.index))
+  for (const [lineIndex, rawLine] of lines.entries()) {
     if (/^\s*(?:```|~~~)/.test(rawLine)) {
       inFence = !inFence
       continue
@@ -543,26 +563,33 @@ export function normalizePlanToStandardTasks(
       activeTask = null
       continue
     }
-    const inNonTaskSection = /不做|风险|out of scope|non-goal|冒烟|smoke|验收/i.test(currentHeading)
+    const inNonTaskSection = NON_TASK_SECTION_RE.test(currentHeading)
     if (inNonTaskSection) continue
 
     const topCheckbox = /^[-*+]\s+\[[ xX/]\]\s+(.+)$/.exec(rawLine)
+    if (topCheckbox && !taskLineIndexes.has(lineIndex)) {
+      // Checklist item nested under a 验证/冒烟/风险 section: not an implementation task
+      activeTask = null
+      continue
+    }
     if (topCheckbox?.[1]) {
       const body = topCheckbox[1].trim()
       const prioMatch = /\[(P[0-3])\]/i.exec(body)
-      const cleanedTitle = stripMarkdownDecorators(
-        body
-          .replace(/^(?:\*\*)?(?:T|WP)\d+(?:\*\*)?\s*/i, '')
-          .replace(/\[P[0-3]\]/gi, '')
-          .trim()
-      )
+      // Strip paired `**` first, otherwise removing the code leaves a dangling `**` at the end
+      const cleanedTitle = stripMarkdownDecorators(body)
+        .replace(/^(?:T|WP)\d+(?:\s*[:：.、]\s*|\s+|$)/i, '')
+        .replace(/\[P[0-3]\]/gi, '')
+        .trim()
       if (cleanedTitle) {
         activeTask = {
           title: cleanedTitle,
           priority: prioMatch?.[1]?.toUpperCase(),
-          files: extractPathsFromText(body),
+          files: [],
+          createFiles: [],
+          looseFiles: extractPathsFromText(body),
           substeps: []
         }
+        activeLabel = null
         tasks.push(activeTask)
       }
       continue
@@ -570,9 +597,26 @@ export function normalizePlanToStandardTasks(
 
     if (activeTask && /^\s{2,}/.test(rawLine)) {
       const indented = rawLine.trim()
-      const extraFiles = extractPathsFromText(indented)
-      for (const f of extraFiles) {
-        if (!activeTask.files.includes(f)) activeTask.files.push(f)
+      const indent = rawLine.length - rawLine.trimStart().length
+      if (activeLabel && indent <= activeLabel.indent) activeLabel = null
+      const field: ReturnType<typeof readPlanFieldLabel> = activeLabel
+        ? null
+        : readPlanFieldLabel(indented)
+      if (field) activeLabel = { label: field.label, indent }
+      const label = activeLabel?.label ?? null
+      if (label === 'create' || label === 'modify') {
+        const bucket = label === 'create' ? (activeTask.createFiles ??= []) : activeTask.files
+        // Under a file field only the text before `（说明…）` / `：说明` names the target file
+        const source = field ? field.rest : indented
+        const target = field ? source : source.split(/[（(：:]/, 1)[0]!
+        for (const f of extractPathsFromText(target, { allowPlanDir: true })) {
+          if (!bucket.includes(f)) bucket.push(f)
+        }
+      } else {
+        const loose = (activeTask.looseFiles ??= [])
+        for (const f of extractPathsFromText(indented)) {
+          if (!loose.includes(f)) loose.push(f)
+        }
       }
       const subCheckbox = /^[-*+]\s+\[[ xX/]\]\s+(.+)$/.exec(indented)
       if (subCheckbox?.[1]) {
@@ -673,10 +717,19 @@ export function normalizePlanToStandardTasks(
     ''
   ]
 
+  for (const task of tasks) {
+    const hasFileField = task.files.length > 0 || (task.createFiles?.length ?? 0) > 0
+    if (!hasFileField && task.looseFiles) task.files = task.looseFiles
+    task.files = dropShadowedBareFiles(task.files)
+  }
+
   tasks.forEach((task, idx) => {
     const code = `T${idx + 1}`
     const prio = task.priority ? `[${task.priority}] ` : '[P1] '
     outLines.push(`- [ ] ${code} ${prio}${task.title}`)
+    if (task.createFiles && task.createFiles.length > 0) {
+      outLines.push(`  - 新增：${task.createFiles.map((f) => `\`${f}\``).join(', ')}`)
+    }
     if (task.files.length > 0) {
       outLines.push(`  - 修改：${task.files.map((f) => `\`${f}\``).join(', ')}`)
     }
@@ -707,6 +760,126 @@ export function normalizePlanToStandardTasks(
     ].join('\n')
   }
   return result
+}
+
+const NON_TASK_SECTION_RE = /不做|风险|out of scope|non-goal|冒烟|smoke|验收|验证|verification/i
+const TOP_LEVEL_CHECKBOX_RE = /^([-*+]\s+\[[ xX/]\]\s+)(.+)$/
+
+interface PlanTaskLine {
+  index: number
+  prefix: string
+  body: string
+  code: number | null
+}
+
+/** Collects top-level checkbox lines outside fences and outside 验证/冒烟/风险 sections. */
+function collectPlanTaskLines(lines: readonly string[]): PlanTaskLine[] {
+  const out: PlanTaskLine[] = []
+  let inFence = false
+  // Level of the 验证/冒烟/风险 heading we are inside; its sub-headings stay excluded
+  let excludedLevel = 0
+  lines.forEach((line, index) => {
+    if (/^\s*(?:```|~~~)/.test(line)) {
+      inFence = !inFence
+      return
+    }
+    if (inFence) return
+    const heading = /^(#{1,6})\s+(.+)$/.exec(line)
+    if (heading?.[1] && heading[2]) {
+      const level = heading[1].length
+      if (excludedLevel > 0 && level > excludedLevel) return
+      excludedLevel = level > 1 && NON_TASK_SECTION_RE.test(heading[2]) ? level : 0
+      return
+    }
+    if (excludedLevel > 0) return
+    const m = TOP_LEVEL_CHECKBOX_RE.exec(line)
+    if (!m?.[1] || !m[2]) return
+    const code = /^(?:\*\*)?(?:T|WP)(\d+)\b/i.exec(m[2])
+    out.push({ index, prefix: m[1], body: m[2], code: code?.[1] ? Number(code[1]) : null })
+  })
+  return out
+}
+
+/** True when the Markdown carries at least one executable top-level `- [ ]` task. */
+export function hasExecutablePlanChecklist(markdown: string): boolean {
+  return collectPlanTaskLines(markdown.replace(/\r\n/g, '\n').split('\n')).length > 0
+}
+
+/** Progress over executable tasks only (excludes sub-steps and 验证/冒烟 checklists). */
+export function countPlanTaskProgress(markdown: string): { done: number; total: number } {
+  const tasks = collectPlanTaskLines(markdown.replace(/\r\n/g, '\n').split('\n'))
+  return { done: tasks.filter((t) => /\[[xX]\]/.test(t.prefix)).length, total: tasks.length }
+}
+
+/**
+ * Builds the plan file handed to implementer/tester roles. The coordinator's Markdown is kept
+ * verbatim: only YAML frontmatter, a missing H1, missing `Tn` codes and (when the plan has no
+ * checklist at all) a derived `## 任务清单` are added. Never use `normalizePlanToStandardTasks`
+ * output as the handoff file, because it drops constraints, decisions and verification steps.
+ */
+export function buildExecutablePlanDocument(
+  planMd: string,
+  meta: { fallbackTitle: string; slug: string; revision?: number }
+): { markdown: string; title: string } {
+  let body = planMd.replace(/\r\n/g, '\n').trim()
+  const wrapped = /^```(?:markdown|md)[ \t]*\n([\s\S]*)\n```$/i.exec(body)
+  if (wrapped?.[1]) body = wrapped[1].trim()
+  body = body.replace(/^---\n[\s\S]*?\n---(?:\n|$)/, '').trim()
+
+  const h1 = splitNonFencedLines(body).find((l) => !l.inFence && /^#\s+\S/.test(l.text))
+  const title = (h1 ? stripMarkdownDecorators(h1.text) : meta.fallbackTitle).trim() || '实施计划'
+  if (!h1) body = `# ${title}\n\n${body}`
+
+  const lines = body.split('\n')
+  const taskLines = collectPlanTaskLines(lines)
+  let nextCode = taskLines.reduce((max, t) => Math.max(max, t.code ?? 0), 0) + 1
+  for (const task of taskLines) {
+    if (task.code !== null) continue
+    lines[task.index] = `${task.prefix}T${nextCode} ${task.body}`
+    nextCode += 1
+  }
+  body = lines.join('\n')
+
+  if (taskLines.length === 0) {
+    const derived = normalizePlanToStandardTasks(body, { title, slug: meta.slug })
+    const checklist = derived.slice(derived.indexOf('- [ ] ')).trim()
+    body = `${body}\n\n## 任务清单\n\n${checklist}`
+  }
+
+  const markdown = [
+    '---',
+    `title: ${JSON.stringify(title)}`,
+    'kind: temp_impl_plan',
+    `revision: ${meta.revision ?? 1}`,
+    '---',
+    '',
+    body,
+    ''
+  ].join('\n')
+  return { markdown, title }
+}
+
+/**
+ * Lists executable tasks that carry neither a file path nor any indented detail line, so the gate
+ * can warn before an implementer (who cannot see the conversation) receives the plan.
+ */
+export function findUnderspecifiedPlanTasks(markdown: string): { total: number; titles: string[] } {
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n')
+  const tasks = collectPlanTaskLines(lines)
+  const titles: string[] = []
+  for (const task of tasks) {
+    if (extractPathsFromText(task.body, { allowPlanDir: true }).length > 0) continue
+    let hasDetail = false
+    for (let i = task.index + 1; i < lines.length; i += 1) {
+      const line = lines[i]!
+      if (!line.trim()) continue
+      if (!/^\s{2,}\S/.test(line)) break
+      hasDetail = true
+      break
+    }
+    if (!hasDetail) titles.push(stripMarkdownDecorators(task.body))
+  }
+  return { total: tasks.length, titles }
 }
 
 /**

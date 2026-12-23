@@ -231,7 +231,9 @@ describe('Unified /do & /team workflow pipeline (2026-12-22 batch 2)', () => {
     })
     await harness.flushEvents()
     await vi.waitFor(() => {
-      expect(service.getTeamRun(run.id)?.status).toBe('failed')
+      const paused = service.getTeamRun(run.id)
+      expect(paused?.status).toBe('awaiting_approval')
+      expect(paused?.pendingApproval?.kind).toBe('wf_pause')
     })
     expect(existsSync(join(repoDir, run.tempPlanPaths!.implPath))).toBe(true)
     expect(existsSync(join(repoDir, run.tempPlanPaths!.contextPath!))).toBe(true)

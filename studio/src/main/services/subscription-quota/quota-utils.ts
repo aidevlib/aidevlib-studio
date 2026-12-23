@@ -1,5 +1,9 @@
 import { execFile, spawn } from 'node:child_process'
-import { buildSpawnEnv, needsWindowsCmdShell } from '@aidevlib/agent-chat-engine'
+import {
+  BACKGROUND_PROBE_NO_INSTALL_ENV,
+  buildSpawnEnv,
+  needsWindowsCmdShell
+} from '@aidevlib/agent-chat-engine'
 
 export const DEFAULT_MAX_OUTPUT_BYTES = 512 * 1024
 const KEYCHAIN_TIMEOUT_MS = 3_000
@@ -91,7 +95,10 @@ export function execFileBounded(
       return
     }
 
-    const env = buildSpawnEnv(options.extraEnv)
+    const env = buildSpawnEnv({
+      ...BACKGROUND_PROBE_NO_INSTALL_ENV,
+      ...options.extraEnv
+    })
     const child = spawn(command, [...args], {
       ...(options.cwd ? { cwd: options.cwd } : {}),
       env,

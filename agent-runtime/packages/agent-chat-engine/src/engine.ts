@@ -1210,6 +1210,7 @@ export class AgentChatEngine {
     let sessionId = thread.nativeSessionId
     let firstDelta = true
     let activeTextItemId: string | null = null
+    let pendingWhitespaceText = ''
     let activeThinkingItemId: string | null = null
     let thinkingStartedAt: number | null = null
     const toolItemIds = new Map<string, string>()
@@ -1311,10 +1312,21 @@ export class AgentChatEngine {
         candidates.push({ id: activeTextItemId, kind: 'text' })
         activeTextItemId = null
       }
+      if (!kindFilter || kindFilter === 'text') {
+        pendingWhitespaceText = ''
+      }
 
       for (const candidate of candidates) {
         const info = liveItemMeta.get(candidate.id)
         const text = coalescer.snapshot(candidate.id)?.text ?? ''
+        if (candidate.kind === 'text' && !/\S/.test(text)) {
+          coalescer.forget(candidate.id)
+          liveItemMeta.delete(candidate.id)
+          if (active.liveItem?.id === candidate.id) {
+            active.liveItem = undefined
+          }
+          continue
+        }
         const meta =
           candidate.kind === 'thinking' && thinkingStartedAt
             ? { ...(info?.meta ?? {}), durationMs: Date.now() - thinkingStartedAt }
@@ -1463,6 +1475,15 @@ export class AgentChatEngine {
             if (activeThinkingItemId) {
               sealActiveStreamingItems('thinking')
             }
+            if (!activeTextItemId && !/\S/.test(delta)) {
+              pendingWhitespaceText += delta
+              return
+            }
+            const nextDelta =
+              !activeTextItemId && pendingWhitespaceText ? pendingWhitespaceText + delta : delta
+            if (!activeTextItemId) {
+              pendingWhitespaceText = ''
+            }
             const streamId = meta?.streamId?.trim() || null
             if (streamId) {
               const existingId = textItemIdsByStreamId.get(streamId)
@@ -1492,7 +1513,7 @@ export class AgentChatEngine {
                 meta: null
               })
             }
-            appendDelta(activeTextItemId, delta)
+            appendDelta(activeTextItemId, nextDelta)
           },
           onDiscardText: (streamIds) => {
             // Contract §12.3 (D26): drop retried/superseded open draft items from coalescer, DB, and renderer store

@@ -26,8 +26,16 @@ export function mergeSubagentPatch(
     if (value === undefined) continue
     ;(next as unknown as Record<string, unknown>)[key] = value
   }
+  const isResumed =
+    patch.status === 'running' &&
+    patch.resumedAt !== undefined &&
+    patch.resumedAt !== current.resumedAt
   if (isSubagentSettled(current.status) && !isSubagentSettled(next.status)) {
-    next.status = current.status
+    if (isResumed) {
+      next.endReason = undefined
+    } else {
+      next.status = current.status
+    }
   }
   return next
 }

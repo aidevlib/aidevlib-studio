@@ -458,6 +458,258 @@ describe('ClaudeSdkAdapter persistent session reuse', () => {
     await new Promise((r) => setTimeout(r, 80))
     expect(closedCount).toBe(1)
   })
+
+  it('probes live getContextUsage on CLI >= 2.1.304, carries window across warm turns, and re-probes on setModel', async () => {
+    let activeModel = 'opus'
+    const getContextUsage = vi.fn(async () => ({
+      rawMaxTokens: activeModel === 'haiku' ? 200_000 : 1_000_000,
+      maxTokens: activeModel === 'haiku' ? 190_000 : 960_000
+    }))
+
+    const queryFn = vi.fn(({ prompt }) => {
+      const outQueue: Array<unknown> = []
+      let wakeOut: (() => void) | null = null
+      let closed = false
+      const pushOut = (f: unknown): void => {
+        outQueue.push(f)
+        wakeOut?.()
+        wakeOut = null
+      }
+      void (async () => {
+        let turnNum = 0
+        for await (const _ of prompt) {
+          turnNum += 1
+          if (turnNum === 1) {
+            pushOut({
+              type: 'system',
+              subtype: 'init',
+              session_id: 'cs-probe',
+              model: 'claude-opus-5-6',
+              claude_code_version: '2.1.352'
+            })
+            // Give the async init probe microtask a chance to resolve before assistant usage arrives.
+            await new Promise((r) => setTimeout(r, 15))
+          }
+          if (turnNum === 3) {
+            await new Promise((r) => setTimeout(r, 15))
+          }
+          pushOut({
+            type: 'assistant',
+            session_id: 'cs-probe',
+            message: {
+              role: 'assistant',
+              model: activeModel === 'haiku' ? 'claude-haiku-4-5' : 'claude-opus-5-6',
+              content: [{ type: 'text', text: `t${turnNum}` }],
+              usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 50_000 }
+            }
+          })
+          pushOut({
+            type: 'result',
+            session_id: 'cs-probe',
+            is_error: false,
+            usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 50_000 },
+            modelUsage: {
+              [activeModel === 'haiku' ? 'claude-haiku-4-5' : 'claude-opus-5-6']: {
+                contextWindow: 200_000,
+                inputTokens: 100,
+                cacheReadInputTokens: 50_000
+              }
+            }
+          })
+        }
+      })()
+      return {
+        setModel: async (m) => {
+          activeModel = m ?? 'default'
+        },
+        getContextUsage,
+        close: () => {
+          closed = true
+          wakeOut?.()
+          wakeOut = null
+        },
+        [Symbol.asyncIterator]: async function* () {
+          while (!closed) {
+            if (outQueue.length > 0) {
+              yield outQueue.shift()
+              continue
+            }
+            await new Promise<void>((res) => {
+              wakeOut = res
+            })
+          }
+        }
+      } satisfies ClaudeQueryHandle
+    })
+
+    const adapter = new ClaudeSdkAdapter({
+      probeFn: async () => makeProbe('claude'),
+      queryFn
+    })
+
+    const turn1Usages: Array<number | undefined> = []
+    await adapter.runTurn({
+      threadId: 'th-probe',
+      cwd: '/repo/a',
+      text: 'turn1',
+      attachments: [],
+      modelId: 'opus',
+      effort: 'high',
+      nativeSessionId: null,
+      signal: new AbortController().signal,
+      callbacks: makeCallbacks({ onUsage: (u) => turn1Usages.push(u.contextWindow) })
+    })
+    expect(getContextUsage).toHaveBeenCalledTimes(1)
+    expect(getContextUsage).toHaveBeenCalledWith({ detail: 'summary' })
+    expect(turn1Usages[0]).toBe(1_000_000)
+    expect(turn1Usages[turn1Usages.length - 1]).toBe(1_000_000)
+
+    // Turn 2 on warm session reuses observed 1M window without re-probing.
+    const turn2Usages: Array<number | undefined> = []
+    await adapter.runTurn({
+      threadId: 'th-probe',
+      cwd: '/repo/a',
+      text: 'turn2',
+      attachments: [],
+      modelId: 'opus',
+      effort: 'high',
+      nativeSessionId: 'cs-probe',
+      signal: new AbortController().signal,
+      callbacks: makeCallbacks({ onUsage: (u) => turn2Usages.push(u.contextWindow) })
+    })
+    expect(getContextUsage).toHaveBeenCalledTimes(1)
+    expect(turn2Usages[0]).toBe(1_000_000)
+    expect(turn2Usages[turn2Usages.length - 1]).toBe(1_000_000)
+
+    // Turn 3 switches to haiku -> resets observed window and re-probes to 200K.
+    const turn3Usages: Array<number | undefined> = []
+    await adapter.runTurn({
+      threadId: 'th-probe',
+      cwd: '/repo/a',
+      text: 'turn3',
+      attachments: [],
+      modelId: 'haiku',
+      effort: 'high',
+      nativeSessionId: 'cs-probe',
+      signal: new AbortController().signal,
+      callbacks: makeCallbacks({ onUsage: (u) => turn3Usages.push(u.contextWindow) })
+    })
+    expect(queryFn).toHaveBeenCalledTimes(1)
+    expect(getContextUsage).toHaveBeenCalledTimes(2)
+    expect(turn3Usages[0]).toBe(200_000)
+    expect(turn3Usages[turn3Usages.length - 1]).toBe(200_000)
+
+    await adapter.disposeAll()
+  })
+
+  it('skips mid-turn getContextUsage on CLI < 2.1.304 and relies on >200K floor plus result carryover', async () => {
+    const getContextUsage = vi.fn(async () => ({ rawMaxTokens: 1_000_000 }))
+    const queryFn = vi.fn(({ prompt }) => {
+      const outQueue: Array<unknown> = []
+      let wakeOut: (() => void) | null = null
+      let closed = false
+      const pushOut = (f: unknown): void => {
+        outQueue.push(f)
+        wakeOut?.()
+        wakeOut = null
+      }
+      void (async () => {
+        let turnNum = 0
+        for await (const _ of prompt) {
+          turnNum += 1
+          if (turnNum === 1) {
+            pushOut({
+              type: 'system',
+              subtype: 'init',
+              session_id: 'cs-old',
+              model: 'claude-opus-5-6',
+              claude_code_version: '2.1.200'
+            })
+          }
+          const cacheRead = turnNum === 1 ? 286_900 : 149_900
+          pushOut({
+            type: 'assistant',
+            session_id: 'cs-old',
+            message: {
+              role: 'assistant',
+              model: 'claude-opus-5-6',
+              content: [{ type: 'text', text: `old-${turnNum}` }],
+              usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: cacheRead }
+            }
+          })
+          pushOut({
+            type: 'result',
+            session_id: 'cs-old',
+            is_error: false,
+            usage: { input_tokens: 100, output_tokens: 20, cache_read_input_tokens: cacheRead },
+            modelUsage: {
+              'claude-opus-5-6': {
+                contextWindow: 1_000_000,
+                inputTokens: 100,
+                cacheReadInputTokens: cacheRead
+              }
+            }
+          })
+        }
+      })()
+      return {
+        getContextUsage,
+        close: () => {
+          closed = true
+          wakeOut?.()
+          wakeOut = null
+        },
+        [Symbol.asyncIterator]: async function* () {
+          while (!closed) {
+            if (outQueue.length > 0) {
+              yield outQueue.shift()
+              continue
+            }
+            await new Promise<void>((res) => {
+              wakeOut = res
+            })
+          }
+        }
+      } satisfies ClaudeQueryHandle
+    })
+
+    const adapter = new ClaudeSdkAdapter({
+      probeFn: async () => makeProbe('claude'),
+      queryFn
+    })
+
+    const turn1Usages: Array<number | undefined> = []
+    await adapter.runTurn({
+      threadId: 'th-old',
+      cwd: '/repo/a',
+      text: 't1',
+      attachments: [],
+      modelId: 'opus',
+      effort: 'high',
+      nativeSessionId: null,
+      signal: new AbortController().signal,
+      callbacks: makeCallbacks({ onUsage: (u) => turn1Usages.push(u.contextWindow) })
+    })
+    expect(getContextUsage).not.toHaveBeenCalled()
+    expect(turn1Usages[0]).toBe(1_000_000)
+
+    const turn2Usages: Array<number | undefined> = []
+    await adapter.runTurn({
+      threadId: 'th-old',
+      cwd: '/repo/a',
+      text: 't2',
+      attachments: [],
+      modelId: 'opus',
+      effort: 'high',
+      nativeSessionId: 'cs-old',
+      signal: new AbortController().signal,
+      callbacks: makeCallbacks({ onUsage: (u) => turn2Usages.push(u.contextWindow) })
+    })
+    expect(getContextUsage).not.toHaveBeenCalled()
+    expect(turn2Usages[0]).toBe(1_000_000)
+
+    await adapter.disposeAll()
+  })
 })
 
 describe('CodexAppServerAdapter shared server reuse', () => {

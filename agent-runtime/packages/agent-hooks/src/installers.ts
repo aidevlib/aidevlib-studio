@@ -145,7 +145,7 @@ function installJsonHooks(
   let root: Record<string, unknown> = {};
   if (fs.existsSync(configPath)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      const parsed = JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, ""));
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         root = parsed as Record<string, unknown>;
       }
@@ -195,7 +195,7 @@ function installJsonHooks(
 
 function removeJsonHooks(context: RuntimeContext, cli: AgentCliId, configPath: string): void {
   if (!fs.existsSync(configPath)) return;
-  const parsed = JSON.parse(fs.readFileSync(configPath, "utf8")) as Record<string, unknown>;
+  const parsed = JSON.parse(fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")) as Record<string, unknown>;
   if (!parsed?.hooks || typeof parsed.hooks !== "object") return;
   const hooksObj = { ...(parsed.hooks as Record<string, unknown>) };
 

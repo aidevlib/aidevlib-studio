@@ -83,7 +83,7 @@ const LiveTextItem = memo(function LiveTextItem({
   onContentChange?: () => void
 }): React.JSX.Element | null {
   const item = useKeyedEntity(turnItemStore, itemId)
-  if (!item) return null
+  if (!item || !/\S/.test(item.text)) return null
   onContentChange?.()
   return (
     <StreamingMarkdown

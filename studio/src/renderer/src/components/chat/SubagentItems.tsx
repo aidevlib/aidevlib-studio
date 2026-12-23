@@ -7,6 +7,7 @@ import { StreamingMarkdown } from '@/components/markdown/StreamingMarkdown'
 import { Tooltip } from '@/components/ui/tooltip'
 import { showToast } from '@/components/ui/toast'
 import { cn } from '@/lib/cn'
+import { stripToolAnsiSequences } from '@shared/ansi-strip'
 import { ToolStepRow } from './ActivityItems'
 import {
   backgroundTaskKindLabel,
@@ -117,7 +118,10 @@ export const SubagentRunView = memo(function SubagentRunView({
   const toolUseId = meta.toolCallId ?? ''
   const stepCount = childrenByParent.get(toolUseId)?.length ?? 0
   const prompt = meta.inputSummary?.trim()
-  const report = subagent.status === 'completed' ? meta.output?.trim() : undefined
+  const report =
+    subagent.status === 'completed' && meta.output
+      ? stripToolAnsiSequences(meta.output).trim() || undefined
+      : undefined
   const stoppable = canStopSubagent(subagent, Boolean(isThreadRunning))
 
   return (

@@ -944,6 +944,8 @@ export interface SubagentMeta {
   summary?: string
   /** Free-form reason shown when the subagent failed or was stopped. */
   endReason?: string
+  /** Timestamp set when a settled subagent task is reopened via a new SendMessage run. */
+  resumedAt?: number
 }
 
 export interface ToolCallMeta {

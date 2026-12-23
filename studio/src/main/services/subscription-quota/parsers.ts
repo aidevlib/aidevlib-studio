@@ -106,6 +106,7 @@ function stripDirectionSuffix(label: string | null): string | null {
 export function parseAntigravityUsageStdout(stdout: string): {
   windows: SubscriptionQuotaWindow[]
   planType: string | null
+  emptyQuotaNote?: string | null
 } | null {
   for (const obj of parseJsonLines(stdout)) {
     if (readNonEmptyString(obj.status) !== 'SUCCESS') continue
@@ -144,6 +145,26 @@ export function parseAntigravityUsageStdout(stdout: string): {
     }
 
     if (data.groups.length > 0 && windows.length === 0) {
+      const descriptions: string[] = []
+      const allDescribedEmptyGroups = data.groups.every((group) => {
+        if (!isRecord(group) || !Array.isArray(group.buckets) || group.buckets.length > 0) {
+          return false
+        }
+        const name = readNonEmptyString(group.name)
+        const description = readNonEmptyString(group.description)
+        if (!name || !description) return false
+        if (!descriptions.includes(description)) {
+          descriptions.push(description)
+        }
+        return true
+      })
+      if (allDescribedEmptyGroups && descriptions.length > 0) {
+        return {
+          windows: [],
+          planType: readNonEmptyString(data.plan_type) ?? readNonEmptyString(data.planType),
+          emptyQuotaNote: descriptions.join('；')
+        }
+      }
       return null
     }
 
@@ -316,6 +337,9 @@ function classifyCodexWindowLabel(
     }
     const hours = Math.max(1, Math.round(windowMinutes / 60))
     return { id: 'session', label: `${hours}h 窗口` }
+  }
+  if (windowMinutes >= 40260) {
+    return { id: 'monthly', label: '月度额度' }
   }
   if (windowMinutes > 1440) {
     if (Math.abs(windowMinutes - 10080) <= 15) {
@@ -784,7 +808,7 @@ export function parseKimiUsageResponse(data: unknown): SubscriptionQuotaWindow[]
 
 export function extractOpenCodeGoKeyFromAuthJson(raw: string): string | null {
   try {
-    const parsed: unknown = JSON.parse(raw)
+    const parsed: unknown = JSON.parse(raw.replace(/^\uFEFF/, ''))
     if (!isRecord(parsed)) return null
     const goEntry = parsed['opencode-go']
     if (!isRecord(goEntry) || goEntry.type !== 'api') return null

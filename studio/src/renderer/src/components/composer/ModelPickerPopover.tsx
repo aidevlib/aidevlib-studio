@@ -11,6 +11,18 @@ import { PROVIDER_DISPLAY_NAMES, ProviderIcon } from '@/components/icons/Provide
 import { EffortSlider, STANDARD_EFFORT_OPTIONS } from './EffortSlider'
 import { cn } from '@/lib/cn'
 
+const CLAUDE_VERSIONED_MODEL_RE =
+  /^claude-(opus|sonnet|haiku|fable)-(\d+)-(\d+)(?:-\d{8})?(?:\[[^\]]+\])?$/i
+
+function formatUnlistedModelLabel(modelId: string): string {
+  const match = CLAUDE_VERSIONED_MODEL_RE.exec(modelId.trim())
+  if (match?.[1] && match[2] && match[3]) {
+    const family = match[1].charAt(0).toUpperCase() + match[1].slice(1).toLowerCase()
+    return `${family} ${match[2]}.${match[3]}`
+  }
+  return modelId
+}
+
 interface ModelPickerPopoverProps {
   provider: ProviderId
   modelId: string | null
@@ -90,8 +102,11 @@ export function ModelPickerPopover({
   const browsingModels = modelsByProvider[browsingProvider] ?? EMPTY_MODELS
   const isLoading = loadingModelsByProvider[browsingProvider] === true
 
+  const matchedModelObj: ModelOption | undefined = modelId
+    ? activeModels.find((m) => m.id === modelId)
+    : undefined
   const activeModelObj: ModelOption | undefined =
-    activeModels.find((m) => m.id === modelId) ?? activeModels[0]
+    matchedModelObj ?? (!modelId ? activeModels[0] : undefined)
   const browsingProbe = providers.find((p) => p.id === browsingProvider)
 
   const filteredModels = useMemo(() => {
@@ -101,6 +116,16 @@ export function ModelPickerPopover({
       (m) => m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q)
     )
   }, [browsingModels, query])
+
+  const unlistedModelRow = useMemo(() => {
+    if (browsingProvider !== provider || !modelId || matchedModelObj) return null
+    const label = formatUnlistedModelLabel(modelId)
+    const q = query.trim().toLowerCase()
+    if (q && !label.toLowerCase().includes(q) && !modelId.toLowerCase().includes(q)) {
+      return null
+    }
+    return { id: modelId, label }
+  }, [browsingProvider, matchedModelObj, modelId, provider, query])
 
   const availableEfforts = useMemo(() => {
     const targetModel =
@@ -146,7 +171,9 @@ export function ModelPickerPopover({
   const isUnpinnedDefault = Boolean(showDefaultWhenModelNull && !modelId)
   const triggerLabel = isUnpinnedDefault
     ? `${PROVIDER_DISPLAY_NAMES[provider]} · CLI 默认`
-    : activeModelObj?.label || modelId || PROVIDER_DISPLAY_NAMES[provider]
+    : activeModelObj?.label ||
+      (modelId ? formatUnlistedModelLabel(modelId) : null) ||
+      PROVIDER_DISPLAY_NAMES[provider]
 
   const triggerClass =
     triggerVariant === 'pill'
@@ -311,12 +338,28 @@ export function ModelPickerPopover({
               <Loader2 className="size-3.5 animate-spin" />
               <span>正在读取可用模型…</span>
             </div>
-          ) : filteredModels.length === 0 ? (
+          ) : filteredModels.length === 0 && !unlistedModelRow ? (
             <div className="flex h-full items-center justify-center text-xs text-[var(--text-tertiary)]">
               未找到匹配的模型
             </div>
           ) : (
             <div className="flex flex-col gap-0.5">
+              {unlistedModelRow && (
+                <button
+                  key={`unlisted-${unlistedModelRow.id}`}
+                  type="button"
+                  onClick={() => setOpen(false)}
+                  className="flex h-9 w-full cursor-pointer items-center justify-between gap-2 rounded-lg bg-[var(--surface-active)] px-2.5 text-left text-[13px] font-medium text-[var(--text-primary)] transition-[background-color,color] duration-120"
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate">{unlistedModelRow.label}</span>
+                    <span className="shrink-0 rounded bg-[var(--surface-pill)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--text-secondary)]">
+                      当前模型
+                    </span>
+                  </span>
+                  <Check className="size-3.5 shrink-0 text-[var(--text-primary)]" />
+                </button>
+              )}
               {filteredModels.map((model) => {
                 const isSelected =
                   browsingProvider === provider &&

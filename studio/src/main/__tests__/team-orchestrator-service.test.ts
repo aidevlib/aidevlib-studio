@@ -18,6 +18,7 @@ import {
   enforceDisjointParallelFileOwnership,
   extractInlineExecutionMode,
   extractInlineTeamFlags,
+  extractTeamBoardMentionHandle,
   extractTeamPlanFromMarkdown,
   inferCapabilityTag,
   isSafeVerifyCommand,
@@ -2130,6 +2131,119 @@ describe('P2-C Triad Autopilot & Tiered Blocker Triage Engine', () => {
       effort: 'xhigh',
       persistPreference: false
     })
+
+    service.dispose()
+  })
+
+  it('ignores URLs/emails in @handle mentions and refuses waking or approveAndRun during pending decision gates', async () => {
+    expect(extractTeamBoardMentionHandle('https://example.org/@impl please check')).toBeNull()
+    expect(extractTeamBoardMentionHandle('contact dev@impl or ?to=@impl or #@impl')).toBeNull()
+    expect(extractTeamBoardMentionHandle('@impl 请继续排查')).toBe('impl')
+    expect(extractTeamBoardMentionHandle('请 @impl：补一个单测')).toBe('impl')
+
+    const dir = makeTempDir()
+    const store = new TeamCollabStore(dir)
+    const harness = createMockEngine(dir)
+    const service = new TeamOrchestratorService({
+      engine: harness.engine,
+      store,
+      gitService: {
+        getHeadCommit: vi.fn().mockResolvedValue('base000'),
+        getWorkingDiffStats: vi.fn().mockResolvedValue([])
+      },
+      onTeamEvent: () => {},
+      onWorkEvent: () => {}
+    })
+
+    const gatedRun = store.saveRun({
+      id: 'run_gated',
+      projectId: 'proj_1',
+      sourceThreadId: null,
+      coordinatorProvider: 'claude',
+      coordinatorModelId: 'opus',
+      coordinatorEffort: 'high',
+      coordinatorThreadId: null,
+      executionMode: 'confirm',
+      costProfile: 'balanced',
+      userPrompt: 'test gate',
+      title: 'Gated Run',
+      summary: '',
+      kind: 'feature',
+      priority: 'p1',
+      status: 'awaiting_approval',
+      steps: [
+        {
+          id: 's_impl',
+          order: 1,
+          title: 'Impl',
+          description: 'Implement feature',
+          roleKey: 'implementer',
+          roleName: '实施',
+          workerHandle: 'impl',
+          capabilityTag: 'fullstack',
+          teamSlot: 'implementer',
+          provider: 'claude',
+          modelId: 'opus',
+          effort: 'high',
+          enabled: true,
+          dependsOn: [],
+          targetFiles: ['src/'],
+          acceptanceCriteria: 'ok',
+          status: 'completed',
+          threadId: null,
+          workItemStepId: null,
+          summary: '',
+          changedFiles: [],
+          error: null,
+          startedAt: null,
+          completedAt: null,
+          durationMs: null
+        }
+      ],
+      boardMessages: [],
+      pendingApproval: {
+        requestId: 'req_1',
+        threadId: 'thr_1',
+        turnId: 'turn_1',
+        stepId: 's_impl',
+        roleName: '实施',
+        provider: 'claude',
+        modelId: 'opus',
+        title: 'Confirm Verify',
+        detail: 'Waiting for decision',
+        kind: 'verify_gate',
+        options: [],
+        createdAt: Date.now()
+      },
+      planId: null,
+      workItemId: null,
+      baseCommit: 'base000',
+      finalCommit: null,
+      changedFiles: [],
+      error: null,
+      createdAt: Date.now(),
+      startedAt: Date.now(),
+      completedAt: null,
+      updatedAt: Date.now()
+    })
+
+    const refused = await service.approveAndRunTeamPlan(gatedRun.id)
+    expect(refused?.status).toBe('awaiting_approval')
+    expect(refused?.pendingApproval?.requestId).toBe('req_1')
+
+    const urlMsgRun = await service.postTeamBoardMessage({
+      runId: gatedRun.id,
+      content: '参考 https://example.org/@impl'
+    })
+    expect(urlMsgRun?.boardMessages[0]?.stepId).toBeNull()
+    expect(harness.sentTurns).toHaveLength(0)
+
+    const mentionDuringGate = await service.postTeamBoardMessage({
+      runId: gatedRun.id,
+      content: '@impl 试试重新跑'
+    })
+    expect(mentionDuringGate?.status).toBe('awaiting_approval')
+    expect(harness.sentTurns).toHaveLength(0)
 
     service.dispose()
   })

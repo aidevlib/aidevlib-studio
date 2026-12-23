@@ -124,6 +124,7 @@ interface WorkbenchState {
   threads: ThreadRecord[]
   providers: ProviderProbeInfo[]
   modelsByProvider: Partial<Record<ProviderId, ModelOption[]>>
+  modelsFetchedAtByProvider: Partial<Record<ProviderId, number>>
   loadingModelsByProvider: Partial<Record<ProviderId, boolean>>
   subscriptionQuotas: Partial<Record<ProviderId, ProviderSubscriptionQuota>>
   quotasLoading: boolean
@@ -237,7 +238,10 @@ interface WorkbenchState {
     forceRefresh?: boolean
     providerId?: ProviderId
   }) => Promise<void>
-  ensureProviderModels: (providerId: ProviderId) => Promise<ModelOption[]>
+  ensureProviderModels: (
+    providerId: ProviderId,
+    options?: { force?: boolean }
+  ) => Promise<ModelOption[]>
   refreshGitStatus: (projectId: string) => Promise<void>
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>
 
@@ -279,6 +283,7 @@ interface WorkbenchState {
   completeOnboarding: () => void
   reopenOnboarding: () => void
   setSearchDialogOpen: (open: boolean) => void
+  dismissCoveringOverlays: () => void
   openPrototypeStudio: (projectId?: string, prototypeId?: string) => void
   openCreatePrototypeDialog: (projectId?: string) => boolean
   closeCreatePrototypeDialog: () => void
@@ -748,6 +753,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   threads: [],
   providers: [],
   modelsByProvider: {},
+  modelsFetchedAtByProvider: {},
   loadingModelsByProvider: {},
   subscriptionQuotas: {},
   quotasLoading: false,
@@ -1553,7 +1559,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   refreshProviders: async () => {
     const providers = await window.workbenchApi.probeProviders(true)
-    set({ providers })
+    set({ providers, modelsFetchedAtByProvider: {} })
   },
 
   applyQuotaSnapshot: (snapshot) => {
@@ -1582,11 +1588,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  ensureProviderModels: async (providerId) => {
+  ensureProviderModels: async (providerId, options) => {
+    const MODEL_CATALOG_TTL_MS = 15 * 60 * 1000
     const state = get()
     const cached = state.modelsByProvider[providerId]
-    if (cached && cached.length > 0) return cached
-    if (state.loadingModelsByProvider[providerId]) return []
+    const fetchedAt = state.modelsFetchedAtByProvider[providerId] ?? 0
+    if (
+      !options?.force &&
+      cached &&
+      cached.length > 0 &&
+      Date.now() - fetchedAt < MODEL_CATALOG_TTL_MS
+    ) {
+      return cached
+    }
+    if (state.loadingModelsByProvider[providerId]) return cached ?? []
 
     set((s) => ({
       loadingModelsByProvider: { ...s.loadingModelsByProvider, [providerId]: true }
@@ -1599,6 +1614,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       )
       set((s) => ({
         modelsByProvider: { ...s.modelsByProvider, [providerId]: models },
+        modelsFetchedAtByProvider: { ...s.modelsFetchedAtByProvider, [providerId]: Date.now() },
         loadingModelsByProvider: { ...s.loadingModelsByProvider, [providerId]: false }
       }))
       return models
@@ -1606,7 +1622,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       set((s) => ({
         loadingModelsByProvider: { ...s.loadingModelsByProvider, [providerId]: false }
       }))
-      return []
+      return cached ?? []
     }
   },
 
@@ -1913,6 +1929,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     set({ settingsOpen: false, onboardingOpen: true })
   },
   setSearchDialogOpen: (open) => set({ searchDialogOpen: open }),
+  dismissCoveringOverlays: () =>
+    set({
+      settingsOpen: false,
+      searchDialogOpen: false,
+      createPrototypeDialogOpen: false,
+      createPrototypeTargetProjectId: null,
+      commandCenterOpen: false,
+      prototypeStudioOpen: false,
+      activePrototypeIdForStudio: null
+    }),
   openPrototypeStudio: (projectId, prototypeId) => {
     if (!useAccountStore.getState().ensureFeatureAccess('prototype-agent')) return
     const state = get()

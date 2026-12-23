@@ -15,8 +15,10 @@ import {
   resolveAcpEffectivePermissionMode
 } from '../acp/acp-adapter.js'
 import {
+  inferClaudeContextWindowFloor,
   isClaudeMutatingTool,
   parseClaudeAssistantUsage,
+  parseClaudeContextUsageWindow,
   parseClaudeResultUsage,
   parseContextWindowFromModelSpec,
   readLocalClaudeModels,
@@ -216,6 +218,63 @@ describe('Adapter usage & contextWindow parsing', () => {
       { primaryModel: 'claude-sonnet-5-5', configuredContextWindow: 1_000_000 }
     )
     expect(strippedProxyUsage?.contextWindow).toBe(1_000_000)
+
+    // Case C: getContextUsage control response parsing prefers rawMaxTokens over maxTokens
+    expect(parseClaudeContextUsageWindow({ rawMaxTokens: 1_000_000, maxTokens: 960_000 })).toBe(1_000_000)
+    expect(parseClaudeContextUsageWindow({ maxTokens: 500_000 })).toBe(500_000)
+    expect(parseClaudeContextUsageWindow({ rawMaxTokens: 0, maxTokens: -1 })).toBeNull()
+    expect(parseClaudeContextUsageWindow(null)).toBeNull()
+
+    // Case D: overflow floor preserves <=200K and custom fitting windows, upgrades >200K
+    expect(inferClaudeContextWindowFloor(150_000, 200_000)).toBe(200_000)
+    expect(inferClaudeContextWindowFloor(85_000, 100_000)).toBe(100_000)
+    expect(inferClaudeContextWindowFloor(400_000, 500_000)).toBe(500_000)
+    expect(inferClaudeContextWindowFloor(287_000, undefined)).toBe(1_000_000)
+    expect(inferClaudeContextWindowFloor(287_000, 200_000)).toBe(1_000_000)
+    expect(inferClaudeContextWindowFloor(1_250_000, 1_000_000)).toBe(2_000_000)
+
+    // Case E: bare API model reports 200K in modelUsage despite 287K contextTokens, plus canonicalModel matching
+    const overflowUsage = parseClaudeResultUsage(
+      {
+        usage: { input_tokens: 100, output_tokens: 300, cache_read_input_tokens: 286_900 },
+        modelUsage: {
+          'claude-haiku-4-5': {
+            contextWindow: 200_000,
+            inputTokens: 1_000
+          },
+          'gateway/custom-alias': {
+            canonicalModel: 'claude-opus-5-6',
+            contextWindow: 200_000,
+            inputTokens: 100,
+            cacheReadInputTokens: 286_900
+          }
+        }
+      },
+      parseClaudeAssistantUsage({ input_tokens: 100, output_tokens: 300, cache_read_input_tokens: 286_900 }, null),
+      { primaryModel: 'claude-opus-5-6' }
+    )
+    expect(overflowUsage?.contextWindow).toBe(1_000_000)
+
+    const canonicalMatchUsage = parseClaudeResultUsage(
+      {
+        usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 50_000 },
+        modelUsage: {
+          'claude-haiku-4-5': {
+            contextWindow: 200_000,
+            inputTokens: 500_000
+          },
+          'gateway/custom-alias': {
+            canonicalModel: 'claude-opus-5-6',
+            contextWindow: 1_000_000,
+            inputTokens: 100,
+            cacheReadInputTokens: 50_000
+          }
+        }
+      },
+      null,
+      { primaryModel: 'claude-opus-5-6' }
+    )
+    expect(canonicalMatchUsage?.contextWindow).toBe(1_000_000)
   })
 
   it('extracts Codex tokenUsage & modelContextWindow notifications with per-turn incremental outputTokens', () => {

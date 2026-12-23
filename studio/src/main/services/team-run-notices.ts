@@ -160,6 +160,8 @@ function formatApprovalOptions(approval: TeamPendingApproval): string {
 
 function formatApprovalKindLabel(kind: TeamPendingApproval['kind']): string {
   switch (kind) {
+    case 'wf_pause':
+      return '任务已暂停'
     case 'do_plan_gate':
       return '确认计划与测试'
     case 'requirements_gate':

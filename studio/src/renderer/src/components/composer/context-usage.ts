@@ -87,6 +87,10 @@ export function resolveFallbackContextWindow(
   }
 }
 
+function normalizeModelKey(id: string | null | undefined): string {
+  return (id ?? '').trim().toLowerCase() || 'default'
+}
+
 export function computeActiveContextUsage(
   turns: readonly TurnRecord[],
   provider: ProviderId,
@@ -109,11 +113,21 @@ export function computeActiveContextUsage(
 
   let cumulativeOutputTokens = 0
   let latestUsageTurn: TurnRecord | null = null
+  let latestKnownWindow: number | null = null
+  let latestKnownWindowModelKey: string | null = null
 
   for (const turn of activeSlice) {
     if (turn.role !== 'assistant' || !turn.usage) continue
     if (typeof turn.usage.outputTokens === 'number' && turn.usage.outputTokens > 0) {
       cumulativeOutputTokens += turn.usage.outputTokens
+    }
+    if (
+      typeof turn.usage.contextWindow === 'number' &&
+      Number.isFinite(turn.usage.contextWindow) &&
+      turn.usage.contextWindow > 0
+    ) {
+      latestKnownWindow = turn.usage.contextWindow
+      latestKnownWindowModelKey = normalizeModelKey(turn.modelId ?? modelId)
     }
     const hasTokenData =
       typeof turn.usage.contextTokens === 'number' ||
@@ -133,16 +147,33 @@ export function computeActiveContextUsage(
     usage?.contextTokens ??
     (usage ? inputTokens + cachedInputTokens + cacheCreationTokens : 0)
 
-  const liveWindow =
+  const directLiveWindow =
     usage?.contextWindow && usage.contextWindow > 0 ? usage.contextWindow : null
+  const currentModelKey = normalizeModelKey(latestUsageTurn?.modelId ?? modelId)
+  const inheritedTurnWindow =
+    latestKnownWindow !== null && latestKnownWindowModelKey === currentModelKey
+      ? latestKnownWindow
+      : null
+  const liveWindow = directLiveWindow ?? inheritedTurnWindow
   const fallbackWindow = resolveFallbackContextWindow(provider, modelId, models)
-  const windowTokens =
+  let windowTokens =
     provider === 'claude' &&
     liveWindow === 200_000 &&
     fallbackWindow !== null &&
     fallbackWindow > 200_000
       ? fallbackWindow
       : (liveWindow ?? fallbackWindow)
+
+  if (
+    provider === 'claude' &&
+    usedTokens > 200_000 &&
+    (windowTokens === null || windowTokens < usedTokens)
+  ) {
+    windowTokens =
+      usedTokens <= 1_000_000
+        ? 1_000_000
+        : Math.ceil(usedTokens / 1_000_000) * 1_000_000
+  }
 
   const percent =
     windowTokens && windowTokens > 0
